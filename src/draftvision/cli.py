@@ -13,6 +13,11 @@ import cv2
 
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
+from draftvision.detectors.spells import (
+    MatchSpellTracker,
+    SpellTemplateMatcher,
+    save_spell_events_to_db,
+)
 from draftvision.events import extract_core_events, save_events_to_db
 from draftvision.ocr.draft import HeroResolver, PortraitTemplateMatcher, parse_draft_frame
 from draftvision.ocr.engines import RapidOCREngine, parse_game_clock
@@ -107,6 +112,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_hud.add_argument("--duration", type=float, default=15.0, help="Window duration in seconds")
     p_hud.add_argument("--db", default=None, help="Optional SQLite DB path to persist HUD frames and events")
     p_hud.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
+
+    p_sp = sub.add_parser("analyze-spells", help="Track 10-player battle spell and ultimate cooldown events")
+    p_sp.add_argument("--vod", required=True, help="Local MP4 path or YouTube VOD URL")
+    p_sp.add_argument("--profile", required=True, help="YAML layout profile path")
+    p_sp.add_argument("--spells-dir", default="data/assets/spells", help="Synced battle spell icon directory")
+    p_sp.add_argument("--pyt-mode", default="scaling", choices=["scaling", "flat_15"], help="PYT CDR rule")
+    p_sp.add_argument("--fps", type=float, default=2.0, help="Frame sampling rate in Hz")
+    p_sp.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
+    p_sp.add_argument("--duration", type=float, default=15.0, help="Window duration in seconds")
+    p_sp.add_argument("--db", default=None, help="Optional SQLite DB path to persist spell events")
+    p_sp.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
     return parser
 
 
@@ -233,6 +249,72 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "tier2_hits": reader.tier2_hits,
                     "events": [e.as_dict() for e in events],
                     "sample_frames": [f.as_dict() for f in smoothed[:3]],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "analyze-spells":
+        profile = load_profile(args.profile)
+        rapid = RapidOCREngine()
+        matcher = SpellTemplateMatcher(args.spells_dir) if Path(args.spells_dir).exists() else None
+        tracker = MatchSpellTracker(
+            profile,
+            matcher=matcher,
+            read_line_fn=rapid.read_line,
+            pyt_mode=args.pyt_mode,
+        )
+        fsm = SceneStateMachine()
+
+        def _read_clock(crop):
+            text, conf = rapid.read_line(crop)
+            return (parse_game_clock(text), conf)
+
+        all_events = []
+        frame_count = 0
+        gameplay_frames = 0
+        for frame in stream_frames(args.vod, fps=args.fps, start_s=args.start, duration_s=args.duration):
+            frame_count += 1
+            obs = observe_frame(
+                frame.image_bgr,
+                profile,
+                _read_clock,
+                frame_idx=frame.index,
+                vod_time_s=frame.vod_time_s,
+            )
+            dec = fsm.step(obs)
+            if dec.scene in ("IN_GAME", "SCOREBOARD") and dec.game_clock_s is not None:
+                gameplay_frames += 1
+            _, evs = tracker.process_frame(
+                frame.image_bgr,
+                scene=dec.scene,
+                vod_time_s=frame.vod_time_s,
+                game_clock_s=dec.game_clock_s,
+            )
+            all_events.extend(evs)
+
+        if args.db and args.match_id:
+            conn = open_db(args.db)
+            conn.execute(
+                "INSERT OR IGNORE INTO vod_matches (match_id, source_url, profile_name) VALUES (?, ?, ?)",
+                (args.match_id, args.vod, profile.name),
+            )
+            save_spell_events_to_db(conn, args.match_id, all_events)
+            conn.close()
+
+        detected_spells = {
+            f"{side}_{slot}": t.spell_name
+            for (side, slot), t in sorted(tracker.players.items())
+        }
+        print(
+            json.dumps(
+                {
+                    "profile": profile.name,
+                    "frames": frame_count,
+                    "gameplay_frames": gameplay_frames,
+                    "detected_spells": detected_spells,
+                    "events": [e.as_dict() for e in all_events],
                 },
                 indent=2,
             )
