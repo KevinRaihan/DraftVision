@@ -121,8 +121,13 @@ def parse_equipment_payload(records: Sequence[Dict]) -> List[EquipmentEntry]:
     for item in raw_items.values():
         item["builds_into"] = {t for t in item["builds_into"] if t in raw_items}
 
-    # Synthesize plain T2 boot -> Roam/Jungle blessed boot edges by boot family so
-    # applying a free blessing to completed boots diffs as an upgrade, not sell+buy.
+    # Synthesize plain T2 boot -> Roam/Jungle blessed boot edges by boot family AND
+    # Tier-1 Boots (1301) -> Tier-1 Roam/Jungle blessed boots (1411..1413, 1511..1514) so
+    # applying a blessing to Boots or completed boots diffs as an upgrade, not sell+buy.
+    tier1_boots = [
+        item for item in raw_items.values()
+        if item["equip_type_name"] == "Movement" and _norm_item_name(item["name"]) == "boots"
+    ]
     plain_boots = [
         item for item in raw_items.values()
         if item["equip_type_name"] == "Movement" and _norm_item_name(item["name"]) != "boots"
@@ -131,11 +136,17 @@ def parse_equipment_payload(records: Sequence[Dict]) -> List[EquipmentEntry]:
         item for item in raw_items.values()
         if item["equip_type_name"] in ("Roam", "Jungle")
     ]
+    matched_t2_blessed: Set[int] = set()
     for base_boot in plain_boots:
         base_norm = _norm_item_name(base_boot["name"])
         for blessed in blessed_boots:
             if base_norm in _norm_item_name(blessed["name"]):
                 base_boot["builds_into"].add(blessed["equip_id"])
+                matched_t2_blessed.add(blessed["equip_id"])
+    for t1_boot in tier1_boots:
+        for blessed in blessed_boots:
+            if blessed["equip_id"] not in matched_t2_blessed:
+                t1_boot["builds_into"].add(blessed["equip_id"])
 
     # Invert builds_into edges to compute each item's direct components.
     components_map: Dict[int, Set[int]] = {eid: set() for eid in raw_items}
@@ -290,6 +301,16 @@ def _download_one(
         raise ValueError(f"Non-image Content-Type {content_type!r} for {url}")
     if not resp.content:
         raise ValueError(f"Empty response body for {url}")
+    # Verify actual image bytes (reject HTML/JSON error pages falsely served as image/png).
+    raw = resp.content
+    valid_magic = (
+        raw.startswith(b"\x89PNG\r\n\x1a\n")
+        or raw.startswith(b"\xff\xd8\xff")
+        or (raw.startswith(b"RIFF") and raw[8:12] == b"WEBP")
+        or raw.startswith(b"GIF8")
+    )
+    if not valid_magic:
+        raise ValueError(f"Response bytes are not a valid image format for {url}")
     tmp = dest.with_name(f".{dest.name}.{threading.get_ident()}.tmp")
     try:
         tmp.write_bytes(resp.content)
@@ -333,6 +354,12 @@ def sync_catalog(
         spells = parse_spells_payload(spell_records)
         emblems = parse_emblems_payload(emblem_records)
 
+        if not heroes or not equipment:
+            raise RuntimeError(
+                f"Refusing to overwrite catalog.json with empty API reply "
+                f"(heroes={len(heroes)}, equipment={len(equipment)})"
+            )
+
         catalog_path = Path(catalog_dir)
         catalog_path.mkdir(parents=True, exist_ok=True)
         catalog_payload = {
@@ -350,10 +377,12 @@ def sync_catalog(
             "emblems": [asdict(e) for e in emblems],
         }
         out_file = catalog_path / "catalog.json"
-        out_file.write_text(
+        tmp_cat = out_file.with_name(".catalog.json.tmp")
+        tmp_cat.write_text(
             json.dumps(catalog_payload, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
+        os.replace(tmp_cat, out_file)
 
         icon_stats = {"downloaded": 0, "skipped": 0, "failed": 0}
         if download_icons:

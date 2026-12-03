@@ -45,11 +45,12 @@ class ItemCatalogIndex:
         for base_id in sorted(self.plain_boot_ids):
             base_item = self.by_id[base_id]
             if _norm_name(base_item.name) == "boots":
-                # Tier-1 Boots (1301) variants are Tier-1 Roaming/Hunter's Speed Boots (tier == 1).
+                # Tier-1 Boots (1301) variants are Tier-1 Roaming/Hunter's Speed Boots built directly from 1301.
                 variants = [base_id] + [
                     item.equip_id
                     for item in items
-                    if item.tier == 1 and item.equip_type_name in ("Roam", "Jungle")
+                    if item.equip_type_name in ("Roam", "Jungle")
+                    and (base_id in item.components or item.tier == 1)
                 ]
             else:
                 variants = [base_id] + [
@@ -104,9 +105,10 @@ class ItemCatalogIndex:
             return None
         if key in self.by_name_norm:
             return self.by_name_norm[key]
-        # Substring match only when unique and at least 6 characters.
+        # Substring match only when the query is a unique substring of a longer canonical name
+        # (never `n in key`, which turns 1-letter OCR errors like "Rapid Bootss" into "Boots").
         if len(key) >= 6:
-            hits = [item for n, item in self.by_name_norm.items() if key in n or n in key]
+            hits = [item for n, item in self.by_name_norm.items() if key in n]
             if len(hits) == 1:
                 return hits[0]
         return None
@@ -397,6 +399,51 @@ class ItemTemplateMatcher:
         )
 
 
+    def match_slot_with_offsets(
+        self,
+        frame_bgr: np.ndarray,
+        box: Tuple[int, int, int, int],
+        slot_idx: int,
+        *,
+        offsets: Sequence[int] = (-2, 0, 2),
+        min_score: float = 0.62,
+        min_margin: float = 0.04,
+        player_spell: Optional[str] = None,
+        prior_inventory: Optional[Set[int]] = None,
+    ) -> SlotMatch:
+        """Search small `(dx, dy)` pixel shifts around `box` to tolerate broadcast crop jitter."""
+        h, w = frame_bgr.shape[:2]
+        x1, y1, x2, y2 = box
+        best: Optional[SlotMatch] = None
+        for dx in offsets:
+            for dy in offsets:
+                cx1 = max(0, min(w - 1, x1 + dx))
+                cy1 = max(0, min(h - 1, y1 + dy))
+                cx2 = max(cx1 + 1, min(w, x2 + dx))
+                cy2 = max(cy1 + 1, min(h, y2 + dy))
+                crop = frame_bgr[cy1:cy2, cx1:cx2]
+                cand = self.match_slot(
+                    crop,
+                    slot_idx,
+                    min_score=min_score,
+                    min_margin=min_margin,
+                    player_spell=player_spell,
+                    prior_inventory=prior_inventory,
+                )
+                if cand.equip_id is not None and (best is None or cand.confidence > best.confidence):
+                    best = cand
+        if best is not None:
+            return best
+        return self.match_slot(
+            frame_bgr[y1:y2, x1:x2],
+            slot_idx,
+            min_score=min_score,
+            min_margin=min_margin,
+            player_spell=player_spell,
+            prior_inventory=prior_inventory,
+        )
+
+
 def diff_inventory(
     prev: Counter,
     curr: Counter,
@@ -441,8 +488,11 @@ def diff_inventory(
     return ops
 
 
+GAMEPLAY_SCENES = frozenset({"IN_GAME", "SCOREBOARD"})
+
+
 class PlayerInventoryTracker:
-    """Debounced 6-slot inventory state machine with toast reconciliation for one player."""
+    """Debounced 6-slot inventory state machine with toast reconciliation and ADR-0007 guards."""
 
     def __init__(
         self,
@@ -453,6 +503,7 @@ class PlayerInventoryTracker:
         hero: Optional[str] = None,
         debounce_frames: int = 2,
         toast_dedup_window_s: float = 8.0,
+        midgame_baseline_clock_s: float = 120.0,
     ) -> None:
         self.side = side
         self.slot = slot
@@ -460,23 +511,52 @@ class PlayerInventoryTracker:
         self.catalog = catalog
         self.debounce_frames = max(1, debounce_frames)
         self.toast_dedup_window_s = toast_dedup_window_s
+        self.midgame_baseline_clock_s = midgame_baseline_clock_s
 
         self.confirmed: Counter = Counter()
+        self._slot_items: Dict[int, Optional[int]] = {}
+        self._initialized: bool = False
         self._pending_key: Optional[Tuple[Tuple[int, int], ...]] = None
         self._pending_streak: int = 0
+        self._unreconciled_toast_indices: List[int] = []
+        self._action_counts: Counter = Counter()
         self.events: List[ItemPurchaseEvent] = []
-        self._seq: int = 0
 
-    def _find_recent_match(self, equip_id: int, clock_s: Optional[float], vod_time_s: float) -> Optional[int]:
+    def _find_reconcilable_toast(self, equip_id: int) -> Optional[int]:
+        for pos, idx in enumerate(self._unreconciled_toast_indices):
+            ev = self.events[idx]
+            if ev.equip_id == equip_id and ev.source == "toast" and ev.action != "sold":
+                self._unreconciled_toast_indices.pop(pos)
+                return idx
+        return None
+
+    def _find_recent_grid_for_toast(
+        self,
+        equip_id: int,
+        clock_s: Optional[float],
+        vod_time_s: float,
+    ) -> Optional[int]:
         for idx in range(len(self.events) - 1, -1, -1):
             ev = self.events[idx]
-            if ev.equip_id != equip_id or ev.action == "sold":
+            if ev.equip_id != equip_id or ev.action == "sold" or ev.source != "inventory_grid":
                 continue
             ref_t = clock_s if (clock_s is not None and ev.game_clock_s is not None) else vod_time_s
             ev_t = ev.game_clock_s if (clock_s is not None and ev.game_clock_s is not None) else ev.vod_time_s
             if abs(ref_t - ev_t) <= self.toast_dedup_window_s:
                 return idx
         return None
+
+    def _make_dedup_key(
+        self,
+        equip_id: int,
+        action: str,
+        clock_s: Optional[float],
+        vod_time_s: float,
+        copy_num: int,
+    ) -> str:
+        t_ref = clock_s if clock_s is not None else vod_time_s
+        bucket = int(round((t_ref // 15.0) * 15.0))
+        return f"item:{self.side}:{self.slot}:{equip_id}:{action}:c{copy_num}:t{bucket}"
 
     def observe_grid(
         self,
@@ -485,14 +565,32 @@ class PlayerInventoryTracker:
         game_clock_s: Optional[float],
         vod_time_s: float,
         team_gold: Optional[int] = None,
+        scene: str = "IN_GAME",
+        is_valid: bool = True,
+        allow_initial_emit: bool = False,
     ) -> List[ItemPurchaseEvent]:
-        """Update player inventory from a 6-slot frame observation (ignoring occluded/unmatched slots)."""
-        # If any occupied slot failed matching (unknown/occluded), hold state rather than emitting false sells.
-        if any((not m.is_empty and m.equip_id is None) for m in slot_matches):
+        """Update inventory from a 6-slot frame observation, isolating unreadable slots and invalid frames."""
+        if not is_valid or scene not in GAMEPLAY_SCENES or not slot_matches:
+            self._pending_key = None
+            self._pending_streak = 0
             return []
 
-        observed = Counter(m.equip_id for m in slot_matches if m.equip_id is not None)
-        if observed == self.confirmed:
+        # Hold prior confirmed item on any single unreadable slot so one bad slot never freezes or sells others.
+        merged_slots: Dict[int, Optional[int]] = dict(self._slot_items)
+        readable_any = False
+        for m in slot_matches:
+            if m.is_empty:
+                merged_slots[m.slot_idx] = None
+                readable_any = True
+            elif m.equip_id is not None:
+                merged_slots[m.slot_idx] = m.equip_id
+                readable_any = True
+        if not readable_any:
+            return []
+
+        observed = Counter(eid for eid in merged_slots.values() if eid is not None)
+        if self._initialized and observed == self.confirmed:
+            self._slot_items = merged_slots
             self._pending_key = None
             self._pending_streak = 0
             return []
@@ -507,8 +605,25 @@ class PlayerInventoryTracker:
         if self._pending_streak < self.debounce_frames:
             return []
 
+        # Mid-game first sight with >= 2 items establishes baseline snapshot without fabricating buys at 10:00.
+        if (
+            not self._initialized
+            and not allow_initial_emit
+            and game_clock_s is not None
+            and game_clock_s >= self.midgame_baseline_clock_s
+            and sum(observed.values()) >= 2
+        ):
+            self.confirmed = observed
+            self._slot_items = merged_slots
+            self._initialized = True
+            self._pending_key = None
+            self._pending_streak = 0
+            return []
+
         ops = diff_inventory(self.confirmed, observed, self.catalog)
         self.confirmed = observed
+        self._slot_items = merged_slots
+        self._initialized = True
         self._pending_key = None
         self._pending_streak = 0
 
@@ -518,13 +633,13 @@ class PlayerInventoryTracker:
         emitted: List[ItemPurchaseEvent] = []
         for action, eid, replaced in ops:
             if action != "sold":
-                existing_idx = self._find_recent_match(eid, game_clock_s, vod_time_s)
+                existing_idx = self._find_reconcilable_toast(eid)
                 if existing_idx is not None:
                     prev_ev = self.events[existing_idx]
                     earliest_clock = (
                         min(prev_ev.game_clock_s, game_clock_s)
                         if (prev_ev.game_clock_s is not None and game_clock_s is not None)
-                        else (prev_ev.game_clock_s or game_clock_s)
+                        else (prev_ev.game_clock_s if prev_ev.game_clock_s is not None else game_clock_s)
                     )
                     reconciled = replace(
                         prev_ev,
@@ -537,7 +652,8 @@ class PlayerInventoryTracker:
                     self.events[existing_idx] = reconciled
                     continue
 
-            self._seq += 1
+            self._action_counts[(eid, action)] += 1
+            copy_num = self._action_counts[(eid, action)]
             entry = self.catalog.by_id[eid]
             ev = ItemPurchaseEvent(
                 side=self.side,
@@ -553,7 +669,7 @@ class PlayerInventoryTracker:
                 vod_time_s=vod_time_s,
                 team_gold=team_gold,
                 confidence=mean_conf,
-                dedup_key=f"item:{self.side}:{self.slot}:{eid}:{action}:{self._seq}",
+                dedup_key=self._make_dedup_key(eid, action, game_clock_s, vod_time_s, copy_num),
             )
             self.events.append(ev)
             emitted.append(ev)
@@ -567,27 +683,42 @@ class PlayerInventoryTracker:
         vod_time_s: float,
         confidence: float,
         team_gold: Optional[int] = None,
+        scene: str = "IN_GAME",
+        is_valid: bool = True,
     ) -> Optional[ItemPurchaseEvent]:
-        """Ingest an MPL production item-purchase toast, deduplicating against grid within ±8s."""
-        if equip_id not in self.catalog.by_id:
+        """Ingest a floating item-completion toast, deduplicating against grid or duplicate toast frames."""
+        if not is_valid or scene not in GAMEPLAY_SCENES or equip_id not in self.catalog.by_id:
             return None
-        existing_idx = self._find_recent_match(equip_id, game_clock_s, vod_time_s)
-        if existing_idx is not None:
-            prev_ev = self.events[existing_idx]
+
+        # Dedupe repeated frames of the same floating toast (toasts stay on screen ~3s).
+        for idx in range(len(self.events) - 1, -1, -1):
+            prev_ev = self.events[idx]
+            if prev_ev.equip_id == equip_id and prev_ev.source in ("toast", "reconciled"):
+                ref_t = game_clock_s if (game_clock_s is not None and prev_ev.game_clock_s is not None) else vod_time_s
+                ev_t = prev_ev.game_clock_s if (game_clock_s is not None and prev_ev.game_clock_s is not None) else prev_ev.vod_time_s
+                if abs(ref_t - ev_t) <= self.toast_dedup_window_s:
+                    if confidence > prev_ev.confidence:
+                        self.events[idx] = replace(prev_ev, confidence=min(1.0, round(confidence, 4)))
+                    return None
+
+        existing_grid_idx = self._find_recent_grid_for_toast(equip_id, game_clock_s, vod_time_s)
+        if existing_grid_idx is not None:
+            prev_ev = self.events[existing_grid_idx]
             earliest_clock = (
                 min(prev_ev.game_clock_s, game_clock_s)
                 if (prev_ev.game_clock_s is not None and game_clock_s is not None)
-                else (prev_ev.game_clock_s or game_clock_s)
+                else (prev_ev.game_clock_s if prev_ev.game_clock_s is not None else game_clock_s)
             )
-            self.events[existing_idx] = replace(
+            self.events[existing_grid_idx] = replace(
                 prev_ev,
                 source="reconciled",
                 game_clock_s=earliest_clock,
-                confidence=max(prev_ev.confidence, round(confidence, 4)),
+                confidence=max(prev_ev.confidence, min(1.0, round(confidence, 4))),
             )
             return None
 
-        self._seq += 1
+        self._action_counts[(equip_id, "bought")] += 1
+        copy_num = self._action_counts[(equip_id, "bought")]
         entry = self.catalog.by_id[equip_id]
         ev = ItemPurchaseEvent(
             side=self.side,
@@ -603,10 +734,105 @@ class PlayerInventoryTracker:
             vod_time_s=vod_time_s,
             team_gold=team_gold,
             confidence=min(1.0, round(confidence, 4)),
-            dedup_key=f"item:{self.side}:{self.slot}:{equip_id}:toast:{self._seq}",
+            dedup_key=self._make_dedup_key(equip_id, "bought", game_clock_s, vod_time_s, copy_num),
         )
         self.events.append(ev)
+        self._unreconciled_toast_indices.append(len(self.events) - 1)
         return ev
+
+
+DEFAULT_ITEM_TOAST_ROIS = {
+    "item_toast_blue_slots": (0.1479, 0.3231, 0.0438, 0.4093),
+    "item_toast_red_slots": (0.8083, 0.3231, 0.0438, 0.4093),
+}
+
+
+def get_item_toast_boxes(
+    profile,
+    frame_w: int,
+    frame_h: int,
+) -> Dict[str, List[Tuple[int, int, int, int]]]:
+    """Return 5 per-player floating item-completion toast boxes per side from `profile`."""
+    from draftvision.detectors.spells import extract_slot_boxes
+    from draftvision.profiles import ROI
+
+    hud_cards = profile.groups.get("hud_cards") or {}
+    out: Dict[str, List[Tuple[int, int, int, int]]] = {}
+    for key, fallback_coords in DEFAULT_ITEM_TOAST_ROIS.items():
+        roi = hud_cards.get(key) or ROI(*fallback_coords)
+        out[key] = extract_slot_boxes(roi, frame_w, frame_h, n_slots=5)
+    return out
+
+
+class MatchItemToastDetector:
+    """Detects live floating per-player item-completion toasts across all 10 players."""
+
+    def __init__(
+        self,
+        profile,
+        matcher: ItemTemplateMatcher,
+        *,
+        heroes: Optional[Dict[Tuple[str, int], str]] = None,
+        player_spells: Optional[Dict[Tuple[str, int], Optional[str]]] = None,
+        min_score: float = 0.68,
+        min_margin: float = 0.04,
+        offsets: Sequence[int] = (-2, 0, 2),
+    ) -> None:
+        self.profile = profile
+        self.matcher = matcher
+        self.min_score = min_score
+        self.min_margin = min_margin
+        self.offsets = tuple(offsets)
+        self.player_spells = dict(player_spells or {})
+        heroes_map = heroes or {}
+        self.trackers: Dict[Tuple[str, int], PlayerInventoryTracker] = {
+            (side, slot): PlayerInventoryTracker(
+                side,
+                slot,
+                matcher.catalog,
+                hero=heroes_map.get((side, slot)),
+            )
+            for side in ("blue", "red")
+            for slot in range(5)
+        }
+
+    def scan_frame(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        scene: str,
+        is_valid: bool,
+        vod_time_s: float,
+        game_clock_s: Optional[float],
+    ) -> List[ItemPurchaseEvent]:
+        if not is_valid or scene not in GAMEPLAY_SCENES:
+            return []
+        h, w = frame_bgr.shape[:2]
+        boxes = get_item_toast_boxes(self.profile, w, h)
+        emitted: List[ItemPurchaseEvent] = []
+        for side in ("blue", "red"):
+            for slot, box in enumerate(boxes[f"item_toast_{side}_slots"]):
+                match = self.matcher.match_slot_with_offsets(
+                    frame_bgr,
+                    box,
+                    slot,
+                    offsets=self.offsets,
+                    min_score=self.min_score,
+                    min_margin=self.min_margin,
+                    player_spell=self.player_spells.get((side, slot)),
+                )
+                if match.equip_id is not None:
+                    ev = self.trackers[(side, slot)].observe_toast(
+                        match.equip_id,
+                        game_clock_s=game_clock_s,
+                        vod_time_s=vod_time_s,
+                        confidence=match.confidence,
+                        scene=scene,
+                        is_valid=is_valid,
+                    )
+                    if ev is not None:
+                        emitted.append(ev)
+        return emitted
 
 
 def save_item_purchases_to_db(
@@ -614,9 +840,10 @@ def save_item_purchases_to_db(
     match_id: str,
     events: Sequence[ItemPurchaseEvent],
 ) -> int:
-    """Persist ItemPurchaseEvent rows idempotently into `vod_item_purchases`."""
-    inserted = 0
+    """Persist ItemPurchaseEvent rows idempotently into `vod_item_purchases`, updating reconciled corrections."""
+    changed = 0
     for ev in events:
+        replaced_str = json.dumps(list(ev.replaced_equip_ids)) if ev.replaced_equip_ids else None
         cur = conn.execute(
             """
             INSERT INTO vod_item_purchases (
@@ -624,7 +851,25 @@ def save_item_purchases_to_db(
                 action, source, replaced_equip_ids_json,
                 game_clock_s, vod_time_s, team_gold, confidence, dedup_key
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(match_id, dedup_key) DO NOTHING
+            ON CONFLICT(match_id, dedup_key) DO UPDATE SET
+                source = CASE WHEN excluded.source = 'reconciled' THEN 'reconciled' ELSE vod_item_purchases.source END,
+                action = CASE WHEN excluded.action = 'upgraded' THEN 'upgraded' ELSE vod_item_purchases.action END,
+                replaced_equip_ids_json = COALESCE(excluded.replaced_equip_ids_json, vod_item_purchases.replaced_equip_ids_json),
+                game_clock_s = CASE
+                    WHEN excluded.game_clock_s IS NOT NULL AND (vod_item_purchases.game_clock_s IS NULL OR excluded.game_clock_s < vod_item_purchases.game_clock_s)
+                    THEN excluded.game_clock_s
+                    ELSE vod_item_purchases.game_clock_s
+                END,
+                confidence = CASE
+                    WHEN excluded.confidence IS NOT NULL AND (vod_item_purchases.confidence IS NULL OR excluded.confidence > vod_item_purchases.confidence)
+                    THEN excluded.confidence
+                    ELSE vod_item_purchases.confidence
+                END
+            WHERE (
+                (excluded.source = 'reconciled' AND vod_item_purchases.source != 'reconciled')
+                OR (excluded.action = 'upgraded' AND vod_item_purchases.action != 'upgraded')
+                OR (excluded.confidence IS NOT NULL AND (vod_item_purchases.confidence IS NULL OR excluded.confidence > vod_item_purchases.confidence))
+            )
             """,
             (
                 match_id,
@@ -636,7 +881,7 @@ def save_item_purchases_to_db(
                 ev.item_tier,
                 ev.action,
                 ev.source,
-                json.dumps(list(ev.replaced_equip_ids)) if ev.replaced_equip_ids else None,
+                replaced_str,
                 ev.game_clock_s,
                 ev.vod_time_s,
                 ev.team_gold,
@@ -644,6 +889,6 @@ def save_item_purchases_to_db(
                 ev.dedup_key,
             ),
         )
-        inserted += cur.rowcount
+        changed += cur.rowcount
     conn.commit()
-    return inserted
+    return changed

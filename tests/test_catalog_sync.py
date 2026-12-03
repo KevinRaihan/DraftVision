@@ -29,9 +29,9 @@ def test_parse_equipment_builds_dag_boot_blessing_edges_and_tiers():
     assert items[2206].tier == 2 and items[2206].components == (1001,) and items[2206].builds_into == (2207, 3212)
     assert items[2207].tier == 3 and items[2207].category == "core" and items[2207].components == (2206,)
 
-    # Plain T2 boots link to both Roam and Jungle blessed variants and sit at DAG tier 2.
-    assert items[1301].tier == 1
-    assert items[1511].tier == 1 and items[1511].category == "roam_boot"
+    # Tier-1 Boots (1301) builds into Roaming/Jungle T1 blessed boots (1511), which build into T2 blessed boots (3511).
+    assert items[1301].tier == 1 and 1511 in items[1301].builds_into
+    assert items[1511].category == "roam_boot" and 1301 in items[1511].components
     assert items[2301].tier == 2 and 3511 in items[2301].builds_into and 3411 in items[2301].builds_into
     assert items[3511].tier == 3 and 2301 in items[3511].components and 1511 in items[3511].components
     assert items[3411].tier == 3 and 2301 in items[3411].components
@@ -58,10 +58,13 @@ def test_download_one_checks_content_type_and_writes_atomically(tmp_path: Path):
     dest = tmp_path / "icon.png"
     with pytest.raises(ValueError, match="Non-image"):
         _download_one(_Sess(_Resp("text/html", b"<html>403</html>")), "https://x/a.png", dest, skip_existing=True)
+    # HTML error page falsely served as image/png must also be rejected.
+    with pytest.raises(ValueError, match="not a valid image"):
+        _download_one(_Sess(_Resp("image/png", b"<html>502</html>")), "https://x/a.png", dest, skip_existing=True)
     assert not dest.exists()
 
-    outcome = _download_one(_Sess(_Resp("image/png", b"\x89PNG\r\n")), "https://x/a.png", dest, skip_existing=True)
-    assert outcome == "downloaded" and dest.read_bytes() == b"\x89PNG\r\n"
+    outcome = _download_one(_Sess(_Resp("image/png", b"\x89PNG\r\n\x1a\n")), "https://x/a.png", dest, skip_existing=True)
+    assert outcome == "downloaded" and dest.read_bytes() == b"\x89PNG\r\n\x1a\n"
     assert list(tmp_path.glob("*.tmp")) == []
 
 

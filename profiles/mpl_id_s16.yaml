@@ -37,6 +37,8 @@ rois:
     red_spell_icons: [0.9385, 0.3664, 0.0198, 0.3663]
     item_toast_blue: [0.1146, 0.3056, 0.1354, 0.3889]
     item_toast_red: [0.7500, 0.3056, 0.1354, 0.3889]
+    item_toast_blue_slots: [0.1479, 0.3231, 0.0438, 0.4093]
+    item_toast_red_slots: [0.8083, 0.3231, 0.0438, 0.4093]
     scoreboard_panel: [0.1875, 0.7222, 0.6250, 0.2593]
 
   draft:

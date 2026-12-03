@@ -13,6 +13,12 @@ import cv2
 
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
+from draftvision.detectors.items import (
+    ItemCatalogIndex,
+    ItemTemplateMatcher,
+    MatchItemToastDetector,
+    save_item_purchases_to_db,
+)
 from draftvision.detectors.spells import (
     MatchSpellTracker,
     SpellTemplateMatcher,
@@ -129,6 +135,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--duration", type=float, default=15.0, help="Window duration in seconds")
     p_sp.add_argument("--db", default=None, help="Optional SQLite DB path to persist spell events")
     p_sp.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
+
+    p_it = sub.add_parser("analyze-items", help="Detect 10-player floating item-completion toasts on live VODs")
+    p_it.add_argument("--vod", required=True, help="Local MP4 path or YouTube VOD URL")
+    p_it.add_argument("--profile", required=True, help="YAML layout profile path")
+    p_it.add_argument("--catalog", default="data/catalog/catalog.json", help="Synced catalog.json path")
+    p_it.add_argument("--items-dir", default="data/assets/items", help="Synced item icons directory")
+    p_it.add_argument("--fps", type=float, default=1.0, help="Frame sampling rate in Hz")
+    p_it.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
+    p_it.add_argument("--duration", type=float, default=20.0, help="Window duration in seconds")
+    p_it.add_argument("--db", default=None, help="Optional SQLite DB path to persist item purchases")
+    p_it.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
     return parser
 
 
@@ -356,6 +373,59 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "frames": frame_count,
                     "gameplay_frames": gameplay_frames,
                     "detected_spells": detected_spells,
+                    "events": [e.as_dict() for e in all_events],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "analyze-items":
+        profile = load_profile(args.profile)
+        catalog = ItemCatalogIndex.from_catalog_json(args.catalog)
+        matcher = ItemTemplateMatcher(args.items_dir, catalog, size=32)
+        detector = MatchItemToastDetector(profile, matcher)
+        rapid = RapidOCREngine()
+        fsm = SceneStateMachine()
+
+        def _read_clock(crop):
+            text, conf = rapid.read_line(crop)
+            return (parse_game_clock(text), conf)
+
+        all_events = []
+        frame_count = 0
+        for frame in stream_frames(args.vod, fps=args.fps, start_s=args.start, duration_s=args.duration):
+            frame_count += 1
+            obs = observe_frame(
+                frame.image_bgr,
+                profile,
+                _read_clock,
+                frame_idx=frame.index,
+                vod_time_s=frame.vod_time_s,
+                text_reader=rapid.read_line,
+            )
+            dec = fsm.step(obs)
+            all_events.extend(
+                detector.scan_frame(
+                    frame.image_bgr,
+                    scene=dec.scene,
+                    is_valid=dec.is_valid,
+                    vod_time_s=frame.vod_time_s,
+                    game_clock_s=dec.game_clock_s,
+                )
+            )
+
+        if args.db and args.match_id:
+            conn = open_db(args.db)
+            ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
+            save_item_purchases_to_db(conn, args.match_id, all_events)
+            conn.close()
+
+        print(
+            json.dumps(
+                {
+                    "profile": profile.name,
+                    "frames": frame_count,
                     "events": [e.as_dict() for e in all_events],
                 },
                 indent=2,
