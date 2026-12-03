@@ -13,9 +13,12 @@ import cv2
 
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
+from draftvision.events import extract_core_events, save_events_to_db
 from draftvision.ocr.draft import HeroResolver, PortraitTemplateMatcher, parse_draft_frame
 from draftvision.ocr.engines import RapidOCREngine, parse_game_clock
+from draftvision.ocr.hud import HUDReader, save_hud_frames_to_db
 from draftvision.ocr.postgame import parse_postgame_frame
+from draftvision.ocr.smoother import smooth_hud_series
 from draftvision.profiles import (
     detect_profile_from_frame,
     load_profile,
@@ -95,6 +98,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_det.add_argument("--region", default=None, help="Optional region hint (e.g. ID, PH, GLOBAL)")
     p_det.add_argument("--season", default=None, help="Optional season hint (e.g. S16, M6)")
     p_det.add_argument("--title", default=None, help="Optional VOD title hint")
+
+    p_hud = sub.add_parser("analyze-hud", help="Run 3-tier HUD OCR, temporal smoother, and core event extraction")
+    p_hud.add_argument("--vod", required=True, help="Local MP4 path or YouTube VOD URL")
+    p_hud.add_argument("--profile", required=True, help="YAML layout profile path")
+    p_hud.add_argument("--fps", type=float, default=2.0, help="Frame sampling rate in Hz")
+    p_hud.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
+    p_hud.add_argument("--duration", type=float, default=15.0, help="Window duration in seconds")
+    p_hud.add_argument("--db", default=None, help="Optional SQLite DB path to persist HUD frames and events")
+    p_hud.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
     return parser
 
 
@@ -187,6 +199,45 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         )
         return 0 if matched is not None else 1
+
+    if args.command == "analyze-hud":
+        profile = load_profile(args.profile)
+        reader = HUDReader(profile)
+        fsm = SceneStateMachine()
+        raw_frames = []
+        for frame in stream_frames(args.vod, fps=args.fps, start_s=args.start, duration_s=args.duration):
+            obs = observe_frame(frame.image_bgr, profile, reader.read_clock, frame_idx=frame.index, vod_time_s=frame.vod_time_s)
+            dec = fsm.step(obs)
+            raw_frames.append(reader.read_frame(frame.image_bgr, dec))
+
+        smoothed = smooth_hud_series(raw_frames)
+        events = extract_core_events(smoothed)
+
+        if args.db and args.match_id:
+            conn = open_db(args.db)
+            conn.execute(
+                "INSERT OR IGNORE INTO vod_matches (match_id, source_url, profile_name) VALUES (?, ?, ?)",
+                (args.match_id, args.vod, profile.name),
+            )
+            save_hud_frames_to_db(conn, args.match_id, smoothed)
+            save_events_to_db(conn, args.match_id, events)
+            conn.close()
+
+        print(
+            json.dumps(
+                {
+                    "profile": profile.name,
+                    "frames": len(smoothed),
+                    "valid_frames": sum(1 for f in smoothed if f.is_valid),
+                    "tier1_hits": reader.tier1_hits,
+                    "tier2_hits": reader.tier2_hits,
+                    "events": [e.as_dict() for e in events],
+                    "sample_frames": [f.as_dict() for f in smoothed[:3]],
+                },
+                indent=2,
+            )
+        )
+        return 0
 
     return 2
 
