@@ -4,19 +4,46 @@ import numpy as np
 import pytest
 
 from draftvision.calibrate import render_roi_overlay, render_topbar_strip
-from draftvision.profiles import ROI, load_profile
+from draftvision.profiles import (
+    ROI,
+    load_profile,
+    load_profile_registry,
+    select_profile_by_metadata,
+)
 
 PROFILES_DIR = Path(__file__).resolve().parents[1] / "profiles"
 
 
 def test_mpl_profiles_load_and_convert_to_1080p_pixels():
-    for fname in ("mpl_id_s15.yaml", "mpl_id_s16.yaml", "m6_world.yaml"):
+    for fname in ("mpl_id_s15.yaml", "mpl_id_s16.yaml", "mpl_ph_s15.yaml", "m6_world.yaml"):
         profile = load_profile(PROFILES_DIR / fname)
         assert profile.reference_resolution == (1920, 1080)
         x1, y1, x2, y2 = profile.get("top_bar", "game_clock").to_pixels(1920, 1080)
         assert (x1, y1, x2 - x1, y2 - y1) == (921, 7, 80, 40)
         mx1, my1, mx2, my2 = profile.get("spatial", "minimap").to_pixels(1920, 1080)
         assert (mx1, my1, mx2, my2) == (0, 0, 280, 280)
+
+
+def test_profile_inheritance_and_metadata_selection(tmp_path: Path):
+    registry = load_profile_registry(PROFILES_DIR)
+    assert {"mpl_id_s16", "mpl_id_s15", "mpl_ph_s15", "m6_world"} <= set(registry)
+    assert registry["mpl_id_s15"].inherits == "mpl_id_s16.yaml"
+    assert registry["m6_world"].draft_layout == "bottom_dock"
+    assert registry["mpl_id_s16"].draft_layout == "side_columns"
+
+    assert select_profile_by_metadata(registry, competition="MPL", region="PH", season="S15").name == "mpl_ph_s15"
+    assert select_profile_by_metadata(registry, title="M6 World Championship Grand Final Game 5").name == "m6_world"
+    assert select_profile_by_metadata(registry, title="MPL ID Season 16 Grand Finals").name == "mpl_id_s16"
+    # Ambiguous competition without region/season returns None rather than guessing.
+    assert select_profile_by_metadata(registry, competition="MPL") is None
+
+    # Cyclic inheritance must be rejected at the boundary.
+    a = tmp_path / "a.yaml"
+    b = tmp_path / "b.yaml"
+    a.write_text("name: a\ninherits: b.yaml\n", encoding="utf-8")
+    b.write_text("name: b\ninherits: a.yaml\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Cyclic"):
+        load_profile(a)
 
 
 def test_roi_rejects_out_of_bounds_values():

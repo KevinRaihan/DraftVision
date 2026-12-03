@@ -1,12 +1,17 @@
-"""Typed broadcast layout profiles and normalized ROI validation."""
+"""Typed competition/region broadcast layout profiles, inheritance, and auto-detection."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
+import numpy as np
 import yaml
+
+VALID_DRAFT_LAYOUTS = ("bottom_dock", "side_columns")
+VALID_HUD_LAYOUTS = ("side_strips", "bottom_bar")
 
 
 @dataclass(frozen=True)
@@ -43,6 +48,13 @@ class LayoutProfile:
     description: str
     reference_resolution: Tuple[int, int]
     groups: Dict[str, Dict[str, ROI]]
+    competition: str = "unknown"
+    region: str = "GLOBAL"
+    season: str = ""
+    draft_layout: str = "side_columns"
+    hud_layout: str = "side_strips"
+    match_patterns: Tuple[str, ...] = ()
+    inherits: Optional[str] = None
 
     def iter_rois(self) -> Iterator[Tuple[str, str, ROI]]:
         for group_name, entries in self.groups.items():
@@ -52,24 +64,24 @@ class LayoutProfile:
     def get(self, group: str, name: str) -> ROI:
         return self.groups[group][name]
 
+    def top_bar_signature(self) -> Tuple[Tuple[str, ROI], ...]:
+        top = self.groups.get("top_bar") or {}
+        return tuple(sorted(top.items()))
 
-def load_profile(path: Path | str) -> LayoutProfile:
-    """Parse and validate a broadcast YAML profile at the config boundary."""
-    profile_path = Path(path)
-    raw = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"Profile {profile_path} must be a YAML mapping")
 
-    name = str(raw.get("name") or profile_path.stem)
-    description = str(raw.get("description") or "")
-    res = raw.get("reference_resolution", [1920, 1080])
-    if not (isinstance(res, list) and len(res) == 2 and all(isinstance(v, int) and v > 0 for v in res)):
-        raise ValueError(f"Invalid reference_resolution in {profile_path}: {res!r}")
+def _deep_merge_rois(
+    base: Dict[str, Dict[str, ROI]],
+    overrides: Dict[str, Dict[str, ROI]],
+) -> Dict[str, Dict[str, ROI]]:
+    merged: Dict[str, Dict[str, ROI]] = {g: dict(entries) for g, entries in base.items()}
+    for group_name, entries in overrides.items():
+        merged.setdefault(group_name, {}).update(entries)
+    return merged
 
-    raw_rois = raw.get("rois")
-    if not isinstance(raw_rois, dict) or not raw_rois:
-        raise ValueError(f"Profile {profile_path} defines no rois")
 
+def _parse_rois_dict(raw_rois: object, profile_path: Path) -> Dict[str, Dict[str, ROI]]:
+    if not isinstance(raw_rois, dict):
+        raise ValueError(f"Profile {profile_path} rois must be a mapping")
     groups: Dict[str, Dict[str, ROI]] = {}
     for group_name, entries in raw_rois.items():
         if not isinstance(entries, dict):
@@ -80,10 +92,290 @@ def load_profile(path: Path | str) -> LayoutProfile:
                 raise ValueError(f"ROI {group_name}.{roi_name} must be [x, y, w, h]")
             parsed_group[str(roi_name)] = ROI(*(float(c) for c in coords))
         groups[str(group_name)] = parsed_group
+    return groups
+
+
+def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> LayoutProfile:
+    """Parse and validate a competition/region YAML profile with optional `inherits`."""
+    profile_path = Path(path).resolve()
+    seen = set(_seen or ())
+    if profile_path in seen:
+        raise ValueError(f"Cyclic profile inheritance detected at {profile_path}")
+    seen.add(profile_path)
+
+    raw = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Profile {profile_path} must be a YAML mapping")
+
+    parent: Optional[LayoutProfile] = None
+    inherits_rel = raw.get("inherits")
+    if inherits_rel:
+        parent_path = (profile_path.parent / str(inherits_rel)).resolve()
+        parent = load_profile(parent_path, _seen=seen)
+
+    name = str(raw.get("name") or profile_path.stem)
+    description = str(raw.get("description") or (parent.description if parent else ""))
+
+    if "reference_resolution" in raw:
+        res = raw["reference_resolution"]
+        if not (isinstance(res, list) and len(res) == 2 and all(isinstance(v, int) and v > 0 for v in res)):
+            raise ValueError(f"Invalid reference_resolution in {profile_path}: {res!r}")
+        reference_resolution = (res[0], res[1])
+    elif parent is not None:
+        reference_resolution = parent.reference_resolution
+    else:
+        reference_resolution = (1920, 1080)
+
+    raw_rois = raw.get("rois")
+    own_groups = _parse_rois_dict(raw_rois, profile_path) if raw_rois is not None else {}
+    groups = _deep_merge_rois(parent.groups, own_groups) if parent is not None else own_groups
+    if not groups:
+        raise ValueError(f"Profile {profile_path} defines no rois")
+
+    competition = str(raw.get("competition") or (parent.competition if parent else "unknown"))
+    region = str(raw.get("region") or (parent.region if parent else "GLOBAL"))
+    season = str(raw.get("season") if "season" in raw else (parent.season if parent else ""))
+
+    draft_layout = str(raw.get("draft_layout") or (parent.draft_layout if parent else "side_columns"))
+    if draft_layout not in VALID_DRAFT_LAYOUTS:
+        raise ValueError(f"Invalid draft_layout {draft_layout!r} in {profile_path}")
+
+    hud_layout = str(raw.get("hud_layout") or (parent.hud_layout if parent else "side_strips"))
+    if hud_layout not in VALID_HUD_LAYOUTS:
+        raise ValueError(f"Invalid hud_layout {hud_layout!r} in {profile_path}")
+
+    raw_patterns = raw.get("match_patterns")
+    patterns = tuple(str(p) for p in raw_patterns) if isinstance(raw_patterns, list) else ()
 
     return LayoutProfile(
         name=name,
         description=description,
-        reference_resolution=(res[0], res[1]),
+        reference_resolution=reference_resolution,
         groups=groups,
+        competition=competition,
+        region=region,
+        season=season,
+        draft_layout=draft_layout,
+        hud_layout=hud_layout,
+        match_patterns=patterns,
+        inherits=str(inherits_rel) if inherits_rel else None,
     )
+
+
+def load_profile_registry(profiles_dir: Path | str) -> Dict[str, LayoutProfile]:
+    """Load every `*.yaml` broadcast layout profile in `profiles_dir`."""
+    root = Path(profiles_dir)
+    if not root.exists():
+        raise FileNotFoundError(f"Profiles directory not found: {root}")
+    registry: Dict[str, LayoutProfile] = {}
+    for yml in sorted(root.glob("*.yaml")):
+        prof = load_profile(yml)
+        registry[prof.name] = prof
+    return registry
+
+
+def select_profile_by_metadata(
+    registry: Dict[str, LayoutProfile],
+    *,
+    competition: Optional[str] = None,
+    region: Optional[str] = None,
+    season: Optional[str] = None,
+    title: Optional[str] = None,
+) -> Optional[LayoutProfile]:
+    """Select a profile by explicit competition/region/season tags or VOD title patterns."""
+    candidates = list(registry.values())
+
+    if competition or region or season:
+        filtered = []
+        for p in candidates:
+            if competition and p.competition.lower() != competition.strip().lower():
+                continue
+            if region and p.region.lower() != region.strip().lower():
+                continue
+            if season and p.season.lower() != season.strip().lower():
+                continue
+            filtered.append(p)
+        if len(filtered) == 1:
+            return filtered[0]
+        if filtered:
+            candidates = filtered
+
+    if title:
+        matched = [
+            p for p in candidates
+            if any(re.search(pat, title, re.IGNORECASE) for pat in p.match_patterns)
+        ]
+        if len(matched) == 1:
+            return matched[0]
+
+    return None
+
+
+@dataclass(frozen=True)
+class ProfileMatchScore:
+    profile_name: str
+    competition: str
+    region: str
+    season: str
+    score: float
+    has_minimap: bool
+    clock_s: Optional[float]
+    blue_gold: Optional[int]
+    red_gold: Optional[int]
+    blue_kills: Optional[int]
+    red_kills: Optional[int]
+
+
+def _parse_int_digits(text: Optional[str]) -> Optional[int]:
+    if not text:
+        return None
+    digits = re.sub(r"[^\d]", "", text.replace("O", "0").replace("o", "0").replace("I", "1").replace("l", "1"))
+    if not digits or len(digits) > 3:
+        return None
+    return int(digits)
+
+
+def score_profile_on_frame(
+    frame_bgr: np.ndarray,
+    profile: LayoutProfile,
+    rapid_engine=None,
+) -> ProfileMatchScore:
+    """Score how cleanly a profile's ROIs extract valid live HUD values from `frame_bgr`."""
+    from draftvision.ocr.engines import RapidOCREngine, parse_game_clock, parse_gold_value
+    from draftvision.scene import detect_minimap_present
+
+    ocr = rapid_engine or RapidOCREngine()
+    h, w = frame_bgr.shape[:2]
+    has_minimap = detect_minimap_present(frame_bgr, profile)
+
+    def _crop(group: str, key: str) -> Optional[np.ndarray]:
+        if group not in profile.groups or key not in profile.groups[group]:
+            return None
+        x1, y1, x2, y2 = profile.get(group, key).to_pixels(w, h)
+        return frame_bgr[y1:y2, x1:x2]
+
+    def _read(group: str, key: str) -> Tuple[Optional[str], float]:
+        c = _crop(group, key)
+        if c is None or c.size == 0:
+            return (None, 0.0)
+        return ocr.read_line(c)
+
+    clk_txt, clk_conf = _read("top_bar", "game_clock")
+    clock_s = parse_game_clock(clk_txt)
+
+    bg_txt, bg_conf = _read("top_bar", "blue_gold")
+    blue_gold = parse_gold_value(bg_txt) if bg_txt and ("k" in bg_txt.lower() or (parse_gold_value(bg_txt) or 0) >= 1000) else None
+
+    rg_txt, rg_conf = _read("top_bar", "red_gold")
+    red_gold = parse_gold_value(rg_txt) if rg_txt and ("k" in rg_txt.lower() or (parse_gold_value(rg_txt) or 0) >= 1000) else None
+
+    bk_txt, bk_conf = _read("top_bar", "blue_kills")
+    blue_kills = _parse_int_digits(bk_txt)
+
+    rk_txt, rk_conf = _read("top_bar", "red_kills")
+    red_kills = _parse_int_digits(rk_txt)
+
+    # Weighted validity score in [0, 1]: gold & kills positions differentiate competitions best.
+    score = 0.0
+    if has_minimap:
+        score += 0.15
+    if clock_s is not None:
+        score += 0.25 * min(1.0, clk_conf)
+    if blue_gold is not None and 500 <= blue_gold <= 200000:
+        score += 0.20 * min(1.0, bg_conf)
+    if red_gold is not None and 500 <= red_gold <= 200000:
+        score += 0.20 * min(1.0, rg_conf)
+    if blue_kills is not None and 0 <= blue_kills <= 99:
+        score += 0.10 * min(1.0, bk_conf)
+    if red_kills is not None and 0 <= red_kills <= 99:
+        score += 0.10 * min(1.0, rk_conf)
+
+    return ProfileMatchScore(
+        profile_name=profile.name,
+        competition=profile.competition,
+        region=profile.region,
+        season=profile.season,
+        score=round(score, 4),
+        has_minimap=has_minimap,
+        clock_s=clock_s,
+        blue_gold=blue_gold,
+        red_gold=red_gold,
+        blue_kills=blue_kills,
+        red_kills=red_kills,
+    )
+
+
+def detect_profile_from_frame(
+    frame_bgr: np.ndarray,
+    registry: Dict[str, LayoutProfile],
+    *,
+    rapid_engine=None,
+    competition: Optional[str] = None,
+    region: Optional[str] = None,
+    season: Optional[str] = None,
+    title: Optional[str] = None,
+    min_score: float = 0.65,
+    min_margin: float = 0.08,
+) -> Tuple[Optional[LayoutProfile], List[ProfileMatchScore]]:
+    """
+    Auto-detect the matching competition/region profile from a live gameplay frame.
+
+    Scores unique top-bar geometries once, applies optional metadata tie-breaking
+    among profiles that inherit identical coordinates, and returns `None` when no
+    profile clears `min_score` or distinct geometries are ambiguous (ADR-0007).
+    """
+    from draftvision.ocr.engines import RapidOCREngine
+
+    meta_pick = select_profile_by_metadata(
+        registry, competition=competition, region=region, season=season, title=title
+    )
+    ocr = rapid_engine or RapidOCREngine()
+
+    # Score each distinct top-bar geometry once so inherited profiles reuse the same OCR pass.
+    sig_cache: Dict[Tuple[Tuple[str, ROI], ...], ProfileMatchScore] = {}
+    scores: List[ProfileMatchScore] = []
+    for prof in registry.values():
+        sig = prof.top_bar_signature()
+        if sig in sig_cache:
+            cached = sig_cache[sig]
+            scores.append(
+                ProfileMatchScore(
+                    profile_name=prof.name,
+                    competition=prof.competition,
+                    region=prof.region,
+                    season=prof.season,
+                    score=cached.score,
+                    has_minimap=cached.has_minimap,
+                    clock_s=cached.clock_s,
+                    blue_gold=cached.blue_gold,
+                    red_gold=cached.red_gold,
+                    blue_kills=cached.blue_kills,
+                    red_kills=cached.red_kills,
+                )
+            )
+        else:
+            s = score_profile_on_frame(frame_bgr, prof, rapid_engine=ocr)
+            sig_cache[sig] = s
+            scores.append(s)
+
+    scores.sort(key=lambda s: (-s.score, s.inherits if hasattr(s, "inherits") else 0, s.profile_name))
+    if not scores or scores[0].score < min_score:
+        return (None, scores)
+
+    top_score = scores[0].score
+    top_sig = registry[scores[0].profile_name].top_bar_signature()
+
+    # Check margin against the strongest profile with a *different* top-bar geometry.
+    runner_up_other = next(
+        (s for s in scores[1:] if registry[s.profile_name].top_bar_signature() != top_sig),
+        None,
+    )
+    if runner_up_other is not None and (top_score - runner_up_other.score) < min_margin:
+        return (None, scores)
+
+    # Among profiles sharing the winning geometry, prefer metadata match, else root (non-inheriting) profile.
+    tied = [s for s in scores if registry[s.profile_name].top_bar_signature() == top_sig]
+    if meta_pick is not None and any(s.profile_name == meta_pick.name for s in tied):
+        return (meta_pick, scores)
+    roots = [registry[s.profile_name] for s in tied if registry[s.profile_name].inherits is None]
+    return (roots[0] if roots else registry[tied[0].profile_name], scores)

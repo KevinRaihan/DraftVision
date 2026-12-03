@@ -281,6 +281,16 @@ def _split_horizontal(crop: np.ndarray, count: int) -> List[np.ndarray]:
     return slices
 
 
+def _split_vertical(crop: np.ndarray, count: int) -> List[np.ndarray]:
+    h = crop.shape[0]
+    slices: List[np.ndarray] = []
+    for i in range(count):
+        y1 = int(round(i * h / count))
+        y2 = int(round((i + 1) * h / count))
+        slices.append(crop[y1:max(y1 + 1, y2), :])
+    return slices
+
+
 def parse_draft_frame(
     frame_bgr: np.ndarray,
     profile: LayoutProfile,
@@ -300,14 +310,18 @@ def parse_draft_frame(
         crops[team_key] = frame_bgr[y1:y2, x1:x2]
 
     card_crops: Dict[str, np.ndarray] = {}
+    is_bottom_dock = profile.draft_layout == "bottom_dock"
     for side in ("blue", "red"):
         x1, y1, x2, y2 = profile.get("draft", f"{side}_picks").to_pixels(w, h)
         panel = frame_bgr[y1:y2, x1:x2]
-        cards = _split_horizontal(panel, 5)
+        cards = _split_horizontal(panel, 5) if is_bottom_dock else _split_vertical(panel, 5)
         for idx, card in enumerate(cards):
             card_crops[f"{side}_card_{idx}"] = card
-            footer_y = int(card.shape[0] * 0.78)
-            crops[f"{side}_footer_{idx}"] = card[footer_y:, :]
+            if is_bottom_dock:
+                footer_y = int(card.shape[0] * 0.78)
+                crops[f"{side}_footer_{idx}"] = card[footer_y:, :]
+            else:
+                crops[f"{side}_footer_{idx}"] = card
 
     ocr_results = vision.read_crops_parallel(crops, max_workers=4, upscale=3.0)
 

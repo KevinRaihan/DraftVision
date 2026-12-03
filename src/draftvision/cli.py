@@ -16,7 +16,11 @@ from draftvision.catalog.sync import sync_catalog
 from draftvision.ocr.draft import HeroResolver, PortraitTemplateMatcher, parse_draft_frame
 from draftvision.ocr.engines import RapidOCREngine, parse_game_clock
 from draftvision.ocr.postgame import parse_postgame_frame
-from draftvision.profiles import load_profile
+from draftvision.profiles import (
+    detect_profile_from_frame,
+    load_profile,
+    load_profile_registry,
+)
 from draftvision.scene import SceneStateMachine, observe_frame
 from draftvision.schema import TABLE_NAMES, open_db
 from draftvision.video import stream_frames
@@ -83,6 +87,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_pg.add_argument("--image", required=True, help="Path to 1080p post-game PNG/JPG")
     p_pg.add_argument("--profile", required=True, help="YAML layout profile path")
     p_pg.add_argument("--catalog", default="data/catalog/catalog.json", help="Synced catalog.json path")
+
+    p_det = sub.add_parser("detect-profile", help="Auto-detect matching competition/region overlay profile from a frame")
+    p_det.add_argument("--image", required=True, help="Path to 1080p in-game PNG/JPG")
+    p_det.add_argument("--profiles-dir", default="profiles", help="Directory of YAML broadcast profiles")
+    p_det.add_argument("--competition", default=None, help="Optional competition hint (e.g. MPL, M-Series)")
+    p_det.add_argument("--region", default=None, help="Optional region hint (e.g. ID, PH, GLOBAL)")
+    p_det.add_argument("--season", default=None, help="Optional season hint (e.g. S16, M6)")
+    p_det.add_argument("--title", default=None, help="Optional VOD title hint")
     return parser
 
 
@@ -148,6 +160,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         result = parse_postgame_frame(img, profile, resolver=resolver)
         print(json.dumps(result.as_dict(), indent=2))
         return 0
+
+    if args.command == "detect-profile":
+        registry = load_profile_registry(args.profiles_dir)
+        img = cv2.imread(args.image, cv2.IMREAD_COLOR)
+        if img is None:
+            raise RuntimeError(f"Could not read image {args.image}")
+        matched, scores = detect_profile_from_frame(
+            img,
+            registry,
+            competition=args.competition,
+            region=args.region,
+            season=args.season,
+            title=args.title,
+        )
+        print(
+            json.dumps(
+                {
+                    "matched_profile": matched.name if matched else None,
+                    "competition": matched.competition if matched else None,
+                    "region": matched.region if matched else None,
+                    "season": matched.season if matched else None,
+                    "scores": [asdict(s) for s in scores],
+                },
+                indent=2,
+            )
+        )
+        return 0 if matched is not None else 1
 
     return 2
 

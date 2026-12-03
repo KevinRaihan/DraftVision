@@ -1,9 +1,16 @@
 name: mpl_id_s16
-description: "MPL ID Season 16 / M-Series 1920x1080 broadcast HUD layout"
+competition: MPL
+region: ID
+season: S16
+draft_layout: side_columns
+hud_layout: side_strips
+match_patterns:
+  - 'mpl\s*id\s*(s|season\s*)?16'
+description: "MPL ID Season 16 1920x1080 broadcast HUD layout (verified against MPL ID S16 GF)"
 reference_resolution: [1920, 1080]
 
 # Normalized [x, y, w, h] coordinates relative to 1920x1080.
-# Top-bar anchors verified against 1080p MPL tournament overlays.
+# Top-bar anchors verified against live 1080p MPL ID S16 broadcast.
 rois:
   top_bar:
     blue_lord: [0.3021, 0.0111, 0.0177, 0.0361]      # 580, 12, 34x39

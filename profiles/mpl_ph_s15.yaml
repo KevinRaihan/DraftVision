@@ -1,0 +1,8 @@
+name: mpl_ph_s15
+inherits: mpl_id_s16.yaml
+competition: MPL
+region: PH
+season: S15
+match_patterns:
+  - 'mpl\s*ph\s*(s|season\s*)?15'
+description: "MPL PH Season 15 1920x1080 broadcast HUD layout (override region-specific ROIs after calibrate)"

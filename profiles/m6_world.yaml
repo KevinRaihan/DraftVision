@@ -1,4 +1,11 @@
 name: m6_world
+competition: M-Series
+region: GLOBAL
+season: M6
+draft_layout: bottom_dock
+hud_layout: side_strips
+match_patterns:
+  - 'm6\s*(world|championship|grand\s*final)'
 description: "M6 World Championship 1920x1080 broadcast HUD layout (verified against M6 GF Game 5)"
 reference_resolution: [1920, 1080]
 
