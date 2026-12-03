@@ -7,6 +7,7 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from typing import Dict, Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
 
 from draftvision.ocr.engines import (
@@ -42,9 +43,16 @@ class HUDFrameReading:
     blue_lords: Optional[int] = None
     red_lords: Optional[int] = None
     lords_confidence: Optional[float] = None
+    game_index: int = 0
+    pause_started_vod_s: Optional[float] = None
 
     def as_dict(self) -> Dict:
         return asdict(self)
+
+
+def vod_time_to_frame_key(vod_time_s: float) -> int:
+    """Convert absolute VOD timestamp (seconds) to a deterministic millisecond row key."""
+    return max(0, int(round(vod_time_s * 1000.0)))
 
 
 def parse_counter_int(text: Optional[str], *, min_val: int = 0, max_val: int = 99) -> Optional[int]:
@@ -61,12 +69,44 @@ def parse_counter_int(text: Optional[str], *, min_val: int = 0, max_val: int = 9
     return val
 
 
+def ensure_match_row(
+    conn: sqlite3.Connection,
+    match_id: str,
+    *,
+    source_url: Optional[str] = None,
+    profile_name: Optional[str] = None,
+) -> None:
+    """Create or validate `vod_matches` row; refuse binding an existing match_id to a different source_url."""
+    existing = conn.execute(
+        "SELECT source_url, profile_name FROM vod_matches WHERE match_id = ?",
+        (match_id,),
+    ).fetchone()
+    if existing is not None:
+        prev_url = existing["source_url"]
+        if prev_url and source_url and prev_url != source_url:
+            raise ValueError(
+                f"match_id {match_id!r} already exists with source_url={prev_url!r}; "
+                f"refusing overwrite with {source_url!r}"
+            )
+        if not prev_url and source_url:
+            conn.execute(
+                "UPDATE vod_matches SET source_url = COALESCE(source_url, ?), profile_name = COALESCE(profile_name, ?) WHERE match_id = ?",
+                (source_url, profile_name, match_id),
+            )
+        return
+    conn.execute(
+        "INSERT INTO vod_matches (match_id, source_url, profile_name) VALUES (?, ?, ?)",
+        (match_id, source_url, profile_name),
+    )
+
+
 class HUDReader:
     """
-    Profile-driven top-bar HUD OCR using Tier 1 fixed-font NCC with Tier 2 RapidOCR fallback.
+    Profile-driven top-bar HUD OCR using Tier 1 consensus fixed-font NCC with Tier 2 RapidOCR fallback.
 
-    Enforces ADR-0007: non-live frames (`is_valid=False`) emit all-NULL telemetry, and
-    any field below `min_confidence` or absent from the active broadcast profile stays `None`.
+    Enforces ADR-0007: non-live frames (`is_valid=False`) emit all-NULL telemetry, single-digit
+    counter reads that disagree on padded 3x re-OCR or stored templates are rejected rather than
+    learned, and Tier 1 periodically re-verifies against Tier 2.
     """
 
     def __init__(
@@ -76,13 +116,16 @@ class HUDReader:
         rapid_engine: Optional[RapidOCREngine] = None,
         digit_matcher: Optional[FixedFontDigitMatcher] = None,
         min_confidence: float = 0.55,
+        reverify_interval: int = 10,
     ) -> None:
         self.profile = profile
         self.rapid = rapid_engine or RapidOCREngine()
         self.tier1 = digit_matcher if digit_matcher is not None else FixedFontDigitMatcher()
         self.min_confidence = min_confidence
+        self.reverify_interval = max(1, reverify_interval)
         self.tier1_hits = 0
         self.tier2_hits = 0
+        self._tier1_since_verify: Dict[str, int] = {}
 
     def _crop(self, frame_bgr: np.ndarray, key: str) -> Optional[np.ndarray]:
         top_bar = self.profile.groups.get("top_bar") or {}
@@ -100,22 +143,55 @@ class HUDReader:
             return f"{self.profile.name}:counters"
         return None
 
+    def _read_padded_upscale(self, crop: np.ndarray) -> Tuple[Optional[str], float]:
+        up = cv2.resize(crop, (0, 0), fx=3, fy=3, interpolation=cv2.INTER_LANCZOS4)
+        padded = cv2.copyMakeBorder(up, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=(20, 20, 20))
+        return self.rapid.read_line(padded)
+
     def _read_text(self, frame_bgr: np.ndarray, key: str) -> Tuple[Optional[str], float]:
         crop = self._crop(frame_bgr, key)
         if crop is None:
             return (None, 0.0)
         roi_tag = self._font_bank_key(key)
 
-        if roi_tag is not None:
+        needs_reverify = (
+            roi_tag is not None
+            and self._tier1_since_verify.get(key, 0) >= self.reverify_interval
+        )
+        if roi_tag is not None and not needs_reverify:
             t1_txt, t1_conf = self.tier1.read(roi_tag, crop)
             if t1_txt is not None and t1_conf >= self.min_confidence:
                 self.tier1_hits += 1
+                self._tier1_since_verify[key] = self._tier1_since_verify.get(key, 0) + 1
                 return (t1_txt, t1_conf)
 
         t2_txt, t2_conf = self.rapid.read_line(crop)
         self.tier2_hits += 1
-        if roi_tag is not None and t2_txt and t2_conf >= 0.85:
-            self.tier1.learn(roi_tag, crop, t2_txt)
+        self._tier1_since_verify[key] = 0
+
+        if roi_tag is None:
+            return (t2_txt, t2_conf)
+
+        cleaned = re.sub(r"\s+", "", t2_txt or "")
+        # Cross-check small single-digit '1' reads against padded 3x upscale to catch clipped '7' -> '1'.
+        disagreed = False
+        if cleaned == "1" and crop.shape[0] <= 48 and crop.shape[1] <= 48:
+            up_txt, up_conf = self._read_padded_upscale(crop)
+            up_clean = re.sub(r"\s+", "", up_txt or "")
+            if up_clean.isdigit() and up_clean != cleaned and up_conf >= 0.65:
+                disagreed = True
+                if up_clean == "7":
+                    t2_txt, t2_conf = ("7", up_conf)
+                    cleaned = "7"
+                else:
+                    return (None, 0.0)
+
+        # Reject any Tier-2 read whose glyph contradicts an already-learned template for that digit.
+        if cleaned.isdigit() and not self.tier1.verify(roi_tag, crop, cleaned):
+            return (None, 0.0)
+
+        if cleaned.isdigit() and t2_conf >= 0.85 and not disagreed:
+            self.tier1.learn(roi_tag, crop, cleaned, confidence=t2_conf)
         return (t2_txt, t2_conf)
 
     def read_clock(self, clock_crop: np.ndarray) -> Tuple[Optional[float], float]:
@@ -155,12 +231,15 @@ class HUDReader:
 
     def read_frame(self, frame_bgr: np.ndarray, decision: SceneDecision) -> HUDFrameReading:
         """Read all top-bar metrics for one frame, respecting SceneDecision validity."""
+        abs_key = vod_time_to_frame_key(decision.vod_time_s)
         if not decision.is_valid:
             return HUDFrameReading(
-                frame_idx=decision.frame_idx,
+                frame_idx=abs_key,
                 vod_time_s=decision.vod_time_s,
                 scene=decision.scene,
                 is_valid=False,
+                game_index=decision.game_index,
+                pause_started_vod_s=decision.pause_started_vod_s,
             )
 
         b_kills, r_kills, kills_conf = self._read_pair_int(frame_bgr, "blue_kills", "red_kills", max_val=99)
@@ -170,7 +249,7 @@ class HUDReader:
         b_lords, r_lords, lords_conf = self._read_pair_int(frame_bgr, "blue_lord", "red_lord", max_val=15)
 
         return HUDFrameReading(
-            frame_idx=decision.frame_idx,
+            frame_idx=abs_key,
             vod_time_s=decision.vod_time_s,
             scene=decision.scene,
             is_valid=True,
@@ -191,6 +270,8 @@ class HUDReader:
             blue_lords=b_lords,
             red_lords=r_lords,
             lords_confidence=lords_conf,
+            game_index=decision.game_index,
+            pause_started_vod_s=decision.pause_started_vod_s,
         )
 
 
@@ -199,8 +280,9 @@ def save_hud_frames_to_db(
     match_id: str,
     frames: Sequence[HUDFrameReading],
 ) -> int:
-    """Persist HUDFrameReading rows into `vod_hud_frames`."""
+    """Persist HUDFrameReading rows keyed on absolute VOD time without overwriting valid rows with NULLs."""
     for f in frames:
+        row_key = vod_time_to_frame_key(f.vod_time_s)
         conn.execute(
             """
             INSERT INTO vod_hud_frames (
@@ -213,29 +295,30 @@ def save_hud_frames_to_db(
                 blue_lords, red_lords, lords_confidence
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(match_id, frame_idx) DO UPDATE SET
-                scene=excluded.scene,
-                is_valid=excluded.is_valid,
-                game_clock_s=excluded.game_clock_s,
-                clock_confidence=excluded.clock_confidence,
-                blue_kills=excluded.blue_kills,
-                red_kills=excluded.red_kills,
-                kills_confidence=excluded.kills_confidence,
-                blue_gold=excluded.blue_gold,
-                red_gold=excluded.red_gold,
-                gold_confidence=excluded.gold_confidence,
-                blue_turrets=excluded.blue_turrets,
-                red_turrets=excluded.red_turrets,
-                turrets_confidence=excluded.turrets_confidence,
-                blue_turtles=excluded.blue_turtles,
-                red_turtles=excluded.red_turtles,
-                turtles_confidence=excluded.turtles_confidence,
-                blue_lords=excluded.blue_lords,
-                red_lords=excluded.red_lords,
-                lords_confidence=excluded.lords_confidence
+                vod_time_s = CASE WHEN excluded.is_valid = 1 OR vod_hud_frames.is_valid = 0 THEN excluded.vod_time_s ELSE vod_hud_frames.vod_time_s END,
+                scene = CASE WHEN excluded.is_valid = 1 OR vod_hud_frames.is_valid = 0 THEN excluded.scene ELSE vod_hud_frames.scene END,
+                is_valid = CASE WHEN vod_hud_frames.is_valid = 1 OR excluded.is_valid = 1 THEN 1 ELSE 0 END,
+                game_clock_s = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.game_clock_s, vod_hud_frames.game_clock_s) ELSE vod_hud_frames.game_clock_s END,
+                clock_confidence = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.clock_confidence, vod_hud_frames.clock_confidence) ELSE vod_hud_frames.clock_confidence END,
+                blue_kills = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.blue_kills, vod_hud_frames.blue_kills) ELSE vod_hud_frames.blue_kills END,
+                red_kills = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.red_kills, vod_hud_frames.red_kills) ELSE vod_hud_frames.red_kills END,
+                kills_confidence = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.kills_confidence, vod_hud_frames.kills_confidence) ELSE vod_hud_frames.kills_confidence END,
+                blue_gold = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.blue_gold, vod_hud_frames.blue_gold) ELSE vod_hud_frames.blue_gold END,
+                red_gold = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.red_gold, vod_hud_frames.red_gold) ELSE vod_hud_frames.red_gold END,
+                gold_confidence = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.gold_confidence, vod_hud_frames.gold_confidence) ELSE vod_hud_frames.gold_confidence END,
+                blue_turrets = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.blue_turrets, vod_hud_frames.blue_turrets) ELSE vod_hud_frames.blue_turrets END,
+                red_turrets = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.red_turrets, vod_hud_frames.red_turrets) ELSE vod_hud_frames.red_turrets END,
+                turrets_confidence = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.turrets_confidence, vod_hud_frames.turrets_confidence) ELSE vod_hud_frames.turrets_confidence END,
+                blue_turtles = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.blue_turtles, vod_hud_frames.blue_turtles) ELSE vod_hud_frames.blue_turtles END,
+                red_turtles = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.red_turtles, vod_hud_frames.red_turtles) ELSE vod_hud_frames.red_turtles END,
+                turtles_confidence = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.turtles_confidence, vod_hud_frames.turtles_confidence) ELSE vod_hud_frames.turtles_confidence END,
+                blue_lords = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.blue_lords, vod_hud_frames.blue_lords) ELSE vod_hud_frames.blue_lords END,
+                red_lords = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.red_lords, vod_hud_frames.red_lords) ELSE vod_hud_frames.red_lords END,
+                lords_confidence = CASE WHEN excluded.is_valid = 1 THEN COALESCE(excluded.lords_confidence, vod_hud_frames.lords_confidence) ELSE vod_hud_frames.lords_confidence END
             """,
             (
                 match_id,
-                f.frame_idx,
+                row_key,
                 f.vod_time_s,
                 f.scene,
                 1 if f.is_valid else 0,

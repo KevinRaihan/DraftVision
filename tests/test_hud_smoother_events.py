@@ -1,11 +1,24 @@
+from pathlib import Path
+
 import cv2
 import numpy as np
+import pytest
 
 from draftvision.events import extract_core_events, save_events_to_db
 from draftvision.ocr.engines import FixedFontDigitMatcher
-from draftvision.ocr.hud import HUDFrameReading, save_hud_frames_to_db
+from draftvision.ocr.hud import (
+    HUDFrameReading,
+    HUDReader,
+    ensure_match_row,
+    save_hud_frames_to_db,
+)
 from draftvision.ocr.smoother import smooth_hud_series
+from draftvision.profiles import load_profile
+from draftvision.scene import SceneDecision
 from draftvision.schema import open_db
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+M6_FRAME_1200 = REPO_ROOT / "outputs" / "calibrate_m6_postgame" / "frame_1200s.png"
 
 
 def _render_digit_crop(text: str) -> np.ndarray:
@@ -14,73 +27,117 @@ def _render_digit_crop(text: str) -> np.ndarray:
     return canvas
 
 
-def test_fixed_font_digit_matcher_learns_and_matches():
-    matcher = FixedFontDigitMatcher()
-    assert matcher.learn("m6:kills", _render_digit_crop("012"), "012")
-    assert matcher.learn("m6:kills", _render_digit_crop("345"), "345")
-    assert matcher.learn("m6:kills", _render_digit_crop("678"), "678")
-    assert matcher.learn("m6:kills", _render_digit_crop("90"), "90")
+def test_fixed_font_digit_matcher_requires_consensus_and_rejects_dissimilar_glyphs():
+    matcher = FixedFontDigitMatcher(min_agree_reads=3)
+    crop_1 = _render_digit_crop("1")
+    crop_7 = _render_digit_crop("7")
 
-    txt, conf = matcher.read("m6:kills", _render_digit_crop("37"))
-    assert txt == "37" and conf >= 0.85
+    # 1 or 2 reads must NOT promote a template yet.
+    matcher.learn("m6:counters", crop_1, "1", confidence=0.88)
+    matcher.learn("m6:counters", crop_1, "1", confidence=0.91)
+    assert matcher.has_template("m6:counters", "1") is False
 
-    # Unknown ROI returns (None, 0.0) cleanly.
-    assert matcher.read("unseen:roi", _render_digit_crop("37")) == (None, 0.0)
+    # 3rd agreeing read promotes '1' with confidence capped at min(0.88, 0.91, 0.95) = 0.88.
+    matcher.learn("m6:counters", crop_1, "1", confidence=0.95)
+    assert matcher.has_template("m6:counters", "1") is True
+    txt, conf = matcher.read("m6:counters", crop_1)
+    assert txt == "1" and conf <= 0.88
+
+    # Misreading a real '7' as '1' must fail verify() and NOT corrupt stored '1'.
+    assert matcher.verify("m6:counters", crop_7, "1") is False
+    assert matcher.learn("m6:counters", crop_7, "1", confidence=0.98) is False
+    assert matcher.read("m6:counters", crop_7) == (None, 0.0)
 
 
-def test_smooth_hud_series_filters_spikes_enforces_monotonic_and_rejects_gold_jumps():
+@pytest.mark.skipif(not M6_FRAME_1200.exists(), reason="M6 1200s calibration frame not present")
+def test_frame_1200s_red_turret_never_reads_1_even_from_empty_bank():
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    im = cv2.imread(str(M6_FRAME_1200), cv2.IMREAD_COLOR)
+    assert im is not None
+    reader = HUDReader(prof)
+    dec = SceneDecision(0, 1200.0, "IN_GAME", True, 852.0, 0.98, 852.0, "live")
+    reading = reader.read_frame(im, dec)
+    assert reading.red_turrets in (7, None)
+    assert reading.red_turrets != 1
+    assert reader.tier1.has_template(f"{prof.name}:counters", "1") is False
+
+
+def test_smooth_hud_series_requires_3_reads_recovers_high_water_and_splits_games():
     frames = [
-        HUDFrameReading(0, 0.0, "IN_GAME", True, 60.0, 0.95, 1, 0, 0.9, 5000, 4800, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
-        # Single-frame OCR spike on kills (81) and gold (+40k in 1s)
-        HUDFrameReading(1, 1.0, "IN_GAME", True, 61.0, 0.95, 81, 0, 0.9, 45000, 4900, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
-        HUDFrameReading(2, 2.0, "IN_GAME", True, 62.0, 0.95, 1, 0, 0.9, 5300, 5000, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
-        # Replay frame must stay all-NULL
-        HUDFrameReading(3, 3.0, "REPLAY", False),
-        # Sustained drop in blue_kills (1 -> 0 -> 0) violates monotonic counter -> becomes NULL
-        HUDFrameReading(4, 4.0, "IN_GAME", True, 64.0, 0.95, 0, 0, 0.9, 5600, 5200, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
-        HUDFrameReading(5, 5.0, "IN_GAME", True, 65.0, 0.95, 0, 0, 0.9, 5800, 5300, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
-        # Sudden sustained gold jump (+20k in 1s) rejected by gold jump guard
-        HUDFrameReading(6, 6.0, "IN_GAME", True, 66.0, 0.95, 2, 0, 0.9, 26000, 5400, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
-        HUDFrameReading(7, 7.0, "IN_GAME", True, 67.0, 0.95, 2, 0, 0.9, 26200, 5500, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
+        # Edge spike at index 0 (15 kills) followed by real 5, 5, 5 -> 15 must NOT lock high_water!
+        HUDFrameReading(0, 0.0, "IN_GAME", True, 60.0, 0.95, 15, 0, 0.99, 5000, 4800, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
+        HUDFrameReading(1, 1.0, "IN_GAME", True, 61.0, 0.95, 5, 0, 0.90, 5100, 4900, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
+        HUDFrameReading(2, 2.0, "IN_GAME", True, 62.0, 0.95, 5, 0, 0.90, 5200, 5000, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
+        HUDFrameReading(3, 3.0, "IN_GAME", True, 63.0, 0.95, 5, 0, 0.90, 5300, 5100, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
+        # Spike beside an unread (None) frame must NOT invent 10 kills or block real kill 6!
+        HUDFrameReading(4, 4.0, "IN_GAME", True, 64.0, 0.95, None, 0, 0.90, 5400, 5200, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
+        HUDFrameReading(5, 5.0, "IN_GAME", True, 65.0, 0.95, 15, 0, 0.40, 45000, 5250, 0.4, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
+        HUDFrameReading(6, 6.0, "IN_GAME", True, 66.0, 0.95, 6, 0, 0.92, 5600, 5300, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
+        HUDFrameReading(7, 7.0, "IN_GAME", True, 67.0, 0.95, 6, 0, 0.92, 5700, 5350, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
+        HUDFrameReading(8, 8.0, "IN_GAME", True, 68.0, 0.95, 6, 0, 0.92, 5800, 5400, 0.9, 0, 0, 0.9, 0, 0, 0.9, 0, 0, 0.9),
+        # Replay stays all-NULL
+        HUDFrameReading(9, 9.0, "REPLAY", False),
     ]
     smoothed = smooth_hud_series(frames, window=3, max_gold_jump_per_s=5000.0)
-    assert smoothed[1].blue_kills == 1
-    assert smoothed[1].blue_gold == 5300
-    assert smoothed[3].is_valid is False and smoothed[3].blue_gold is None
-    assert smoothed[4].blue_kills is None and smoothed[5].blue_kills is None
-    assert smoothed[6].blue_gold is None
+    assert smoothed[0].blue_kills is None
+    assert smoothed[1].blue_kills == 5
+    assert smoothed[5].blue_kills is None  # spike beside None rejected
+    assert smoothed[6].blue_kills == 6 and smoothed[7].blue_kills == 6 and smoothed[8].blue_kills == 6
+    assert smoothed[9].is_valid is False and smoothed[9].blue_gold is None
 
 
-def test_extract_core_events_and_idempotent_sqlite_persistence():
+def test_events_cutaway_intervals_first_blood_null_gold_and_overlapping_hud_reruns():
     frames = [
-        HUDFrameReading(0, 0.0, "IN_GAME", True, 60.0, 0.95, 0, 0, 0.95, 4000, 4000, 0.95, 0, 0, 0.95, 0, 0, 0.95, 0, 0, 0.95),
-        # First blood + blue kill 1 at 120s
-        HUDFrameReading(1, 60.0, "IN_GAME", True, 120.0, 0.95, 1, 0, 0.95, 8000, 7500, 0.95, 0, 0, 0.95, 0, 0, 0.95, 0, 0, 0.95),
-        # Teamfight burst within 10s + Turtle taken
-        HUDFrameReading(2, 65.0, "IN_GAME", True, 125.0, 0.95, 2, 1, 0.95, 9200, 8000, 0.95, 0, 0, 0.95, 1, 0, 0.95, 0, 0, 0.95),
-        HUDFrameReading(3, 70.0, "IN_GAME", True, 130.0, 0.95, 3, 1, 0.95, 10500, 8200, 0.95, 1, 0, 0.95, 1, 0, 0.95, 0, 0, 0.95),
-        # Pause and resume
-        HUDFrameReading(4, 75.0, "PAUSE", False),
-        HUDFrameReading(5, 100.0, "IN_GAME", True, 160.0, 0.95, 3, 1, 0.95, 14500, 10500, 0.95, 1, 0, 0.95, 1, 0, 0.95, 1, 0, 0.95),
+        # First frame has red_kills=None -> blue 0->1 must NOT fabricate FIRST_BLOOD!
+        HUDFrameReading(0, 10.0, "IN_GAME", True, 60.0, 0.95, 0, None, 0.95, 4000, 4000, 0.95, 0, 0, 0.95, 0, 0, 0.95, 0, 0, 0.95),
+        HUDFrameReading(1, 11.0, "IN_GAME", True, 61.0, 0.95, 1, 0, 0.95, 4200, 4000, 0.95, 0, 0, 0.95, 0, 0, 0.95, 0, 0, 0.95),
+        # Same-sample double kill isolated (>15s after kill 1) -> TEAMFIGHT_WINDOW has net_gold_swing=None (never 0!)
+        HUDFrameReading(2, 45.0, "IN_GAME", True, 95.0, 0.95, 3, 0, 0.95, 5000, 4200, 0.95, 1, 0, 0.95, 1, 0, 0.95, 0, 0, 0.95),
+        # Cutaway of 20s during which 2 kills happened -> stored as interval, NOT clustered into fake teamfight!
+        HUDFrameReading(3, 50.0, "REPLAY", False),
+        HUDFrameReading(4, 65.0, "IN_GAME", True, 115.0, 0.95, 5, 0, 0.95, 8500, 4800, 0.95, 1, 0, 0.95, 1, 0, 0.95, 1, 0, 0.95),
     ]
     events = extract_core_events(frames, gold_swing_window_s=60.0, gold_swing_threshold=2500)
     types = [e.event_type for e in events]
-    assert "FIRST_BLOOD" in types
-    assert types.count("KILL") == 4
-    assert "TURTLE_TAKEN" in types
-    assert "TURRET_DESTROYED" in types
-    assert "LORD_TAKEN" in types
-    assert "TEAMFIGHT_WINDOW" in types
-    assert "GOLD_SWING" in types
-    assert "PAUSE" in types and "RESUME" in types
+    assert "FIRST_BLOOD" not in types
+    tfs = [e for e in events if e.event_type == "TEAMFIGHT_WINDOW"]
+    assert len(tfs) == 1
+    assert tfs[0].payload["net_gold_swing"] is None
 
-    tf = next(e for e in events if e.event_type == "TEAMFIGHT_WINDOW")
-    assert tf.side == "blue" and tf.payload["blue_kills"] == 3 and tf.payload["red_kills"] == 1
+    cutaway_kills = [e for e in events if e.event_type == "KILL" and e.payload and e.payload.get("uncertain_window")]
+    assert len(cutaway_kills) == 2
+    assert all(k.game_clock_s is None and k.payload["clock_min_s"] == 95.0 and k.payload["clock_max_s"] == 115.0 for k in cutaway_kills)
 
+    turret_ev = next(e for e in events if e.event_type == "TURRET_DESTROYED")
+    assert turret_ev.side == "blue" and turret_ev.payload["side_role"] == "taker"
+
+    # Overlapping HUD windows keyed by absolute VOD time never overwrite valid rows with NULLs.
     conn = open_db(":memory:")
-    conn.execute("INSERT INTO vod_matches (match_id) VALUES ('m_test')")
-    assert save_hud_frames_to_db(conn, "m_test", frames) == len(frames)
-    first_ins = save_events_to_db(conn, "m_test", events)
-    second_ins = save_events_to_db(conn, "m_test", events)
-    assert first_ins == len(events) and second_ins == 0
+    ensure_match_row(conn, "m_overlap", source_url="https://example.com/vod1", profile_name="m6_world")
+    with pytest.raises(ValueError, match="source_url"):
+        ensure_match_row(conn, "m_overlap", source_url="https://example.com/vod2", profile_name="m6_world")
+
+    win1 = [
+        HUDFrameReading(0, 0.0, "IN_GAME", True, 60.0, 0.95, 1, 0, 0.95, 4000, 4000, 0.95),
+        HUDFrameReading(1, 6.0, "IN_GAME", True, 66.0, 0.95, 2, 0, 0.95, 4500, 4100, 0.95),
+    ]
+    # Window 2 restarts frame_idx at 0 for vod_time_s=6.0 with an invalid frame at 6.0 and valid frame at 8.0!
+    win2 = [
+        HUDFrameReading(0, 6.0, "UNKNOWN", False),
+        HUDFrameReading(1, 8.0, "IN_GAME", True, 68.0, 0.95, 2, 1, 0.95, 4700, 4300, 0.95),
+    ]
+    save_hud_frames_to_db(conn, "m_overlap", win1)
+    save_hud_frames_to_db(conn, "m_overlap", win2)
+
+    rows = conn.execute(
+        "SELECT frame_idx, vod_time_s, is_valid, blue_kills FROM vod_hud_frames WHERE match_id='m_overlap' ORDER BY frame_idx"
+    ).fetchall()
+    assert [(r["frame_idx"], r["vod_time_s"], r["is_valid"], r["blue_kills"]) for r in rows] == [
+        (0, 0.0, 1, 1),
+        (6000, 6.0, 1, 2),  # Valid row at 6.0s preserved despite invalid rerun!
+        (8000, 8.0, 1, 2),
+    ]
+    # Idempotent event save converges cleanly.
+    save_events_to_db(conn, "m_overlap", events)
+    assert save_events_to_db(conn, "m_overlap", events) == 0
     conn.close()

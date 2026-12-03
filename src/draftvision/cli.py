@@ -21,7 +21,7 @@ from draftvision.detectors.spells import (
 from draftvision.events import extract_core_events, save_events_to_db
 from draftvision.ocr.draft import HeroResolver, PortraitTemplateMatcher, parse_draft_frame
 from draftvision.ocr.engines import RapidOCREngine, parse_game_clock
-from draftvision.ocr.hud import HUDReader, save_hud_frames_to_db
+from draftvision.ocr.hud import HUDReader, ensure_match_row, save_hud_frames_to_db
 from draftvision.ocr.postgame import parse_postgame_frame
 from draftvision.ocr.smoother import smooth_hud_series
 from draftvision.profiles import (
@@ -163,7 +163,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             return (parse_game_clock(text), conf)
 
         for frame in stream_frames(args.vod, fps=args.fps, start_s=args.start, duration_s=args.duration):
-            obs = observe_frame(frame.image_bgr, profile, _read_clock, frame_idx=frame.index, vod_time_s=frame.vod_time_s)
+            obs = observe_frame(
+                frame.image_bgr,
+                profile,
+                _read_clock,
+                frame_idx=frame.index,
+                vod_time_s=frame.vod_time_s,
+                text_reader=rapid.read_line,
+            )
             decisions.append(asdict(fsm.step(obs)))
         print(json.dumps({"frames": len(decisions), "decisions": decisions}, indent=2))
         return 0
@@ -222,7 +229,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         fsm = SceneStateMachine()
         raw_frames = []
         for frame in stream_frames(args.vod, fps=args.fps, start_s=args.start, duration_s=args.duration):
-            obs = observe_frame(frame.image_bgr, profile, reader.read_clock, frame_idx=frame.index, vod_time_s=frame.vod_time_s)
+            obs = observe_frame(
+                frame.image_bgr,
+                profile,
+                reader.read_clock,
+                frame_idx=frame.index,
+                vod_time_s=frame.vod_time_s,
+                text_reader=reader.rapid.read_line,
+            )
             dec = fsm.step(obs)
             raw_frames.append(reader.read_frame(frame.image_bgr, dec))
 
@@ -231,10 +245,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.db and args.match_id:
             conn = open_db(args.db)
-            conn.execute(
-                "INSERT OR IGNORE INTO vod_matches (match_id, source_url, profile_name) VALUES (?, ?, ?)",
-                (args.match_id, args.vod, profile.name),
-            )
+            ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
             save_hud_frames_to_db(conn, args.match_id, smoothed)
             save_events_to_db(conn, args.match_id, events)
             conn.close()
@@ -296,10 +307,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.db and args.match_id:
             conn = open_db(args.db)
-            conn.execute(
-                "INSERT OR IGNORE INTO vod_matches (match_id, source_url, profile_name) VALUES (?, ?, ?)",
-                (args.match_id, args.vod, profile.name),
-            )
+            ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
             save_spell_events_to_db(conn, args.match_id, all_events)
             conn.close()
 

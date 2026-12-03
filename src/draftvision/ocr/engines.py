@@ -68,17 +68,22 @@ class FixedFontDigitMatcher:
     with normalized cross-correlation; low-confidence crops fall back to Tier 2.
     """
 
-    def __init__(self, *, glyph_size: Tuple[int, int] = (16, 24)) -> None:
+    def __init__(
+        self,
+        *,
+        glyph_size: Tuple[int, int] = (16, 24),
+        min_agree_reads: int = 3,
+    ) -> None:
         self.glyph_size = glyph_size
-        # Keyed by roi_key -> char -> (normalized float32 template, binary float32 mask)
-        self._templates: Dict[str, Dict[str, Tuple[np.ndarray, np.ndarray]]] = {}
+        self.min_agree_reads = max(1, min_agree_reads)
+        # Keyed by roi_key -> char -> (normalized float32 template, binary float32 mask, cap_conf)
+        self._templates: Dict[str, Dict[str, Tuple[np.ndarray, np.ndarray, float]]] = {}
+        self._pending: Dict[str, Dict[str, List[Tuple[np.ndarray, np.ndarray, float]]]] = {}
 
     @staticmethod
     def _binarize(crop_bgr: np.ndarray) -> np.ndarray:
         gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-        # Broadcast HUD digits are bright text on a dark bar.
         _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        # Ensure foreground is white (minority pixels).
         if float((binary > 0).mean()) > 0.65:
             binary = 255 - binary
         return binary
@@ -104,8 +109,61 @@ class FixedFontDigitMatcher:
         mask = (resized >= 128.0).astype(np.float32)
         return (norm, mask)
 
-    def learn(self, roi_key: str, crop_bgr: np.ndarray, text: str) -> bool:
-        """Learn pure-digit character templates when segmented glyph heights and count match."""
+    def _pair_similarity(
+        self,
+        a_norm: np.ndarray,
+        a_mask: np.ndarray,
+        b_norm: np.ndarray,
+        b_mask: np.ndarray,
+    ) -> Tuple[float, float]:
+        n_pix = float(self.glyph_size[0] * self.glyph_size[1])
+        ncc = float((a_norm * b_norm).sum() / n_pix)
+        inter = float((a_mask * b_mask).sum())
+        union = float(((a_mask + b_mask) > 0.0).sum()) + 1e-6
+        return (ncc, inter / union)
+
+    def has_template(self, roi_key: str, ch: str) -> bool:
+        return ch in self._templates.get(roi_key, {})
+
+    def verify(
+        self,
+        roi_key: str,
+        crop_bgr: np.ndarray,
+        text: str,
+        *,
+        min_score: float = 0.75,
+        min_iou: float = 0.65,
+    ) -> bool:
+        """Verify that every learned digit in `text` visually resembles its stored template."""
+        bank = self._templates.get(roi_key)
+        if not bank:
+            return True
+        cleaned = re.sub(r"\s+", "", text)
+        if not cleaned or not cleaned.isdigit():
+            return False
+        binary = self._binarize(crop_bgr)
+        glyphs = self._segment_glyphs(binary)
+        if len(glyphs) != len(cleaned):
+            return False
+        for ch, (_, g_img) in zip(cleaned, glyphs):
+            if ch not in bank:
+                continue
+            norm, mask = self._encode_glyph(g_img)
+            t_norm, t_mask, _ = bank[ch]
+            ncc, iou = self._pair_similarity(norm, mask, t_norm, t_mask)
+            if ncc < min_score or iou < min_iou:
+                return False
+        return True
+
+    def learn(
+        self,
+        roi_key: str,
+        crop_bgr: np.ndarray,
+        text: str,
+        *,
+        confidence: float = 0.90,
+    ) -> bool:
+        """Learn pure-digit templates only after `min_agree_reads` mutually consistent Tier-2 reads."""
         cleaned = re.sub(r"\s+", "", text)
         if not cleaned or not cleaned.isdigit():
             return False
@@ -116,18 +174,52 @@ class FixedFontDigitMatcher:
         h = binary.shape[0]
         if any(g_img.shape[0] < max(6, int(h * 0.40)) for _, g_img in glyphs):
             return False
+
         bank = self._templates.setdefault(roi_key, {})
+        pending_roi = self._pending.setdefault(roi_key, {})
+        accepted_any = False
+
         for ch, (_, g_img) in zip(cleaned, glyphs):
             norm, mask = self._encode_glyph(g_img)
             if ch in bank:
-                prev_norm, prev_mask = bank[ch]
+                prev_norm, prev_mask, prev_cap = bank[ch]
+                ncc, iou = self._pair_similarity(norm, mask, prev_norm, prev_mask)
+                if ncc < 0.80 or iou < 0.70:
+                    continue
                 blended = 0.7 * prev_norm + 0.3 * norm
                 blended = (blended - float(blended.mean())) / (float(blended.std()) + 1e-6)
                 blended_mask = (0.7 * prev_mask + 0.3 * mask >= 0.5).astype(np.float32)
-                bank[ch] = (blended, blended_mask)
-            else:
-                bank[ch] = (norm, mask)
-        return True
+                bank[ch] = (blended, blended_mask, min(prev_cap, float(confidence)))
+                accepted_any = True
+                continue
+
+            if any(
+                self._pair_similarity(norm, mask, o_norm, o_mask)[0] >= 0.85
+                for o_ch, (o_norm, o_mask, _) in bank.items()
+                if o_ch != ch
+            ):
+                continue
+
+            cand_list = pending_roi.setdefault(ch, [])
+            cand_list.append((norm, mask, float(confidence)))
+            if len(cand_list) > 8:
+                cand_list.pop(0)
+
+            agreeing = [
+                c
+                for c in cand_list
+                if self._pair_similarity(norm, mask, c[0], c[1])[0] >= 0.85
+                and self._pair_similarity(norm, mask, c[0], c[1])[1] >= 0.75
+            ]
+            if len(agreeing) >= self.min_agree_reads:
+                avg_norm = np.mean([c[0] for c in agreeing], axis=0).astype(np.float32)
+                avg_norm = (avg_norm - float(avg_norm.mean())) / (float(avg_norm.std()) + 1e-6)
+                avg_mask = (np.mean([c[1] for c in agreeing], axis=0) >= 0.5).astype(np.float32)
+                cap_conf = min(c[2] for c in agreeing)
+                bank[ch] = (avg_norm, avg_mask, round(cap_conf, 4))
+                pending_roi.pop(ch, None)
+            accepted_any = True
+        return accepted_any
 
     def read(
         self,
@@ -146,7 +238,6 @@ class FixedFontDigitMatcher:
         if not glyphs:
             return (None, 0.0)
 
-        n_pix = float(self.glyph_size[0] * self.glyph_size[1])
         chars: List[str] = []
         scores: List[float] = []
         for _, g_img in glyphs:
@@ -154,16 +245,16 @@ class FixedFontDigitMatcher:
             best_ch = None
             best_s = -1.0
             best_iou = 0.0
+            best_cap = 1.0
             second_s = -1.0
-            for ch, (tmpl_norm, tmpl_mask) in bank.items():
-                s = float((query_norm * tmpl_norm).sum() / n_pix)
+            for ch, (tmpl_norm, tmpl_mask, cap_conf) in bank.items():
+                s, iou = self._pair_similarity(query_norm, query_mask, tmpl_norm, tmpl_mask)
                 if s > best_s:
                     second_s = best_s
                     best_s = s
                     best_ch = ch
-                    inter = float((query_mask * tmpl_mask).sum())
-                    union = float(((query_mask + tmpl_mask) > 0.0).sum()) + 1e-6
-                    best_iou = inter / union
+                    best_iou = iou
+                    best_cap = cap_conf
                 elif s > second_s:
                     second_s = s
             if best_ch is None or best_s < min_score or best_iou < min_iou:
@@ -171,7 +262,7 @@ class FixedFontDigitMatcher:
             if len(bank) >= 2 and (best_s - second_s) < min_margin:
                 return (None, 0.0)
             chars.append(best_ch)
-            scores.append(best_s)
+            scores.append(min(best_s, best_cap))
         return ("".join(chars), min(1.0, round(float(min(scores)), 4)))
 
 

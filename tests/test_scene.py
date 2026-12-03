@@ -16,44 +16,58 @@ def test_clock_and_gold_parsers():
 
 
 def test_scene_state_machine_replay_clock_guard_spike_and_pause():
-    fsm = SceneStateMachine(backward_jump_s=5.0, pause_hold_s=6.0)
+    fsm = SceneStateMachine(backward_jump_s=5.0, pause_hold_s=6.0, anchor_confirm_frames=3)
 
     # 1. Draft screen
     d0 = fsm.step(SceneObservation(0, 10.0, has_draft_ui=True))
     assert d0.scene == "DRAFT" and d0.is_valid is False
 
-    # 2. Live gameplay advancing monotonically
-    d1 = fsm.step(SceneObservation(1, 100.0, clock_s=300.0, clock_confidence=0.95, has_minimap=True))
-    assert d1.scene == "IN_GAME" and d1.is_valid is True and d1.high_water_clock_s == 300.0
+    # 2. Bad first clock (7:00 = 420s) must NOT poison anchor; 3 real agreeing frames anchor cleanly.
+    d_bad = fsm.step(SceneObservation(1, 99.0, clock_s=420.0, clock_confidence=0.95, has_minimap=True))
+    assert d_bad.is_valid is False and d_bad.high_water_clock_s is None
 
-    d2 = fsm.step(SceneObservation(2, 110.0, clock_s=310.0, clock_confidence=0.95, has_minimap=True))
-    assert d2.scene == "IN_GAME" and d2.is_valid is True and d2.high_water_clock_s == 310.0
+    fsm.step(SceneObservation(2, 100.0, clock_s=300.0, clock_confidence=0.95, has_minimap=True))
+    fsm.step(SceneObservation(3, 101.0, clock_s=301.0, clock_confidence=0.95, has_minimap=True))
+    d_anc = fsm.step(SceneObservation(4, 102.0, clock_s=302.0, clock_confidence=0.95, has_minimap=True))
+    assert d_anc.scene == "IN_GAME" and d_anc.is_valid is True and d_anc.high_water_clock_s == 302.0
 
-    # 3. Single-frame absurd forward OCR spike must be rejected without poisoning high_water_clock_s
-    d_spike = fsm.step(SceneObservation(3, 110.5, clock_s=910.0, clock_confidence=0.95, has_minimap=True))
-    assert d_spike.is_valid is False and d_spike.high_water_clock_s == 310.0
+    # 3. Single-frame +80s forward spike bounded by elapsed VOD time (0.5s) is rejected cleanly.
+    d_spike = fsm.step(SceneObservation(5, 102.5, clock_s=382.0, clock_confidence=0.95, has_minimap=True))
+    assert d_spike.is_valid is False and d_spike.high_water_clock_s == 302.0
 
-    # 4. Sudden backward jump (> 5s) triggers REPLAY and freezes high_water_clock_s
-    d_rep1 = fsm.step(SceneObservation(4, 115.0, clock_s=285.0, clock_confidence=0.95, has_minimap=True))
-    assert d_rep1.scene == "REPLAY" and d_rep1.is_valid is False and d_rep1.high_water_clock_s == 310.0
+    # 4. Small rewind (< 5s, e.g. 300s < 302s) is NEVER valid.
+    d_small_back = fsm.step(SceneObservation(6, 103.0, clock_s=300.0, clock_confidence=0.95, has_minimap=True))
+    assert d_small_back.is_valid is False and d_small_back.high_water_clock_s == 302.0
 
-    # 5. Replay continues while clock is still below high_water_clock_s
-    d_rep2 = fsm.step(SceneObservation(5, 120.0, clock_s=290.0, clock_confidence=0.95, has_minimap=True))
+    # 5. Sudden backward jump (> 5s) triggers REPLAY and freezes high_water_clock_s.
+    d_rep1 = fsm.step(SceneObservation(7, 105.0, clock_s=285.0, clock_confidence=0.95, has_minimap=True))
+    assert d_rep1.scene == "REPLAY" and d_rep1.is_valid is False and d_rep1.high_water_clock_s == 302.0
+
+    # 6. Replay 1s below high_water (301s < 302s) STILL stays invalid (no replay_resume_tolerance leak!).
+    d_rep2 = fsm.step(SceneObservation(8, 108.0, clock_s=301.0, clock_confidence=0.95, has_minimap=True))
     assert d_rep2.scene == "REPLAY" and d_rep2.is_valid is False
 
-    # 6. Live clock resumes >= high_water_clock_s -> IN_GAME valid again
-    d_live = fsm.step(SceneObservation(6, 125.0, clock_s=325.0, clock_confidence=0.95, has_minimap=True))
-    assert d_live.scene == "IN_GAME" and d_live.is_valid is True and d_live.high_water_clock_s == 325.0
+    # 7. Live clock resumes >= high_water_clock_s (310 >= 302, within elapsed VOD bound) -> IN_GAME valid again.
+    d_live = fsm.step(SceneObservation(9, 110.0, clock_s=310.0, clock_confidence=0.95, has_minimap=True))
+    assert d_live.scene == "IN_GAME" and d_live.is_valid is True and d_live.high_water_clock_s == 310.0
 
-    # 7. Scoreboard overlay stays valid
-    d_sb = fsm.step(SceneObservation(7, 126.0, clock_s=326.0, clock_confidence=0.95, has_minimap=True, has_scoreboard=True))
+    # 8. Scoreboard overlay stays valid.
+    d_sb = fsm.step(SceneObservation(10, 111.0, clock_s=311.0, clock_confidence=0.95, has_minimap=True, has_scoreboard=True))
     assert d_sb.scene == "SCOREBOARD" and d_sb.is_valid is True
 
-    # 8. Frozen clock for >= 6s transitions to PAUSE
-    fsm.step(SceneObservation(8, 127.0, clock_s=326.0, clock_confidence=0.95, has_minimap=True))
-    d_pause = fsm.step(SceneObservation(9, 133.0, clock_s=326.0, clock_confidence=0.95, has_minimap=True))
-    assert d_pause.scene == "PAUSE" and d_pause.is_valid is False
+    # 9. Frozen clock for >= 6s transitions to PAUSE with NULL clock and pause_started_vod_s recorded.
+    fsm.step(SceneObservation(11, 112.0, clock_s=311.0, clock_confidence=0.95, has_minimap=True))
+    d_pause = fsm.step(SceneObservation(12, 118.0, clock_s=311.0, clock_confidence=0.95, has_minimap=True))
+    assert d_pause.scene == "PAUSE" and d_pause.is_valid is False and d_pause.game_clock_s is None
+    assert d_pause.pause_started_vod_s == 111.0
 
-    # 9. Post-game stats screen
-    d_pg = fsm.step(SceneObservation(10, 150.0, has_postgame_ui=True))
-    assert d_pg.scene == "POST_GAME" and d_pg.is_valid is False
+    # 10. Post-game stats screen resets guard so Game 2 starts fresh!
+    d_pg = fsm.step(SceneObservation(13, 150.0, has_postgame_ui=True))
+    assert d_pg.scene == "POST_GAME" and d_pg.is_valid is False and d_pg.high_water_clock_s is None
+    assert d_pg.game_index == 1
+
+    # Game 2 clock at 00:30 anchors cleanly without being stuck in REPLAY!
+    fsm.step(SceneObservation(14, 200.0, clock_s=30.0, clock_confidence=0.95, has_minimap=True))
+    fsm.step(SceneObservation(15, 201.0, clock_s=31.0, clock_confidence=0.95, has_minimap=True))
+    d_g2 = fsm.step(SceneObservation(16, 202.0, clock_s=32.0, clock_confidence=0.95, has_minimap=True))
+    assert d_g2.scene == "IN_GAME" and d_g2.is_valid is True and d_g2.game_index == 1 and d_g2.high_water_clock_s == 32.0
