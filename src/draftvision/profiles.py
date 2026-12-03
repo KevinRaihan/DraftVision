@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -12,6 +12,7 @@ import yaml
 
 VALID_DRAFT_LAYOUTS = ("bottom_dock", "side_columns")
 VALID_HUD_LAYOUTS = ("side_strips", "bottom_bar")
+VALID_POSTGAME_LAYOUTS = ("standard_table", "mirrored_cards")
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,8 @@ class LayoutProfile:
     season: str = ""
     draft_layout: str = "side_columns"
     hud_layout: str = "side_strips"
+    postgame_layout: str = "standard_table"
+    postgame_bands: Dict[str, Tuple[float, float]] = field(default_factory=dict)
     match_patterns: Tuple[str, ...] = ()
     inherits: Optional[str] = None
 
@@ -144,6 +147,21 @@ def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> Layo
     if hud_layout not in VALID_HUD_LAYOUTS:
         raise ValueError(f"Invalid hud_layout {hud_layout!r} in {profile_path}")
 
+    postgame_layout = str(raw.get("postgame_layout") or (parent.postgame_layout if parent else "standard_table"))
+    if postgame_layout not in VALID_POSTGAME_LAYOUTS:
+        raise ValueError(f"Invalid postgame_layout {postgame_layout!r} in {profile_path}")
+
+    postgame_bands: Dict[str, Tuple[float, float]] = dict(parent.postgame_bands) if parent else {}
+    raw_pg_bands = raw.get("postgame_bands")
+    if isinstance(raw_pg_bands, dict):
+        for k, pair in raw_pg_bands.items():
+            if not (isinstance(pair, list) and len(pair) == 2):
+                raise ValueError(f"postgame_bands.{k} must be [lo, hi] in {profile_path}")
+            lo, hi = float(pair[0]), float(pair[1])
+            if not (0.0 <= lo < hi <= 1.0):
+                raise ValueError(f"postgame_bands.{k} out of range [0, 1] in {profile_path}: {pair!r}")
+            postgame_bands[str(k)] = (lo, hi)
+
     raw_patterns = raw.get("match_patterns")
     patterns = tuple(str(p) for p in raw_patterns) if isinstance(raw_patterns, list) else ()
 
@@ -157,6 +175,8 @@ def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> Layo
         season=season,
         draft_layout=draft_layout,
         hud_layout=hud_layout,
+        postgame_layout=postgame_layout,
+        postgame_bands=postgame_bands,
         match_patterns=patterns,
         inherits=str(inherits_rel) if inherits_rel else None,
     )

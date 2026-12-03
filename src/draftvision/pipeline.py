@@ -45,6 +45,7 @@ from draftvision.ocr.draft import (
     DraftResult,
     HeroResolver,
     PortraitTemplateMatcher,
+    aggregate_draft_sequence,
     parse_draft_frame,
     save_draft_to_db,
 )
@@ -392,12 +393,13 @@ def analyze_match(
         conn = open_db(db_path)
         try:
             ensure_match_row(conn, match_id, source_url=vod, profile_name=profile.name)
-            for d_vod_s, d_res in draft_results:
+            if draft_results:
+                agg_draft = aggregate_draft_sequence(draft_results, resolver=resolver)
                 save_draft_to_db(
                     conn,
                     match_id,
-                    d_res,
-                    vod_time_s=d_vod_s,
+                    agg_draft,
+                    vod_time_s=draft_results[-1][0],
                     profile_name=profile.name,
                     source_url=vod,
                 )

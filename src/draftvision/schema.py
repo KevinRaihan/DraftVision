@@ -10,8 +10,8 @@ from typing import Callable, Iterable, Optional, Sequence, Set, Tuple
 
 from draftvision.catalog.spells import CANONICAL_SPELL_NAMES
 
-SCHEMA_VERSION = "0.4.0"
-SCHEMA_USER_VERSION = 4
+SCHEMA_VERSION = "0.5.0"
+SCHEMA_USER_VERSION = 5
 
 
 class SchemaVersionError(RuntimeError):
@@ -265,6 +265,7 @@ CREATE TABLE IF NOT EXISTS vod_player_postgame (
     final_items_json TEXT,
     reconciled_with_hud INTEGER CHECK (reconciled_with_hud IN (0, 1) OR reconciled_with_hud IS NULL),
     confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
+    field_confidences_json TEXT,
     PRIMARY KEY (match_id, side, slot)
 );
 

@@ -23,10 +23,10 @@ def test_parse_postgame_lines_xband_binding_per_field_conf_and_ign_guard():
         OCRBox("0/3/10", 0.99, (220, 120, 50, 20)),
         OCRBox("13.1", 0.90, (300, 120, 50, 20)),  # dropped K in gold band -> gold None AND mvp_score None!
 
-        # Slot 2: IGN "Nathan" must stay IGN; missed gold must NOT shift hero_damage (45,200 at x=430) into gold!
+        # Slot 2: IGN "Nathan" must stay IGN; missed gold must NOT shift hero_damage (45,200 in hero_damage band) into gold!
         OCRBox("Nathan", 0.95, (20, 220, 70, 20)),
         OCRBox("3/1/7", 0.99, (220, 220, 50, 20)),
-        OCRBox("45,200", 0.93, (420, 220, 60, 20)),
+        OCRBox("45,200", 0.93, (350, 220, 45, 20)),
 
         OCRBox("Faviannn", 0.95, (20, 320, 80, 20)),
         OCRBox("6/3/2", 0.99, (220, 320, 50, 20)),
@@ -90,10 +90,148 @@ def test_parse_postgame_lines_xband_binding_per_field_conf_and_ign_guard():
     assert reconcile_postgame_with_hud(pg, hud_blue_kills=5, hud_red_kills=13).reconciled_with_hud == 0
     assert reconcile_postgame_with_hud(pg, hud_blue_kills=None, hud_red_kills=None).reconciled_with_hud is None
 
-    # Persist to SQLite
+    # Persist to SQLite (including per-field confidences JSON, T-0120)
     conn = open_db(":memory:")
     conn.execute("INSERT INTO vod_matches (match_id) VALUES ('m6_g5')")
     save_postgame_to_db(conn, "m6_g5", rec_ok)
     assert conn.execute("SELECT COUNT(*) FROM vod_player_postgame WHERE match_id='m6_g5'").fetchone()[0] == 10
-    assert conn.execute("SELECT reconciled_with_hud FROM vod_player_postgame WHERE side='red' AND slot=0").fetchone()[0] == 1
+    row_r0 = conn.execute(
+        "SELECT reconciled_with_hud, field_confidences_json FROM vod_player_postgame WHERE side='red' AND slot=0"
+    ).fetchone()
+    assert row_r0[0] == 1 and "kda" in row_r0[1] and "gold" in row_r0[1]
+    conn.close()
+
+
+def test_t0120_empty_hero_damage_stays_null_without_shifting_damage_taken_and_postswap_backfill():
+    """T-0120 + Phase 3: per-column damage x-bands keep unread hero_damage NULL; post-game backfills post-swap heroes."""
+    import json
+    from draftvision.ocr.draft import DraftResult, DraftSlot, aggregate_draft_sequence, save_draft_to_db
+
+    width, height = 1000, 500
+    # Blue slot 0 has NO hero_damage (band 0.68..0.80 empty), HAS damage_taken=68,400 at rx=0.84, turret_damage=5,100 at rx=0.94!
+    boxes = [
+        OCRBox("Kelra", 0.95, (20, 20, 60, 20)),
+        OCRBox("5/1/4", 0.99, (200, 20, 50, 20)),
+        OCRBox("13.1K", 0.97, (275, 20, 45, 20)),   # rx = 0.595 (gold band 0.48..0.68)
+        OCRBox("68,400", 0.94, (405, 20, 35, 20)),  # rx = 0.845 (damage_taken band 0.80..0.90)
+        OCRBox("5,100", 0.92, (455, 20, 30, 20)),   # rx = 0.940 (turret_damage band 0.90..1.00)
+    ]
+    pg = parse_postgame_lines(boxes, width, height)
+    r0 = pg.rows[0]
+    assert r0.gold == 13100
+    assert r0.hero_damage is None
+    assert r0.damage_taken == 68400
+    assert r0.turret_damage == 5100
+    assert r0.field_confidences["damage_taken"] == 0.94
+    assert r0.field_confidences["turret_damage"] == 0.92
+
+    # Late-draft aggregate_draft_sequence overrides pre-swap hero (Kelra: Yve -> Irithel) on confident later frame!
+    d_early = DraftResult(
+        blue_team="TLID",
+        red_team="FNOP",
+        blue_team_confidence=0.9,
+        red_team_confidence=0.9,
+        blue_picks=[DraftSlot("blue", i, f"B{i}", None, 0.9, None) for i in range(5)],
+        red_picks=[
+            DraftSlot("red", 0, "Kirk", "Irithel", 0.95, 0.92),
+            DraftSlot("red", 1, "K1NGKONG", "Alpha", 0.95, 0.95),
+            DraftSlot("red", 2, "Super Frince", None, 0.95, None),
+            DraftSlot("red", 3, "Brusko", "Khaleed", 0.95, 0.95),
+            DraftSlot("red", 4, "Kelra", "Yve", 0.95, 0.95),
+        ],
+        blue_bans=[None] * 5,
+        red_bans=[None] * 5,
+        fp_picks=None,
+        fp_full=None,
+    )
+    d_late = DraftResult(
+        blue_team="TLID",
+        red_team="FNOP",
+        blue_team_confidence=0.9,
+        red_team_confidence=0.9,
+        blue_picks=[DraftSlot("blue", i, f"B{i}", None, 0.9, None) for i in range(5)],
+        red_picks=[
+            DraftSlot("red", 0, "Kirk", "Edith", 0.95, 0.95),
+            DraftSlot("red", 1, "K1NGKONG", None, 0.95, None),
+            DraftSlot("red", 2, "Super Frince", "Yve", 0.95, 0.95),
+            DraftSlot("red", 3, "Brusko", None, 0.95, None),
+            DraftSlot("red", 4, "Kelra", "Irithel", 0.95, 0.96),
+        ],
+        blue_bans=[None] * 5,
+        red_bans=[None] * 5,
+        fp_picks=None,
+        fp_full=None,
+    )
+    agg = aggregate_draft_sequence([(300.0, d_early), (315.0, d_late)])
+    red_map = {s.ign: s.hero for s in agg.red_picks}
+    assert red_map == {
+        "Kirk": "Edith",
+        "K1NGKONG": "Alpha",
+        "Super Frince": "Yve",
+        "Brusko": "Khaleed",
+        "Kelra": "Irithel",
+    }
+
+    # Post-game backfill updates pre-swap draft hero in SQLite by matching IGN!
+    conn = open_db(":memory:")
+    save_draft_to_db(conn, "m_swap", d_early, vod_time_s=300.0, profile_name="m6_world")
+    from draftvision.ocr.postgame import PostGamePlayerRow, PostGameResult
+
+    pg_swap = PostGameResult(
+        rows=[
+            PostGamePlayerRow("red", 0, ign="Kelra", hero="Irithel", kills=6, deaths=0, assists=4, gold=14000, confidence=0.95, field_confidences={"hero": 0.98, "ign": 0.99}),
+            PostGamePlayerRow("red", 2, ign="Super Frince", hero="Yve", kills=2, deaths=1, assists=9, gold=11000, confidence=0.95, field_confidences={"hero": 0.97, "ign": 0.99}),
+        ],
+        blue_kills=None,
+        red_kills=None,
+        blue_gold=None,
+        red_gold=None,
+        winner_side="red",
+        reconciled_with_hud=None,
+    )
+    save_postgame_to_db(conn, "m_swap", pg_swap)
+    kelra_hero = conn.execute(
+        "SELECT hero FROM vod_players WHERE match_id='m_swap' AND side='red' AND ign='Kelra'"
+    ).fetchone()[0]
+    assert kelra_hero == "Irithel"
+    conn.close()
+
+
+def test_t0120_real_mpl_s16_gf_postgame_screen_10_of_10():
+    """T-0120 real-frame proof on MPL ID S16 Grand Finals Game 1 results screen (mpl_11735s.png)."""
+    from pathlib import Path
+    import cv2
+    import pytest
+    from draftvision.ocr.postgame import parse_postgame_frame
+    from draftvision.profiles import load_profile
+
+    repo = Path(__file__).resolve().parent.parent
+    img_path = repo / "outputs" / "phase3_cal" / "mpl_11735s.png"
+    cat_path = repo / "data" / "catalog" / "catalog.json"
+    if not (img_path.exists() and cat_path.exists()):
+        pytest.skip("Real MPL S16 GF post-game frame not present")
+
+    prof = load_profile(repo / "profiles" / "mpl_id_s16_gf.yaml")
+    resolver = HeroResolver.from_catalog(cat_path)
+    pg = parse_postgame_frame(
+        cv2.imread(str(img_path), cv2.IMREAD_COLOR),
+        prof,
+        resolver=resolver,
+        hud_blue_kills=12,
+        hud_red_kills=21,
+    )
+    assert pg.winner_side == "red"
+    assert pg.blue_kills == 12 and pg.red_kills == 21
+    assert pg.blue_gold == 57411 and pg.red_gold == 62683
+    assert pg.reconciled_with_hud == 1
+    assert [r.hero for r in pg.rows if r.side == "blue"] == ["Uranus", "Lancelot", "Pharsa", "Grock", "Harith"]
+    assert [r.hero for r in pg.rows if r.side == "red"] == ["Yu Zhong", "Hayabusa", "Kimmy", "Khaleed", "Granger"]
+
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('mpl_g1', 'mpl_id_s16_gf')")
+    save_postgame_to_db(conn, "mpl_g1", pg)
+    m = conn.execute("SELECT winner_side, fp_picks, fp_unordered FROM vod_matches WHERE match_id='mpl_g1'").fetchone()
+    assert m["winner_side"] == "red"
+    assert m["fp_picks"] is not None and len(m["fp_picks"]) == 64
+    assert m["fp_unordered"] is not None and len(m["fp_unordered"]) == 64
     conn.close()

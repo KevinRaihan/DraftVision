@@ -386,16 +386,16 @@ class AppleVisionEngine:
         ).recognize(px=True)
 
         inv = 1.0 / upscale
-        h_orig = crop_bgr.shape[0]
         boxes: List[OCRBox] = []
         for text, conf, bbox in raw or []:
             cleaned = str(text).strip()
             if not cleaned:
                 continue
-            bx, by, bw, bh = (float(v) * inv for v in bbox)
-            # Apple Vision returns bottom-left y origin; convert to top-left image y.
-            y_top = max(0.0, h_orig - (by + bh))
-            boxes.append(OCRBox(text=cleaned, confidence=float(conf), bbox=(bx, y_top, bw, bh)))
+            # ocrmac.recognize(px=True) returns top-left pixel corners (x1, y1, x2, y2).
+            x1, y1, x2, y2 = (float(v) * inv for v in bbox)
+            bw = max(0.0, x2 - x1)
+            bh = max(0.0, y2 - y1)
+            boxes.append(OCRBox(text=cleaned, confidence=float(conf), bbox=(max(0.0, x1), max(0.0, y1), bw, bh)))
         boxes.sort(key=lambda b: (round(b.bbox[1] / 12.0), b.bbox[0]))
         return boxes
 

@@ -498,6 +498,127 @@ def parse_draft_frame(
     )
 
 
+def aggregate_draft_sequence(
+    draft_frames: Sequence[Tuple[float, DraftResult]],
+    *,
+    resolver: Optional[HeroResolver] = None,
+    swap_override_conf: float = 0.80,
+) -> DraftResult:
+    """Merge multiple Draft frames into one post-swap DraftResult (Phase 3).
+
+    - Team names, IGNs, and bans keep their highest-confidence read across frames.
+    - Player heroes prefer later high-confidence reads (>= `swap_override_conf`) when a hero
+      changes across frames so post-swap final countdown frames override pre-swap picks, while
+      filling any unread (`None`) slots from earlier reads.
+    - Runs duplicate-pick and ban-collision guards and recomputes canonical fingerprints.
+    """
+    if not draft_frames:
+        raise ValueError("draft_frames must not be empty")
+
+    ordered = sorted(draft_frames, key=lambda item: item[0])
+    best_bt: Optional[str] = None
+    best_bt_c: Optional[float] = None
+    best_rt: Optional[str] = None
+    best_rt_c: Optional[float] = None
+
+    ign_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float]]] = {}
+    hero_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float], Optional[str]]] = {}
+    ban_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float]]] = {}
+
+    for _, dr in ordered:
+        if dr.blue_team is not None and (
+            best_bt is None or (dr.blue_team_confidence or 0.0) >= (best_bt_c or -1.0)
+        ):
+            best_bt, best_bt_c = dr.blue_team, dr.blue_team_confidence
+        if dr.red_team is not None and (
+            best_rt is None or (dr.red_team_confidence or 0.0) >= (best_rt_c or -1.0)
+        ):
+            best_rt, best_rt_c = dr.red_team, dr.red_team_confidence
+
+        for slot in (*dr.blue_picks, *dr.red_picks):
+            key = (slot.side, slot.slot)
+            if slot.ign is not None:
+                cur_ign, cur_ic = ign_best.get(key, (None, None))
+                if cur_ign is None or (slot.ign_confidence or 0.0) >= (cur_ic or -1.0):
+                    ign_best[key] = (slot.ign, slot.ign_confidence)
+            if slot.hero is not None:
+                cur_h, cur_hc, cur_mk = hero_best.get(key, (None, None, None))
+                new_hc = slot.hero_confidence or 0.0
+                if cur_h is None:
+                    hero_best[key] = (slot.hero, slot.hero_confidence, slot.hero_match_kind)
+                elif slot.hero == cur_h:
+                    if new_hc >= (cur_hc or -1.0):
+                        hero_best[key] = (slot.hero, slot.hero_confidence, slot.hero_match_kind)
+                else:
+                    # Hero changed across frames: allow a confident later post-swap frame to override!
+                    if new_hc >= swap_override_conf or new_hc > (cur_hc or -1.0):
+                        hero_best[key] = (slot.hero, slot.hero_confidence, slot.hero_match_kind)
+
+        for side, bans, confs in (
+            ("blue", dr.blue_bans, dr.blue_ban_confidences),
+            ("red", dr.red_bans, dr.red_ban_confidences),
+        ):
+            for idx, b_hero in enumerate(bans):
+                if b_hero is None:
+                    continue
+                b_conf = confs[idx] if idx < len(confs) else None
+                cur_b, cur_bc = ban_best.get((side, idx), (None, None))
+                if cur_b is None or (b_conf or 0.0) >= (cur_bc or -1.0):
+                    ban_best[(side, idx)] = (b_hero, b_conf)
+
+    picks_by_side: Dict[str, List[DraftSlot]] = {"blue": [], "red": []}
+    for side in ("blue", "red"):
+        for idx in range(5):
+            ign, ic = ign_best.get((side, idx), (None, None))
+            hero, hc, mk = hero_best.get((side, idx), (None, None, None))
+            picks_by_side[side].append(
+                DraftSlot(
+                    side=side,
+                    slot=idx,
+                    ign=ign,
+                    hero=hero,
+                    ign_confidence=ic,
+                    hero_confidence=hc,
+                    hero_match_kind=mk,
+                )
+            )
+
+    bans_by_side: Dict[str, List[Optional[str]]] = {
+        side: [ban_best.get((side, i), (None, None))[0] for i in range(5)]
+        for side in ("blue", "red")
+    }
+    ban_confs_by_side: Dict[str, List[Optional[float]]] = {
+        side: [ban_best.get((side, i), (None, None))[1] for i in range(5)]
+        for side in ("blue", "red")
+    }
+
+    _null_colliding_picks(picks_by_side)
+    _null_colliding_bans(picks_by_side, bans_by_side, ban_confs_by_side)
+
+    fps = draft_fingerprints(
+        [s.hero for s in picks_by_side["blue"]],
+        [s.hero for s in picks_by_side["red"]],
+        bans_by_side["blue"],
+        bans_by_side["red"],
+        resolver=resolver,
+    )
+    return DraftResult(
+        blue_team=best_bt,
+        red_team=best_rt,
+        blue_picks=picks_by_side["blue"],
+        red_picks=picks_by_side["red"],
+        blue_bans=bans_by_side["blue"],
+        red_bans=bans_by_side["red"],
+        fp_picks=fps.fp_picks,
+        fp_full=fps.fp_full,
+        fp_unordered=fps.fp_unordered,
+        blue_ban_confidences=ban_confs_by_side["blue"],
+        red_ban_confidences=ban_confs_by_side["red"],
+        blue_team_confidence=best_bt_c,
+        red_team_confidence=best_rt_c,
+    )
+
+
 def save_draft_to_db(
     conn: sqlite3.Connection,
     match_id: str,
