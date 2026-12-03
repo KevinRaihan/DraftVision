@@ -95,6 +95,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pg.add_argument("--image", required=True, help="Path to 1080p post-game PNG/JPG")
     p_pg.add_argument("--profile", required=True, help="YAML layout profile path")
     p_pg.add_argument("--catalog", default="data/catalog/catalog.json", help="Synced catalog.json path")
+    p_pg.add_argument("--hud-blue-kills", type=int, default=None, help="Final HUD blue kills for reconciliation")
+    p_pg.add_argument("--hud-red-kills", type=int, default=None, help="Final HUD red kills for reconciliation")
+    p_pg.add_argument("--hud-blue-gold", type=int, default=None, help="Final HUD blue gold for reconciliation")
+    p_pg.add_argument("--hud-red-gold", type=int, default=None, help="Final HUD red gold for reconciliation")
+    p_pg.add_argument("--db", default=None, help="Optional SQLite DB to read final HUD row and/or persist postgame")
+    p_pg.add_argument("--match-id", default=None, help="Match ID when reading HUD / persisting to --db")
 
     p_det = sub.add_parser("detect-profile", help="Auto-detect matching competition/region overlay profile from a frame")
     p_det.add_argument("--image", required=True, help="Path to 1080p in-game PNG/JPG")
@@ -192,7 +198,35 @@ def main(argv: Optional[List[str]] = None) -> int:
         img = cv2.imread(args.image, cv2.IMREAD_COLOR)
         if img is None:
             raise RuntimeError(f"Could not read image {args.image}")
-        result = parse_postgame_frame(img, profile, resolver=resolver)
+        hb_k, hr_k, hb_g, hr_g = args.hud_blue_kills, args.hud_red_kills, args.hud_blue_gold, args.hud_red_gold
+        if args.db and args.match_id and all(v is None for v in (hb_k, hr_k, hb_g, hr_g)):
+            conn = open_db(args.db)
+            last_hud = conn.execute(
+                """
+                SELECT blue_kills, red_kills, blue_gold, red_gold
+                FROM vod_hud_frames
+                WHERE match_id = ? AND is_valid = 1
+                ORDER BY frame_idx DESC LIMIT 1
+                """,
+                (args.match_id,),
+            ).fetchone()
+            conn.close()
+            if last_hud is not None:
+                hb_k, hr_k, hb_g, hr_g = (
+                    last_hud["blue_kills"],
+                    last_hud["red_kills"],
+                    last_hud["blue_gold"],
+                    last_hud["red_gold"],
+                )
+        result = parse_postgame_frame(
+            img,
+            profile,
+            resolver=resolver,
+            hud_blue_kills=hb_k,
+            hud_red_kills=hr_k,
+            hud_blue_gold=hb_g,
+            hud_red_gold=hr_g,
+        )
         print(json.dumps(result.as_dict(), indent=2))
         return 0
 

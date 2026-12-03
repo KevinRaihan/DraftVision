@@ -1,11 +1,11 @@
-"""Post-Game 5v5 stat table OCR and live HUD reconciliation (ADR-0007)."""
+"""Post-Game 5v5 stat table OCR with x-band column binding, per-field confidence, and HUD reconciliation."""
 
 from __future__ import annotations
 
 import json
 import re
 import sqlite3
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -17,7 +17,17 @@ from draftvision.profiles import LayoutProfile
 _KDA_RE = re.compile(r"(\d{1,2})\s*/\s*(\d{1,2})\s*/\s*(\d{1,2})")
 _PCT_RE = re.compile(r"(\d{1,3})\s*%")
 _MVP_SCORE_RE = re.compile(r"\b(\d{1,2}\.\d)\b")
+_GOLD_K_RE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*[kK]\b")
 _INT_STAT_RE = re.compile(r"\b(\d{1,3}(?:,\d{3})+|\d{4,6})\b")
+
+# Normalized x-bands within each team's half of the 5v5 side-by-side table.
+DEFAULT_POSTGAME_BANDS: Dict[str, Tuple[float, float]] = {
+    "name": (0.00, 0.44),
+    "kda": (0.24, 0.64),
+    "gold": (0.42, 0.78),
+    "mvp": (0.68, 1.00),
+    "kp": (0.60, 1.00),
+}
 
 
 @dataclass(frozen=True)
@@ -40,6 +50,8 @@ class PostGamePlayerRow:
     final_items: Optional[List[int]] = None
     reconciled_with_hud: Optional[int] = None
     confidence: Optional[float] = None
+    field_confidences: Dict[str, float] = field(default_factory=dict)
+    hero_match_kind: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -64,96 +76,181 @@ class PostGameResult:
         }
 
 
+def _rel_x(box: OCRBox, half_origin: float, half_width: float) -> float:
+    cx = box.bbox[0] + box.bbox[2] / 2.0
+    return (cx - half_origin) / max(1.0, half_width)
+
+
+def _in_band(rx: float, band: Tuple[float, float]) -> bool:
+    return band[0] <= rx <= band[1]
+
+
 def _parse_single_player_tokens(
     side: str,
     slot: int,
     tokens: Sequence[OCRBox],
     *,
+    half_origin: float,
+    half_width: float,
     resolver: Optional[HeroResolver] = None,
+    bands: Dict[str, Tuple[float, float]] = DEFAULT_POSTGAME_BANDS,
 ) -> PostGamePlayerRow:
     if not tokens:
         return PostGamePlayerRow(side=side, slot=slot)
 
-    ordered = sorted(tokens, key=lambda b: b.bbox[0])
-    joined = " ".join(b.text for b in ordered)
+    ordered = sorted(tokens, key=lambda b: (b.bbox[0], b.bbox[1]))
+    field_confs: Dict[str, float] = {}
 
     kills = deaths = assists = None
-    kda_m = _KDA_RE.search(joined)
-    if kda_m:
-        kills, deaths, assists = int(kda_m.group(1)), int(kda_m.group(2)), int(kda_m.group(3))
-
-    kp = None
-    pct_m = _PCT_RE.search(joined)
-    if pct_m:
-        pct_val = int(pct_m.group(1))
-        if 0 <= pct_val <= 100:
-            kp = round(pct_val / 100.0, 4)
-
-    mvp_score = None
-    is_mvp: Optional[int] = 1 if re.search(r"\bMVP\b", joined, re.IGNORECASE) else None
     for b in ordered:
-        if "k" in b.text.lower() or "%" in b.text or "/" in b.text:
+        rx = _rel_x(b, half_origin, half_width)
+        if not _in_band(rx, bands["kda"]):
             continue
-        sm = _MVP_SCORE_RE.search(b.text)
-        if sm:
-            val = float(sm.group(1))
-            if 1.0 <= val <= 20.0:
-                mvp_score = val
+        kda_m = _KDA_RE.search(b.text)
+        if kda_m:
+            kills, deaths, assists = int(kda_m.group(1)), int(kda_m.group(2)), int(kda_m.group(3))
+            field_confs["kda"] = round(b.confidence, 4)
+            break
+
+    kp: Optional[float] = None
+    for b in ordered:
+        rx = _rel_x(b, half_origin, half_width)
+        if not _in_band(rx, bands["kp"]):
+            continue
+        pct_m = _PCT_RE.search(b.text)
+        if pct_m:
+            pct_val = int(pct_m.group(1))
+            if 0 <= pct_val <= 100:
+                kp = round(pct_val / 100.0, 4)
+                field_confs["teamfight_participation"] = round(b.confidence, 4)
                 break
 
-    # Collect numeric stats: gold (e.g. 12.4K or 4-5 digit integer) and optional damage figures.
     gold: Optional[int] = None
     gpm: Optional[float] = None
-    large_ints: List[int] = []
-    for b in ordered:
+    gold_box_id: Optional[int] = None
+    for idx_b, b in enumerate(ordered):
+        rx = _rel_x(b, half_origin, half_width)
         txt = b.text.strip()
         if "/" in txt or "%" in txt:
             continue
-        if re.search(r"\d+(\.\d+)?\s*[kK]\b", txt):
-            g = parse_gold_value(txt)
-            if g is not None and gold is None:
-                gold = g
-                continue
-        im = _INT_STAT_RE.search(txt)
-        if im:
-            large_ints.append(int(im.group(1).replace(",", "")))
-        elif txt.isdigit():
-            val = int(txt)
-            if 200 <= val <= 1500 and gpm is None and gold is not None:
-                gpm = float(val)
+        if _in_band(rx, bands["gold"]):
+            if _GOLD_K_RE.search(txt):
+                g = parse_gold_value(txt)
+                if g is not None and 500 <= g <= 50000:
+                    gold = g
+                    gold_box_id = idx_b
+                    field_confs["gold"] = round(b.confidence, 4)
+                    break
+            im = _INT_STAT_RE.search(txt)
+            if im:
+                g_int = int(im.group(1).replace(",", ""))
+                if 1000 <= g_int <= 40000:
+                    gold = g_int
+                    gold_box_id = idx_b
+                    field_confs["gold"] = round(b.confidence, 4)
+                    break
 
+    # MVP score strictly bound to the MVP x-band so a dropped-K gold decimal (e.g. 13.1 in gold band) never becomes mvp_score!
+    mvp_score: Optional[float] = None
+    is_mvp: Optional[int] = None
+    for idx_b, b in enumerate(ordered):
+        if idx_b == gold_box_id:
+            continue
+        rx = _rel_x(b, half_origin, half_width)
+        txt = b.text.strip()
+        if re.search(r"\bMVP\b", txt, re.IGNORECASE) and _in_band(rx, bands["mvp"]):
+            is_mvp = 1
+            field_confs["is_mvp"] = round(b.confidence, 4)
+        if "k" in txt.lower() or "%" in txt or "/" in txt:
+            continue
+        if _in_band(rx, bands["mvp"]) and mvp_score is None:
+            sm = _MVP_SCORE_RE.search(txt)
+            if sm:
+                val = float(sm.group(1))
+                if 1.0 <= val <= 20.0:
+                    mvp_score = val
+                    field_confs["mvp_score"] = round(b.confidence, 4)
+
+    # Damage stats only populated from tokens strictly outside the gold band (never shifted into gold!).
     hero_damage = damage_taken = turret_damage = None
-    if gold is None and large_ints:
-        # First large integer in standard scoreboard order is player gold; subsequent ones are damage stats.
-        gold = large_ints[0]
-        dmg_vals = large_ints[1:]
-    else:
-        dmg_vals = large_ints
+    dmg_tokens: List[Tuple[int, float]] = []
+    for idx_b, b in enumerate(ordered):
+        if idx_b == gold_box_id:
+            continue
+        rx = _rel_x(b, half_origin, half_width)
+        txt = b.text.strip()
+        if "/" in txt or "%" in txt or _GOLD_K_RE.search(txt):
+            continue
+        if rx > bands["gold"][1]:
+            im = _INT_STAT_RE.search(txt)
+            if im:
+                dmg_tokens.append((int(im.group(1).replace(",", "")), round(b.confidence, 4)))
+            elif txt.isdigit() and gpm is None:
+                val = int(txt)
+                if 200 <= val <= 1500:
+                    gpm = float(val)
+                    field_confs["gpm"] = round(b.confidence, 4)
 
-    if len(dmg_vals) >= 1:
-        hero_damage = dmg_vals[0]
-    if len(dmg_vals) >= 2:
-        damage_taken = dmg_vals[1]
-    if len(dmg_vals) >= 3:
-        turret_damage = dmg_vals[2]
+    if len(dmg_tokens) >= 1:
+        hero_damage, field_confs["hero_damage"] = dmg_tokens[0]
+    if len(dmg_tokens) >= 2:
+        damage_taken, field_confs["damage_taken"] = dmg_tokens[1]
+    if len(dmg_tokens) >= 3:
+        turret_damage, field_confs["turret_damage"] = dmg_tokens[2]
 
-    hero: Optional[str] = None
-    ign: Optional[str] = None
+    # Name / Hero tokens strictly inside the name x-band: never run fuzzy/prefix matching on IGN!
+    text_tokens: List[OCRBox] = []
     for b in ordered:
+        rx = _rel_x(b, half_origin, half_width)
+        if not _in_band(rx, bands["name"]):
+            continue
         txt = b.text.strip()
         if not txt or _KDA_RE.search(txt) or _PCT_RE.search(txt) or _INT_STAT_RE.search(txt):
             continue
         if re.fullmatch(r"[\d.,kK/]+", txt) or txt.upper() in ("MVP", "GOLD", "GPM", "KDA", "DMG"):
             continue
-        if resolver is not None and hero is None:
-            resolved = resolver.resolve(txt)
+        text_tokens.append(b)
+
+    ign: Optional[str] = None
+    hero: Optional[str] = None
+    hero_match_kind: Optional[str] = None
+    if len(text_tokens) >= 2:
+        # First label is IGN, second label is hero name.
+        ign_box = text_tokens[0]
+        hero_box = text_tokens[1]
+        ign = ign_box.text.strip()
+        field_confs["ign"] = round(ign_box.confidence, 4)
+        if resolver is not None:
+            resolved, kind, mult = resolver.resolve_with_kind(
+                hero_box.text.strip(),
+                allow_fuzzy=True,
+                allow_prefix=False,
+            )
             if resolved is not None:
                 hero = resolved
-                continue
-        if ign is None:
-            ign = txt
+                hero_match_kind = kind
+                field_confs["hero"] = round(hero_box.confidence * mult, 4)
+    elif len(text_tokens) == 1:
+        only = text_tokens[0]
+        # Single label in name band is player IGN unless it is an exact canonical hero name.
+        if resolver is not None:
+            resolved, kind, mult = resolver.resolve_with_kind(
+                only.text.strip(),
+                allow_fuzzy=False,
+                allow_prefix=False,
+            )
+            if resolved is not None:
+                hero = resolved
+                hero_match_kind = kind
+                field_confs["hero"] = round(only.confidence * mult, 4)
+            else:
+                ign = only.text.strip()
+                field_confs["ign"] = round(only.confidence, 4)
+        else:
+            ign = only.text.strip()
+            field_confs["ign"] = round(only.confidence, 4)
 
-    conf = round(sum(b.confidence for b in ordered) / len(ordered), 4)
+    row_conf = round(min(field_confs.values()), 4) if field_confs else None
     return PostGamePlayerRow(
         side=side,
         slot=slot,
@@ -170,7 +267,9 @@ def _parse_single_player_tokens(
         teamfight_participation=kp,
         mvp_score=mvp_score,
         is_mvp=is_mvp,
-        confidence=conf,
+        confidence=row_conf,
+        field_confidences=field_confs,
+        hero_match_kind=hero_match_kind,
     )
 
 
@@ -180,6 +279,7 @@ def parse_postgame_lines(
     height: int,
     *,
     resolver: Optional[HeroResolver] = None,
+    bands: Dict[str, Tuple[float, float]] = DEFAULT_POSTGAME_BANDS,
 ) -> PostGameResult:
     """Parse Apple Vision OCR boxes from a 5v5 side-by-side post-game stats table."""
     mid_x = width / 2.0
@@ -203,10 +303,17 @@ def parse_postgame_lines(
 
     rows: List[PostGamePlayerRow] = []
     for side in ("blue", "red"):
+        half_origin = 0.0 if side == "blue" else mid_x
         for slot in range(5):
             rows.append(
                 _parse_single_player_tokens(
-                    side, slot, buckets[(side, slot)], resolver=resolver
+                    side,
+                    slot,
+                    buckets[(side, slot)],
+                    half_origin=half_origin,
+                    half_width=mid_x,
+                    resolver=resolver,
+                    bands=bands,
                 )
             )
 
@@ -280,7 +387,7 @@ def parse_postgame_frame(
 
 
 def save_postgame_to_db(conn: sqlite3.Connection, match_id: str, result: PostGameResult) -> None:
-    """Persist post-game player rows into `vod_player_postgame`."""
+    """Persist post-game player rows into `vod_player_postgame` without overwriting known values with NULL."""
     for row in result.rows:
         conn.execute(
             """
@@ -290,21 +397,21 @@ def save_postgame_to_db(conn: sqlite3.Connection, match_id: str, result: PostGam
                 mvp_score, is_mvp, final_items_json, reconciled_with_hud, confidence
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(match_id, side, slot) DO UPDATE SET
-                hero=excluded.hero,
-                kills=excluded.kills,
-                deaths=excluded.deaths,
-                assists=excluded.assists,
-                gold=excluded.gold,
-                gpm=excluded.gpm,
-                hero_damage=excluded.hero_damage,
-                damage_taken=excluded.damage_taken,
-                turret_damage=excluded.turret_damage,
-                teamfight_participation=excluded.teamfight_participation,
-                mvp_score=excluded.mvp_score,
-                is_mvp=excluded.is_mvp,
-                final_items_json=excluded.final_items_json,
-                reconciled_with_hud=excluded.reconciled_with_hud,
-                confidence=excluded.confidence
+                hero=COALESCE(excluded.hero, vod_player_postgame.hero),
+                kills=COALESCE(excluded.kills, vod_player_postgame.kills),
+                deaths=COALESCE(excluded.deaths, vod_player_postgame.deaths),
+                assists=COALESCE(excluded.assists, vod_player_postgame.assists),
+                gold=COALESCE(excluded.gold, vod_player_postgame.gold),
+                gpm=COALESCE(excluded.gpm, vod_player_postgame.gpm),
+                hero_damage=COALESCE(excluded.hero_damage, vod_player_postgame.hero_damage),
+                damage_taken=COALESCE(excluded.damage_taken, vod_player_postgame.damage_taken),
+                turret_damage=COALESCE(excluded.turret_damage, vod_player_postgame.turret_damage),
+                teamfight_participation=COALESCE(excluded.teamfight_participation, vod_player_postgame.teamfight_participation),
+                mvp_score=COALESCE(excluded.mvp_score, vod_player_postgame.mvp_score),
+                is_mvp=COALESCE(excluded.is_mvp, vod_player_postgame.is_mvp),
+                final_items_json=COALESCE(excluded.final_items_json, vod_player_postgame.final_items_json),
+                reconciled_with_hud=COALESCE(excluded.reconciled_with_hud, vod_player_postgame.reconciled_with_hud),
+                confidence=COALESCE(excluded.confidence, vod_player_postgame.confidence)
             """,
             (
                 match_id,

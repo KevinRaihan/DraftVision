@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import unicodedata
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -27,6 +27,9 @@ ALIASES: Dict[str, str] = {
 }
 
 PLACEHOLDERS = {"transparent", "default", "tbd", "unknown", "none"}
+
+FUZZY_EDIT1_DISCOUNT = 0.85
+PREFIX_DISCOUNT = 0.75
 
 
 def normalise_hero_key(value: str) -> str:
@@ -60,42 +63,59 @@ class HeroResolver:
         names = [h["name"] for h in payload.get("heroes", []) if h.get("name")]
         return cls(names)
 
-    def resolve(self, raw: Optional[str]) -> Optional[str]:
+    def resolve_with_kind(
+        self,
+        raw: Optional[str],
+        *,
+        allow_fuzzy: bool = True,
+        allow_prefix: bool = False,
+    ) -> Tuple[Optional[str], str, float]:
+        """Resolve `raw` to `(canonical_name, match_kind, confidence_multiplier)`."""
         if not raw:
-            return None
+            return (None, "none", 0.0)
         key = normalise_hero_key(raw)
         if not key or key in PLACEHOLDERS:
-            return None
+            return (None, "none", 0.0)
 
         if key in self._extra:
-            return self._extra[key]
+            return (self._extra[key], "exact", 1.0)
 
         key = ALIASES.get(key, key)
         if key in self._by_key:
-            return self._by_key[key]
+            return (self._by_key[key], "exact", 1.0)
 
-        # Single-character OCR typo tolerance only when length >= 5 and uniquely closest (edit distance 1).
-        if len(key) >= 5:
+        if allow_fuzzy and len(key) >= 5:
             ed1 = [canon for hkey, canon in self._by_key.items() if _edit_distance_at_most_one(key, hkey)]
             if len(ed1) == 1:
-                return ed1[0]
+                return (ed1[0], "fuzzy_edit1", FUZZY_EDIT1_DISCOUNT)
 
-        if len(key) >= 4:
+        if allow_prefix and len(key) >= 4:
             if key in self._prefix_memo:
                 cached = self._prefix_memo[key]
                 if cached is None:
                     self.unresolved[raw] = self.unresolved.get(raw, 0) + 1
-                return cached
+                    return (None, "none", 0.0)
+                return (cached, "prefix", PREFIX_DISCOUNT)
             candidates = sorted({canon for hkey, canon in self._by_key.items() if hkey.startswith(key)})
             if len(candidates) == 1:
                 self._prefix_memo[key] = candidates[0]
-                return candidates[0]
+                return (candidates[0], "prefix", PREFIX_DISCOUNT)
             if len(candidates) > 1:
                 self.ambiguous[raw] = candidates
             self._prefix_memo[key] = None
 
         self.unresolved[raw] = self.unresolved.get(raw, 0) + 1
-        return None
+        return (None, "none", 0.0)
+
+    def resolve(
+        self,
+        raw: Optional[str],
+        *,
+        allow_fuzzy: bool = True,
+        allow_prefix: bool = False,
+    ) -> Optional[str]:
+        hero, _, _ = self.resolve_with_kind(raw, allow_fuzzy=allow_fuzzy, allow_prefix=allow_prefix)
+        return hero
 
 
 def _edit_distance_at_most_one(a: str, b: str) -> bool:
@@ -135,7 +155,7 @@ class PortraitTemplateMatcher:
         if not root.exists():
             return
         for png in sorted(root.glob("*.png")):
-            canonical = resolver.resolve(png.stem)
+            canonical = resolver.resolve(png.stem, allow_fuzzy=False, allow_prefix=False)
             if not canonical:
                 continue
             img = cv2.imread(str(png), cv2.IMREAD_COLOR)
@@ -201,6 +221,7 @@ class DraftSlot:
     hero: Optional[str]
     ign_confidence: Optional[float]
     hero_confidence: Optional[float]
+    hero_match_kind: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -214,15 +235,23 @@ class DraftResult:
     fp_picks: Optional[str]
     fp_full: Optional[str]
     fp_unordered: Optional[str] = None
+    blue_ban_confidences: List[Optional[float]] = field(default_factory=lambda: [None] * 5)
+    red_ban_confidences: List[Optional[float]] = field(default_factory=lambda: [None] * 5)
+    blue_team_confidence: Optional[float] = None
+    red_team_confidence: Optional[float] = None
 
     def as_dict(self) -> Dict:
         return {
             "blue_team": self.blue_team,
             "red_team": self.red_team,
+            "blue_team_confidence": self.blue_team_confidence,
+            "red_team_confidence": self.red_team_confidence,
             "blue_picks": [asdict(s) for s in self.blue_picks],
             "red_picks": [asdict(s) for s in self.red_picks],
             "blue_bans": list(self.blue_bans),
             "red_bans": list(self.red_bans),
+            "blue_ban_confidences": list(self.blue_ban_confidences),
+            "red_ban_confidences": list(self.red_ban_confidences),
             "fp_picks": self.fp_picks,
             "fp_full": self.fp_full,
             "fp_unordered": self.fp_unordered,
@@ -235,42 +264,49 @@ _NOISE_PATTERNS = re.compile(r"^(pick/ban|rate|last|\d+(\.\d+)?%|best of \d+|gam
 def parse_card_ocr_boxes(
     boxes: Sequence[OCRBox],
     resolver: HeroResolver,
-) -> Tuple[Optional[str], Optional[float], Optional[str], Optional[float]]:
+) -> Tuple[Optional[str], Optional[float], Optional[str], Optional[float], Optional[str]]:
     """
-    Separate a single draft card's footer OCR lines into `(ign, ign_conf, hero, hero_conf)`.
+    Separate a single draft card's footer OCR lines into `(ign, ign_conf, hero, hero_conf, hero_match_kind)`.
 
-    Hero names are matched strictly through `HeroResolver`. Remaining clean text lines
-    closest above the hero label are selected as player IGN.
+    In MLBB draft cards, the IGN sits above the hero label. When >= 2 clean lines are present,
+    only the bottom hero-label line is passed through `HeroResolver` (never the IGN line, so
+    IGNs like `Fred`, `Nathan`, or `Haya` are never turned into hero names). When only 1 clean
+    line is present, it is treated as a hero only on an exact canonical match (never fuzzy/prefix).
     """
-    hero: Optional[str] = None
-    hero_conf: Optional[float] = None
-    hero_y: Optional[float] = None
-    non_hero: List[OCRBox] = []
+    clean = [
+        b for b in boxes
+        if b.text.strip() and not _NOISE_PATTERNS.match(b.text.strip())
+    ]
+    if not clean:
+        return (None, None, None, None, None)
 
-    for box in boxes:
-        text = box.text.strip()
-        if not text or _NOISE_PATTERNS.match(text):
-            continue
-        resolved = resolver.resolve(text)
-        if resolved is not None:
-            if hero is None or box.bbox[1] >= (hero_y or -1.0):
-                hero = resolved
-                hero_conf = round(box.confidence, 4)
-                hero_y = box.bbox[1]
-        else:
-            non_hero.append(box)
+    ordered = sorted(clean, key=lambda b: b.bbox[1])
+    if len(ordered) >= 2:
+        hero_box = ordered[-1]
+        ign_box = ordered[-2]
+        ign = ign_box.text.strip()
+        ign_conf = round(ign_box.confidence, 4)
 
-    ign: Optional[str] = None
-    ign_conf: Optional[float] = None
-    if non_hero:
-        # Prefer the text line closest above the hero label (or bottommost text if hero OCR missed).
-        above = [b for b in non_hero if hero_y is None or b.bbox[1] <= hero_y]
-        pool = above if above else non_hero
-        chosen = max(pool, key=lambda b: b.bbox[1])
-        ign = chosen.text.strip()
-        ign_conf = round(chosen.confidence, 4)
+        hero, kind, mult = resolver.resolve_with_kind(
+            hero_box.text.strip(),
+            allow_fuzzy=True,
+            allow_prefix=False,
+        )
+        if hero is not None:
+            return (ign, ign_conf, hero, round(hero_box.confidence * mult, 4), kind)
+        # Bottom line did not resolve as a hero -> keep it as IGN if closer to footer, hero stays None.
+        return (ign, ign_conf, None, None, None)
 
-    return (ign, ign_conf, hero, hero_conf)
+    # Single text line: require exact canonical match to classify as hero, else preserve as IGN.
+    only = ordered[0]
+    hero, kind, mult = resolver.resolve_with_kind(
+        only.text.strip(),
+        allow_fuzzy=False,
+        allow_prefix=False,
+    )
+    if hero is not None:
+        return (None, None, hero, round(only.confidence * mult, 4), kind)
+    return (only.text.strip(), round(only.confidence, 4), None, None, None)
 
 
 def _split_horizontal(crop: np.ndarray, count: int) -> List[np.ndarray]:
@@ -293,6 +329,28 @@ def _split_vertical(crop: np.ndarray, count: int) -> List[np.ndarray]:
     return slices
 
 
+def _null_colliding_bans(
+    picks_by_side: Dict[str, List[DraftSlot]],
+    bans_by_side: Dict[str, List[Optional[str]]],
+    ban_confs_by_side: Dict[str, List[Optional[float]]],
+) -> None:
+    """Null out any ban that duplicates another ban or collides with a picked hero (ADR-0007)."""
+    picked = {
+        s.hero for side in ("blue", "red") for s in picks_by_side[side] if s.hero is not None
+    }
+    ban_counts: Dict[str, int] = {}
+    for side in ("blue", "red"):
+        for hero in bans_by_side[side]:
+            if hero is not None:
+                ban_counts[hero] = ban_counts.get(hero, 0) + 1
+
+    for side in ("blue", "red"):
+        for idx, hero in enumerate(bans_by_side[side]):
+            if hero is not None and (hero in picked or ban_counts.get(hero, 0) > 1):
+                bans_by_side[side][idx] = None
+                ban_confs_by_side[side][idx] = None
+
+
 def parse_draft_frame(
     frame_bgr: np.ndarray,
     profile: LayoutProfile,
@@ -301,8 +359,10 @@ def parse_draft_frame(
     vision_engine: Optional[AppleVisionEngine] = None,
     matcher: Optional[PortraitTemplateMatcher] = None,
     hero_classifier: Optional[Callable[[np.ndarray], Tuple[Optional[str], float]]] = None,
+    ban_min_score: float = 0.58,
+    ban_min_margin: float = 0.04,
 ) -> DraftResult:
-    """Extract team names, 10 IGNs, 10 picks, and 10 bans from a 1080p Draft screen frame."""
+    """Extract team names (with confidences), 10 IGNs, 10 picks, and 10 bans from a 1080p Draft frame."""
     h, w = frame_bgr.shape[:2]
     vision = vision_engine or AppleVisionEngine(recognition_level="accurate", unit="line")
 
@@ -327,17 +387,21 @@ def parse_draft_frame(
 
     ocr_results = vision.read_crops_parallel(crops, max_workers=4, upscale=3.0)
 
-    def _clean_team(boxes: Sequence[OCRBox]) -> Optional[str]:
-        parts = [b.text.strip() for b in boxes if b.text.strip() and not _NOISE_PATTERNS.match(b.text.strip())]
-        return " ".join(parts) if parts else None
+    def _clean_team(boxes: Sequence[OCRBox]) -> Tuple[Optional[str], Optional[float]]:
+        valid = [b for b in boxes if b.text.strip() and not _NOISE_PATTERNS.match(b.text.strip())]
+        if not valid:
+            return (None, None)
+        name = " ".join(b.text.strip() for b in valid)
+        conf = round(min(b.confidence for b in valid), 4)
+        return (name, conf)
 
-    blue_team = _clean_team(ocr_results.get("blue_team_name", ()))
-    red_team = _clean_team(ocr_results.get("red_team_name", ()))
+    blue_team, blue_team_conf = _clean_team(ocr_results.get("blue_team_name", ()))
+    red_team, red_team_conf = _clean_team(ocr_results.get("red_team_name", ()))
 
     picks_by_side: Dict[str, List[DraftSlot]] = {"blue": [], "red": []}
     for side in ("blue", "red"):
         for idx in range(5):
-            ign, ign_conf, hero, hero_conf = parse_card_ocr_boxes(
+            ign, ign_conf, hero, hero_conf, match_kind = parse_card_ocr_boxes(
                 ocr_results.get(f"{side}_footer_{idx}", ()),
                 resolver,
             )
@@ -346,13 +410,13 @@ def parse_draft_frame(
                 portrait = card[: int(card.shape[0] * 0.78), :]
                 if hero_classifier is not None:
                     c_hero, c_conf = hero_classifier(portrait)
-                    resolved_c = resolver.resolve(c_hero)
+                    resolved_c = resolver.resolve(c_hero, allow_fuzzy=False, allow_prefix=False)
                     if resolved_c is not None:
-                        hero, hero_conf = resolved_c, round(float(c_conf), 4)
+                        hero, hero_conf, match_kind = resolved_c, round(float(c_conf), 4), "classifier"
                 elif matcher is not None:
                     m_hero, m_conf = matcher.match(portrait)
                     if m_hero is not None:
-                        hero, hero_conf = m_hero, m_conf
+                        hero, hero_conf, match_kind = m_hero, m_conf, "portrait_ncc"
             picks_by_side[side].append(
                 DraftSlot(
                     side=side,
@@ -361,17 +425,23 @@ def parse_draft_frame(
                     hero=hero,
                     ign_confidence=ign_conf,
                     hero_confidence=hero_conf,
+                    hero_match_kind=match_kind,
                 )
             )
 
     bans_by_side: Dict[str, List[Optional[str]]] = {"blue": [None] * 5, "red": [None] * 5}
+    ban_confs_by_side: Dict[str, List[Optional[float]]] = {"blue": [None] * 5, "red": [None] * 5}
     if matcher is not None:
         for side in ("blue", "red"):
             x1, y1, x2, y2 = profile.get("draft", f"{side}_bans").to_pixels(w, h)
             ban_strip = frame_bgr[y1:y2, x1:x2]
             for idx, b_crop in enumerate(_split_horizontal(ban_strip, 5)):
-                m_hero, _ = matcher.match(b_crop, min_score=0.52, min_margin=0.03)
-                bans_by_side[side][idx] = m_hero
+                m_hero, m_conf = matcher.match(b_crop, min_score=ban_min_score, min_margin=ban_min_margin)
+                if m_hero is not None:
+                    bans_by_side[side][idx] = m_hero
+                    ban_confs_by_side[side][idx] = m_conf
+
+    _null_colliding_bans(picks_by_side, bans_by_side, ban_confs_by_side)
 
     fps = draft_fingerprints(
         [s.hero for s in picks_by_side["blue"]],
@@ -391,6 +461,10 @@ def parse_draft_frame(
         fp_picks=fps.fp_picks,
         fp_full=fps.fp_full,
         fp_unordered=fps.fp_unordered,
+        blue_ban_confidences=ban_confs_by_side["blue"],
+        red_ban_confidences=ban_confs_by_side["red"],
+        blue_team_confidence=blue_team_conf,
+        red_team_confidence=red_team_conf,
     )
 
 
@@ -399,21 +473,26 @@ def save_draft_to_db(
     match_id: str,
     draft: DraftResult,
     *,
-    vod_time_s: float = 0.0,
+    vod_time_s: float,
     profile_name: Optional[str] = None,
     source_url: Optional[str] = None,
 ) -> None:
-    """Persist Draft OCR output into `vod_matches`, `vod_players`, and `vod_events`."""
+    """Persist Draft OCR output idempotently without ever overwriting known fields with NULL."""
+    if vod_time_s is None or vod_time_s < 0.0:
+        raise ValueError(f"vod_time_s must be a non-negative float, got {vod_time_s!r}")
+
     conn.execute(
         """
         INSERT INTO vod_matches (match_id, source_url, profile_name, blue_team, red_team, fp_picks, fp_full, fp_unordered)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(match_id) DO UPDATE SET
-            blue_team=excluded.blue_team,
-            red_team=excluded.red_team,
-            fp_picks=excluded.fp_picks,
-            fp_full=excluded.fp_full,
-            fp_unordered=excluded.fp_unordered
+            source_url=COALESCE(vod_matches.source_url, excluded.source_url),
+            profile_name=COALESCE(excluded.profile_name, vod_matches.profile_name),
+            blue_team=COALESCE(excluded.blue_team, vod_matches.blue_team),
+            red_team=COALESCE(excluded.red_team, vod_matches.red_team),
+            fp_picks=COALESCE(excluded.fp_picks, vod_matches.fp_picks),
+            fp_full=COALESCE(excluded.fp_full, vod_matches.fp_full),
+            fp_unordered=COALESCE(excluded.fp_unordered, vod_matches.fp_unordered)
         """,
         (
             match_id,
@@ -433,32 +512,54 @@ def save_draft_to_db(
             INSERT INTO vod_players (match_id, side, slot, ign, hero, hero_confidence, ign_confidence)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(match_id, side, slot) DO UPDATE SET
-                ign=excluded.ign,
-                hero=excluded.hero,
-                hero_confidence=excluded.hero_confidence,
-                ign_confidence=excluded.ign_confidence
+                ign=COALESCE(excluded.ign, vod_players.ign),
+                ign_confidence=CASE WHEN excluded.ign IS NOT NULL THEN excluded.ign_confidence ELSE vod_players.ign_confidence END,
+                hero=COALESCE(excluded.hero, vod_players.hero),
+                hero_confidence=CASE WHEN excluded.hero IS NOT NULL THEN excluded.hero_confidence ELSE vod_players.hero_confidence END
             """,
             (match_id, slot.side, slot.slot, slot.ign, slot.hero, slot.hero_confidence, slot.ign_confidence),
         )
         if slot.hero:
             conn.execute(
                 """
-                INSERT INTO vod_events (match_id, event_type, game_clock_s, vod_time_s, side, actor_slot, actor_hero, confidence, dedup_key)
-                VALUES (?, 'DRAFT_PICK', NULL, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(match_id, dedup_key) DO NOTHING
+                INSERT INTO vod_events (
+                    match_id, event_type, game_clock_s, vod_time_s, side, actor_slot,
+                    actor_hero, confidence, dedup_key, payload_json
+                ) VALUES (?, 'DRAFT_PICK', NULL, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(match_id, dedup_key) DO UPDATE SET
+                    actor_hero=COALESCE(excluded.actor_hero, vod_events.actor_hero),
+                    confidence=COALESCE(excluded.confidence, vod_events.confidence),
+                    payload_json=COALESCE(excluded.payload_json, vod_events.payload_json)
                 """,
-                (match_id, vod_time_s, slot.side, slot.slot, slot.hero, slot.hero_confidence, f"draft_pick:{slot.side}:{slot.slot}"),
+                (
+                    match_id,
+                    vod_time_s,
+                    slot.side,
+                    slot.slot,
+                    slot.hero,
+                    slot.hero_confidence,
+                    f"draft_pick:{slot.side}:{slot.slot}",
+                    json.dumps({"match_kind": slot.hero_match_kind}) if slot.hero_match_kind else None,
+                ),
             )
 
-    for side, bans in (("blue", draft.blue_bans), ("red", draft.red_bans)):
+    for side, bans, confs in (
+        ("blue", draft.blue_bans, draft.blue_ban_confidences),
+        ("red", draft.red_bans, draft.red_ban_confidences),
+    ):
         for idx, hero in enumerate(bans):
             if hero:
+                ban_conf = confs[idx] if idx < len(confs) else None
                 conn.execute(
                     """
-                    INSERT INTO vod_events (match_id, event_type, game_clock_s, vod_time_s, side, actor_slot, actor_hero, confidence, dedup_key)
-                    VALUES (?, 'DRAFT_BAN', NULL, ?, ?, ?, ?, NULL, ?)
-                    ON CONFLICT(match_id, dedup_key) DO NOTHING
+                    INSERT INTO vod_events (
+                        match_id, event_type, game_clock_s, vod_time_s, side, actor_slot,
+                        actor_hero, confidence, dedup_key
+                    ) VALUES (?, 'DRAFT_BAN', NULL, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(match_id, dedup_key) DO UPDATE SET
+                        actor_hero=COALESCE(excluded.actor_hero, vod_events.actor_hero),
+                        confidence=COALESCE(excluded.confidence, vod_events.confidence)
                     """,
-                    (match_id, vod_time_s, side, idx, hero, f"draft_ban:{side}:{idx}"),
+                    (match_id, vod_time_s, side, idx, hero, ban_conf, f"draft_ban:{side}:{idx}"),
                 )
     conn.commit()
