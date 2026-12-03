@@ -26,6 +26,7 @@ class BridgeExportSummary:
     draftpicks_game_key: Optional[str]
     match_method: Optional[str]
     rows_exported: Dict[str, int]
+    refusal: Optional[str] = None
 
     def as_dict(self) -> Dict[str, object]:
         return asdict(self)
@@ -53,7 +54,9 @@ def find_draftpicks_game_key(
     """Resolve a DraftVision match onto a unique `game.game_key` in DraftPicks `mlbb.db`.
 
     Checks `fp_full` -> `fp_picks` -> `fp_unordered` (for `side_known=0` rows). Returns
-    `game_key=None` on ambiguity (> 1 candidate) to enforce ADR-0007.
+    `game_key=None` on ambiguity (> 1 candidate) to enforce ADR-0007. A `side_known=1`
+    game whose picks only match unordered means the VOD sides contradict DraftPicks:
+    no key, method `swapped_sides`. Team hints veto candidates they contradict (T-0130).
     """
     if not any((fp_full, fp_picks, fp_unordered)):
         return BridgeMatchResult(None, None, 0)
@@ -70,6 +73,7 @@ def find_draftpicks_game_key(
     full_hits: List[Tuple[str, Optional[str], Optional[str], str, str]] = []
     picks_hits: List[Tuple[str, Optional[str], Optional[str], str, str]] = []
     unord_hits: List[Tuple[str, Optional[str], Optional[str], str, str]] = []
+    swap_hits: List[Tuple[str, Optional[str], Optional[str], str, str]] = []
 
     for row in dp_conn.execute(sql, params):
         (
@@ -106,9 +110,26 @@ def find_draftpicks_game_key(
         if side_known == 1 and fp_picks and fps.fp_picks == fp_picks:
             picks_hits.append(rec)
         if fp_unordered and fps.fp_unordered == fp_unordered:
-            unord_hits.append(rec)
+            if side_known == 0:
+                unord_hits.append(rec)
+            elif not (fp_picks and fps.fp_picks == fp_picks):
+                swap_hits.append(rec)
 
     clean_teams = {t.strip().lower() for t in team_hints if t and t.strip()}
+
+    def _vetoed(candidates: List[Tuple[str, Optional[str], Optional[str], str, str]]):
+        if not clean_teams:
+            return candidates
+        kept = []
+        for c in candidates:
+            names = (c[3].lower(), c[4].lower())
+            if all(any(th in nm or nm in th for nm in names if nm) for th in clean_teams):
+                kept.append(c)
+        return kept
+
+    full_hits = _vetoed(full_hits)
+    picks_hits = _vetoed(picks_hits)
+    unord_hits = _vetoed(unord_hits)
 
     def _narrow(candidates: List[Tuple[str, Optional[str], Optional[str], str, str]], method: str) -> Optional[BridgeMatchResult]:
         if not candidates:
@@ -130,6 +151,8 @@ def find_draftpicks_game_key(
         res = _narrow(hits, method)
         if res is not None:
             return res
+    if swap_hits:
+        return BridgeMatchResult(None, "swapped_sides", len(swap_hits))
     return BridgeMatchResult(None, None, 0)
 
 
@@ -150,21 +173,36 @@ def export_to_draftpicks_db(
         raise ValueError(f"match_id {match_id!r} not found in source DraftVision database")
 
     dst_path = Path(dst_db_path)
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    if not dst_path.exists():
+        return BridgeExportSummary(
+            match_id,
+            None,
+            None,
+            {},
+            refusal="destination database does not exist; refusing to create one",
+        )
     dst_conn = sqlite3.connect(str(dst_path))
     dst_conn.row_factory = sqlite3.Row
     dst_conn.execute("PRAGMA foreign_keys = ON")
 
     try:
-        # Ensure isolated vod_* tables exist without touching native DraftPicks tables or PRAGMA user_version.
-        dst_conn.executescript(DDL)
-
         has_game_table = (
             dst_conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='game'").fetchone()
             is not None
         )
+        if not has_game_table:
+            return BridgeExportSummary(
+                match_id,
+                None,
+                None,
+                {},
+                refusal="destination has no game table; not a DraftPicks database",
+            )
+        # Ensure isolated vod_* tables exist without touching native DraftPicks tables or PRAGMA user_version.
+        dst_conn.executescript(DDL)
+
         bridge_match = BridgeMatchResult(match_row["draftpicks_game_key"], "existing", 1) if match_row["draftpicks_game_key"] else BridgeMatchResult(None, None, 0)
-        if bridge_match.game_key is None and has_game_table:
+        if bridge_match.game_key is None:
             bridge_match = find_draftpicks_game_key(
                 dst_conn,
                 fp_picks=match_row["fp_picks"],
@@ -176,12 +214,17 @@ def export_to_draftpicks_db(
 
         rows_exported: Dict[str, int] = {}
 
-        # 1. Upsert vod_matches row with joined draftpicks_game_key.
+        # Replace every stored row of this match so corrections and deletions carry over (T-0130).
+        for table in TABLE_NAMES:
+            if table != "vod_matches":
+                dst_conn.execute(f"DELETE FROM {table} WHERE match_id = ?", (match_id,))
+
+        # 1. vod_matches row with the joined draftpicks_game_key; a NULL key overwrites a stale one.
         m_dict = dict(match_row)
         m_dict["draftpicks_game_key"] = bridge_match.game_key
         cols = list(m_dict.keys())
         placeholders = ", ".join("?" for _ in cols)
-        update_clause = ", ".join(f"{c}=COALESCE(excluded.{c}, vod_matches.{c})" for c in cols if c != "match_id")
+        update_clause = ", ".join(f"{c}=excluded.{c}" for c in cols if c != "match_id")
         dst_conn.execute(
             f"INSERT INTO vod_matches ({', '.join(cols)}) VALUES ({placeholders}) "
             f"ON CONFLICT(match_id) DO UPDATE SET {update_clause}",
@@ -189,20 +232,11 @@ def export_to_draftpicks_db(
         )
         rows_exported["vod_matches"] = 1
 
-        # 2. Export all 7 child vod_* tables cleanly (skipping autoincrement PKs so dedup/PK constraints handle idempotency).
+        # 2. Export all 7 child vod_* tables (skipping autoincrement PKs so the tables assign fresh ids).
         auto_pk = {
             "vod_events": "event_id",
             "vod_item_purchases": "purchase_id",
             "vod_spell_events": "spell_event_id",
-        }
-        conflict_targets = {
-            "vod_players": "(match_id, side, slot)",
-            "vod_hud_frames": "(match_id, frame_idx)",
-            "vod_events": "(match_id, dedup_key)",
-            "vod_item_purchases": "(match_id, dedup_key)",
-            "vod_spell_events": "(match_id, dedup_key)",
-            "vod_player_postgame": "(match_id, side, slot)",
-            "vod_minimap_tracks": "(match_id, frame_idx, side, slot)",
         }
 
         for table in TABLE_NAMES:
@@ -215,18 +249,19 @@ def export_to_draftpicks_db(
             skip_col = auto_pk.get(table)
             t_cols = [c for c in src_rows[0].keys() if c != skip_col]
             ph = ", ".join("?" for _ in t_cols)
-            target = conflict_targets[table]
             count = 0
             for r in src_rows:
                 cur = dst_conn.execute(
-                    f"INSERT INTO {table} ({', '.join(t_cols)}) VALUES ({ph}) "
-                    f"ON CONFLICT{target} DO NOTHING",
+                    f"INSERT INTO {table} ({', '.join(t_cols)}) VALUES ({ph})",
                     tuple(r[c] for c in t_cols),
                 )
                 count += cur.rowcount
             rows_exported[table] = count
 
         dst_conn.commit()
+    except BaseException:
+        dst_conn.rollback()
+        raise
     finally:
         dst_conn.close()
 

@@ -193,14 +193,27 @@ def test_draftpicks_bridge_fingerprint_join_ambiguity_and_isolated_export(tmp_pa
     assert summary.rows_exported["vod_players"] == 10
     assert summary.rows_exported["vod_events"] == 11  # 10 DRAFT_PICK + 1 FIRST_BLOOD
 
-    # Second export is idempotent and native DraftPicks `game` table remains intact.
+    # Re-export replaces the match's rows: same content, same stored count, no duplicates.
     summary2 = export_to_draftpicks_db(src_conn, dp_path, "dv_m6_g5", tournament_hint="M6")
-    assert summary2.rows_exported["vod_events"] == 0
+    assert summary2.rows_exported["vod_events"] == 11
+
+    # A correction and a deletion in the source carry over on the next export (T-0130).
+    src_conn.execute("UPDATE vod_events SET game_clock_s = 445.0 WHERE dedup_key = 'first_blood'")
+    src_conn.execute("DELETE FROM vod_events WHERE event_type = 'DRAFT_PICK' AND side = 'blue' AND actor_hero = 'Hilda'")
+    src_conn.commit()
+    summary3 = export_to_draftpicks_db(src_conn, dp_path, "dv_m6_g5", tournament_hint="M6")
+    assert summary3.rows_exported["vod_events"] == 10
     src_conn.close()
 
     verify = sqlite3.connect(str(dp_path))
     assert verify.execute("SELECT COUNT(*) FROM game").fetchone()[0] == 2
     assert verify.execute("SELECT draftpicks_game_key FROM vod_matches WHERE match_id='dv_m6_g5'").fetchone()[0] == "m6_gf_g5_key"
+    assert verify.execute("SELECT COUNT(*) FROM vod_events WHERE match_id='dv_m6_g5'").fetchone()[0] == 10
+    assert verify.execute("SELECT game_clock_s FROM vod_events WHERE match_id='dv_m6_g5' AND dedup_key='first_blood'").fetchone()[0] == 445.0
+    hilda = verify.execute(
+        "SELECT COUNT(*) FROM vod_events WHERE match_id='dv_m6_g5' AND event_type='DRAFT_PICK' AND side='blue' AND actor_hero='Hilda'"
+    ).fetchone()[0]
+    assert hilda == 0
     verify.close()
 
 
