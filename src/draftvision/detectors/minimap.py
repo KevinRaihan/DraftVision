@@ -268,6 +268,85 @@ class _HeroKalman2D:
         return (float(self.x[0]), float(self.x[1]))
 
 
+DEFAULT_HUD_PORTRAIT_ROIS = {
+    "blue_portraits": (0.0073, 0.3333, 0.0271, 0.3815),
+    "red_portraits": (0.9656, 0.3333, 0.0271, 0.3815),
+}
+
+
+def get_hud_portrait_boxes(
+    profile: LayoutProfile,
+    frame_w: int,
+    frame_h: int,
+) -> Dict[str, List[Tuple[int, int, int, int]]]:
+    """Return 5 per-player circular HUD portrait pixel boxes per side."""
+    from draftvision.detectors.spells import extract_slot_boxes
+    from draftvision.profiles import ROI
+
+    hud_cards = profile.groups.get("hud_cards") or {}
+    out: Dict[str, List[Tuple[int, int, int, int]]] = {}
+    for key, fallback in DEFAULT_HUD_PORTRAIT_ROIS.items():
+        roi = hud_cards.get(key) or ROI(*fallback)
+        out[key] = extract_slot_boxes(roi, frame_w, frame_h, n_slots=5)
+    return out
+
+
+def inspect_hud_portraits(
+    frame_bgr: np.ndarray,
+    profile: LayoutProfile,
+) -> Tuple[Set[Tuple[str, int]], Dict[Tuple[str, int], np.ndarray]]:
+    """Detect dead HUD slots and extract clean alive skin-exact portrait crops from live side strips.
+
+    Returns `(dead_hud_slots, alive_portraits)`. Guards against blank/synthetic frames or globally
+    dimmed transitions so missing HUD strips never mark all players dead or overwrite base templates.
+    """
+    h, w = frame_bgr.shape[:2]
+    boxes = get_hud_portrait_boxes(profile, w, h)
+    dead_slots: Set[Tuple[str, int]] = set()
+    alive_portraits: Dict[Tuple[str, int], np.ndarray] = {}
+    non_blank_cards = 0
+
+    for side in ("blue", "red"):
+        for slot, (x1, y1, x2, y2) in enumerate(boxes[f"{side}_portraits"]):
+            port = frame_bgr[y1:y2, x1:x2]
+            if port.size == 0 or port.shape[0] < 16 or port.shape[1] < 16:
+                continue
+            gray = cv2.cvtColor(port, cv2.COLOR_BGR2GRAY)
+            if float(gray.std()) < 8.0 and float(gray.mean()) < 15.0:
+                continue
+            non_blank_cards += 1
+
+            hsv = cv2.cvtColor(port, cv2.COLOR_BGR2HSV)
+            ch, cw = port.shape[:2]
+            c_hsv = hsv[int(ch * 0.2) : int(ch * 0.8), int(cw * 0.2) : int(cw * 0.8)]
+            v_mean = float(c_hsv[:, :, 2].mean())
+            red_timer = float(
+                (((c_hsv[:, :, 0] <= 10) | (c_hsv[:, :, 0] >= 165)) & (c_hsv[:, :, 1] >= 120) & (c_hsv[:, :, 2] >= 80)).mean()
+            )
+
+            hp_y1 = min(h, y2 + 4)
+            hp_y2 = min(h, y2 + 14)
+            hp_green = 0.0
+            if hp_y2 > hp_y1:
+                hp_hsv = cv2.cvtColor(frame_bgr[hp_y1:hp_y2, x1:x2], cv2.COLOR_BGR2HSV)
+                hp_green = float(
+                    ((hp_hsv[:, :, 0] >= 35) & (hp_hsv[:, :, 0] <= 85) & (hp_hsv[:, :, 1] >= 100) & (hp_hsv[:, :, 2] >= 90)).mean()
+                )
+
+            is_dead = (hp_green < 0.03) and (v_mean < 92.0) and (red_timer > 0.04 or v_mean < 65.0)
+            if is_dead:
+                dead_slots.add((side, slot))
+            elif hp_green >= 0.05 and v_mean >= 45.0 and float(gray.std()) >= 12.0:
+                # Keep full 52x52 circular portrait (pad=0 matches 34px minimap icon scale exactly;
+                # inner radius=0.36*icon_size mask trims out outer ring and level badge).
+                alive_portraits[(side, slot)] = port.copy()
+
+    # Global fade guard: if all 10 cards appear dead simultaneously or no live HUD cards exist, suppress death flags.
+    if non_blank_cards < 4 or len(dead_slots) >= 8:
+        return (set(), {})
+    return (dead_slots, alive_portraits)
+
+
 class MinimapHeroTracker:
     """Draft-constrained 5v5 circular hero minimap tracker with Kalman + Hungarian assignment."""
 
@@ -276,13 +355,15 @@ class MinimapHeroTracker:
         profile: LayoutProfile,
         heroes_dir: Path | str,
         *,
-        blue_heroes: Sequence[Optional[str]],
-        red_heroes: Sequence[Optional[str]],
+        blue_heroes: Sequence[Optional[str]] = (),
+        red_heroes: Sequence[Optional[str]] = (),
         icon_size: int = 34,
         min_match_score: float = 0.72,
         min_ring_frac: float = 0.05,
         unringed_override_score: float = 0.84,
         turret_destroy_frames: int = 4,
+        use_hud_portraits: bool = True,
+        auto_detect_hud_deaths: bool = True,
     ) -> None:
         self.profile = profile
         self.heroes_dir = Path(heroes_dir)
@@ -290,6 +371,8 @@ class MinimapHeroTracker:
         self.min_match_score = min_match_score
         self.min_ring_frac = min_ring_frac
         self.unringed_override_score = unringed_override_score
+        self.use_hud_portraits = use_hud_portraits
+        self.auto_detect_hud_deaths = auto_detect_hud_deaths
 
         self.roster: Dict[Tuple[str, int], Optional[str]] = {}
         for slot in range(5):
@@ -300,8 +383,12 @@ class MinimapHeroTracker:
         center = (icon_size - 1) / 2.0
         circ = (((xx - center) ** 2 + (yy - center) ** 2) <= (icon_size * 0.42) ** 2).astype(np.uint8) * 255
         self._mask3 = cv2.merge([circ, circ, circ])
+        hud_circ = (((xx - center) ** 2 + (yy - center) ** 2) <= (icon_size * 0.36) ** 2).astype(np.uint8) * 255
+        self._hud_mask3 = cv2.merge([hud_circ, hud_circ, hud_circ])
 
         self._templates: Dict[Tuple[str, int], np.ndarray] = {}
+        self._hud_templates: Dict[Tuple[str, int], np.ndarray] = {}
+        self._hud_template_samples: Dict[Tuple[str, int], List[np.ndarray]] = {}
         for key, hero in self.roster.items():
             if not hero:
                 continue
@@ -317,6 +404,31 @@ class MinimapHeroTracker:
         }
         self._last_seen: Dict[Tuple[str, int], Tuple[float, float, float]] = {}
         self.turrets = TurretWatcher(destroy_confirm_frames=turret_destroy_frames)
+
+    def _register_hud_portraits(
+        self,
+        alive_portraits: Dict[Tuple[str, int], np.ndarray],
+        *,
+        slot_map=None,
+    ) -> None:
+        """Build skin-exact in-match minimap templates directly from alive HUD side-strip portraits."""
+        for (side, hud_slot), crop in alive_portraits.items():
+            if slot_map is not None:
+                c_slot = slot_map.canonical_slot(side, hud_slot)
+                if c_slot is None:
+                    continue
+                key = (side, c_slot)
+            else:
+                key = (side, hud_slot)
+            samples = self._hud_template_samples.setdefault(key, [])
+            if len(samples) >= 3:
+                continue
+            resized = cv2.resize(crop, (self.icon_size, self.icon_size), interpolation=cv2.INTER_AREA)
+            samples.append(resized)
+            if len(samples) == 1:
+                self._hud_templates[key] = resized
+            else:
+                self._hud_templates[key] = np.median(np.stack(samples, axis=0), axis=0).astype(np.uint8)
 
     def _extract_minimap(self, frame_bgr: np.ndarray) -> np.ndarray:
         h, w = frame_bgr.shape[:2]
@@ -353,11 +465,20 @@ class MinimapHeroTracker:
         raw_peaks: List[Tuple[int, int, float]] = []
         response_maps: Dict[int, np.ndarray] = {}
         for slot in alive_slots:
-            tmpl = self._templates.get((side, slot))
-            if tmpl is None:
+            base_tmpl = self._templates.get((side, slot))
+            hud_tmpl = self._hud_templates.get((side, slot))
+            if base_tmpl is None and hud_tmpl is None:
                 continue
-            res = cv2.matchTemplate(minimap_bgr, tmpl, cv2.TM_CCOEFF_NORMED, mask=self._mask3)
-            res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+            res: Optional[np.ndarray] = None
+            if hud_tmpl is not None:
+                res_hud = cv2.matchTemplate(minimap_bgr, hud_tmpl, cv2.TM_CCOEFF_NORMED, mask=self._hud_mask3)
+                res_hud = np.nan_to_num(res_hud, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                res = res_hud
+            if base_tmpl is not None:
+                res_base = cv2.matchTemplate(minimap_bgr, base_tmpl, cv2.TM_CCOEFF_NORMED, mask=self._mask3)
+                res_base = np.nan_to_num(res_base, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                res = res_base if res is None else np.maximum(res, res_base)
+            assert res is not None
             response_maps[slot] = res
             work = res.copy()
             for _ in range(2):
@@ -434,14 +555,6 @@ class MinimapHeroTracker:
         """Track all 10 heroes and watch all 18 turrets on one broadcast frame."""
         frame_key = vod_time_to_frame_key(vod_time_s)
         dead_set: Set[Tuple[str, int]] = set(dead_slots or ())
-        if hud_dead_slots:
-            for side, hud_slot in hud_dead_slots:
-                if slot_map is not None:
-                    c_slot = slot_map.canonical_slot(side, hud_slot)
-                    if c_slot is not None:
-                        dead_set.add((side, c_slot))
-                else:
-                    dead_set.add((side, hud_slot))
 
         if not is_valid or scene not in GAMEPLAY_SCENES or game_clock_s is None:
             pts = [
@@ -463,6 +576,23 @@ class MinimapHeroTracker:
                 for slot in range(5)
             ]
             return (pts, [])
+
+        auto_hud_dead: Set[Tuple[str, int]] = set()
+        if self.use_hud_portraits or self.auto_detect_hud_deaths:
+            det_dead, alive_ports = inspect_hud_portraits(frame_bgr, self.profile)
+            if self.use_hud_portraits and alive_ports:
+                self._register_hud_portraits(alive_ports, slot_map=slot_map)
+            if self.auto_detect_hud_deaths:
+                auto_hud_dead = det_dead
+
+        combined_hud_dead = set(hud_dead_slots or ()) | auto_hud_dead
+        for side, hud_slot in combined_hud_dead:
+            if slot_map is not None:
+                c_slot = slot_map.canonical_slot(side, hud_slot)
+                if c_slot is not None:
+                    dead_set.add((side, c_slot))
+            else:
+                dead_set.add((side, hud_slot))
 
         mm = self._extract_minimap(frame_bgr)
         hsv = cv2.cvtColor(mm, cv2.COLOR_BGR2HSV)

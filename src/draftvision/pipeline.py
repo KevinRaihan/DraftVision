@@ -214,7 +214,7 @@ def analyze_match(
             )
         if enable_items and item_matcher is not None:
             item_detector = MatchItemToastDetector(prof, item_matcher, slot_map=slot_map)
-        if enable_minimap and Path(heroes_dir).exists():
+        if enable_minimap:
             bh = list(blue_heroes) if blue_heroes is not None else [
                 next((p.hero for p in draft_players if p.side == "blue" and p.slot == i), None)
                 for i in range(5)
@@ -223,13 +223,12 @@ def analyze_match(
                 next((p.hero for p in draft_players if p.side == "red" and p.slot == i), None)
                 for i in range(5)
             ]
-            if any(bh) or any(rh):
-                minimap_tracker = MinimapHeroTracker(
-                    prof,
-                    heroes_dir,
-                    blue_heroes=bh,
-                    red_heroes=rh,
-                )
+            minimap_tracker = MinimapHeroTracker(
+                prof,
+                heroes_dir,
+                blue_heroes=bh,
+                red_heroes=rh,
+            )
 
     if profile is not None:
         _init_trackers(profile)

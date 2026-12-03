@@ -153,3 +153,36 @@ def test_live_m6_hero_tracking_and_mpl_all18_turret_detection() -> None:
     mm = mpl_im[y1:y2, x1:x2]
     standing = sum(1 for a in TURRET_ANCHORS if detect_turret_standing(mm, a, game_clock_s=80.0)[0])
     assert standing >= 16, f"Expected >=16/18 turrets standing at 01:20, got {standing}"
+
+
+@pytest.mark.skipif(
+    not (M6_FRAME.exists() and MPL_ALL18_FRAME.exists()),
+    reason="Real M6 or MPL calibration frames missing",
+)
+def test_phase2_skin_exact_hud_portraits_and_live_hud_death_detection():
+    """Phase 2: HUD portrait circle death detection + skin-exact minimap tracking with zero base hero assets."""
+    from draftvision.detectors.minimap import inspect_hud_portraits
+
+    m6_prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    m6_im = cv2.imread(str(M6_FRAME), cv2.IMREAD_COLOR)
+    dead_m6, alive_m6 = inspect_hud_portraits(m6_im, m6_prof)
+    assert dead_m6 == {("blue", 0)}
+    assert len(alive_m6) == 9
+
+    mpl_prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16_gf.yaml")
+    mpl_im = cv2.imread(str(MPL_ALL18_FRAME), cv2.IMREAD_COLOR)
+    dead_mpl, alive_mpl = inspect_hud_portraits(mpl_im, mpl_prof)
+    assert dead_mpl == {("red", 3)}
+    assert len(alive_mpl) == 9
+
+    # Track M6 720s with NO hero roster (skin-exact HUD portraits ONLY!) -> detects blue[0] dead AND tracks
+    # Kelra (red[0], skinned Irithel) and Aran (blue[4], skinned Granger) cleanly!
+    tracker = MinimapHeroTracker(m6_prof, "/nonexistent_heroes_dir")
+    pts, _ = tracker.process_frame(
+        m6_im, scene="IN_GAME", is_valid=True, vod_time_s=720.0, game_clock_s=372.0
+    )
+    by_key = {(p.side, p.slot): p for p in pts}
+    assert by_key[("blue", 0)].visibility == "dead"
+    assert by_key[("blue", 4)].visibility == "visible"
+    assert by_key[("red", 0)].visibility == "visible"
+    assert sum(1 for p in pts if p.visibility == "visible") >= 7
