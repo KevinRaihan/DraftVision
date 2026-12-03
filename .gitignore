@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Local data, SQLite databases, and outputs
+data/
+outputs/
+vods/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite3
+
+# Media and model weights
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.onnx
+*.pt
+
+# Moonton third-party artwork (fetched locally, never redistributed)
+assets/
+head/
+thumb/
+items/
+spells/
+emblems/
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+.env
+.env.local

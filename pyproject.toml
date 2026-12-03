@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "draftvision"
+version = "0.1.0"
+description = "1080p MLBB tournament VOD OCR, event-timeline, item-purchase, battle-spell cooldown, and minimap analytics engine."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.0.0",
+    "opencv-python-headless>=4.10.0",
+    "ocrmac>=1.0.0; sys_platform == 'darwin'",
+    "onnxruntime>=1.20.0",
+    "pillow>=11.0.0",
+    "pyyaml>=6.0.2",
+    "rapidocr-onnxruntime>=1.4.0",
+    "requests>=2.32.0",
+    "scipy>=1.14.0",
+    "yt-dlp>=2025.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+draftvision = "draftvision.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/draftvision"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,361 @@
+"""Live Rone Arena API catalog sync for heroes, 152 items, 12 battle spells, and 26 emblems."""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+import requests
+
+from draftvision.catalog.spells import SPELLS_BY_ID, SPELLS_BY_NAME
+
+BASE_URL = "https://arena.rone.dev"
+USER_AGENT = "draftvision/0.1 (mlbb catalog sync)"
+DEFAULT_TIMEOUT_S = 30.0
+
+
+@dataclass(frozen=True)
+class HeroEntry:
+    hero_id: int
+    name: str
+    safe_name: str
+    head_url: Optional[str]
+
+
+@dataclass(frozen=True)
+class EquipmentEntry:
+    equip_id: int
+    name: str
+    equip_type: str
+    equip_type_name: str
+    tier: int
+    category: str
+    builds_into: Tuple[int, ...]
+    components: Tuple[int, ...]
+    icon_url: str
+
+
+@dataclass(frozen=True)
+class SpellEntry:
+    skill_id: int
+    name: str
+    base_cd_s: Optional[float]
+    icon_url: str
+    description: str
+
+
+@dataclass(frozen=True)
+class EmblemEntry:
+    skill_id: int
+    name: str
+    gift_id: Optional[int]
+    gift_tiers: Optional[int]
+    icon_url: str
+    description: str
+
+
+def safe_slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", name.lower().replace("'", "").replace(".", "")).strip("_")
+
+
+def _parse_target_ids(raw: object) -> Tuple[int, ...]:
+    if not raw:
+        return ()
+    out: List[int] = []
+    for part in str(raw).split(";"):
+        token = part.strip()
+        if token.isdigit():
+            out.append(int(token))
+    return tuple(out)
+
+
+def parse_heroes_payload(records: Sequence[Dict]) -> List[HeroEntry]:
+    entries: List[HeroEntry] = []
+    seen: set[int] = set()
+    for rec in records:
+        data = rec.get("data") or {}
+        hero_data = (data.get("hero") or {}).get("data") or {}
+        hero_id = data.get("hero_id")
+        name = str(hero_data.get("name") or "").strip()
+        if not name or hero_id is None:
+            continue
+        hid = int(hero_id)
+        if hid in seen:
+            continue
+        seen.add(hid)
+        head_url = hero_data.get("head") or None
+        entries.append(HeroEntry(hid, name, safe_slug(name), head_url))
+    entries.sort(key=lambda h: h.hero_id)
+    return entries
+
+
+def parse_equipment_payload(records: Sequence[Dict]) -> List[EquipmentEntry]:
+    raw_items: Dict[int, Dict] = {}
+    for rec in records:
+        d = rec.get("data") or {}
+        eid = d.get("equipid")
+        name = str(d.get("equipname") or "").strip()
+        if eid is None or not name:
+            continue
+        raw_items[int(eid)] = {
+            "equip_id": int(eid),
+            "name": name,
+            "equip_type": str(d.get("equiptype") or ""),
+            "equip_type_name": str(d.get("equiptypename") or ""),
+            "builds_into": _parse_target_ids(d.get("targetequipid")),
+            "icon_url": str(d.get("equipicon") or ""),
+        }
+
+    # Invert targetequipid edges to compute each item's direct components.
+    components_map: Dict[int, List[int]] = {eid: [] for eid in raw_items}
+    for eid, item in raw_items.items():
+        for target_id in item["builds_into"]:
+            if target_id in components_map:
+                components_map[target_id].append(eid)
+
+    entries: List[EquipmentEntry] = []
+    for eid, item in sorted(raw_items.items()):
+        builds_into = tuple(t for t in item["builds_into"] if t in raw_items)
+        comps = tuple(sorted(components_map[eid]))
+        type_name = item["equip_type_name"]
+
+        if type_name == "Roam":
+            category = "roam_boot"
+            tier = 3
+        elif type_name == "Jungle":
+            category = "jungle_boot"
+            tier = 3
+        elif not builds_into:
+            category = "core"
+            tier = 3
+        elif comps:
+            category = "component"
+            tier = 2
+        else:
+            category = "component"
+            tier = 1
+
+        entries.append(
+            EquipmentEntry(
+                equip_id=eid,
+                name=item["name"],
+                equip_type=item["equip_type"],
+                equip_type_name=type_name,
+                tier=tier,
+                category=category,
+                builds_into=builds_into,
+                components=comps,
+                icon_url=item["icon_url"],
+            )
+        )
+    return entries
+
+
+def parse_spells_payload(records: Sequence[Dict]) -> List[SpellEntry]:
+    entries: List[SpellEntry] = []
+    seen: set[int] = set()
+    for rec in records:
+        top = rec.get("data") or {}
+        inner = top.get("__data") or {}
+        sid = inner.get("skillid") or top.get("battleskillid")
+        name = str(inner.get("skillname") or top.get("skillname") or "").strip()
+        if sid is None or not name:
+            continue
+        skill_id = int(sid)
+        if skill_id in seen:
+            continue
+        seen.add(skill_id)
+        spec = SPELLS_BY_ID.get(skill_id) or SPELLS_BY_NAME.get(name)
+        entries.append(
+            SpellEntry(
+                skill_id=skill_id,
+                name=name,
+                base_cd_s=spec.base_cd_s if spec else None,
+                icon_url=str(inner.get("skillicon") or top.get("skillicon") or ""),
+                description=str(inner.get("skilldesc") or ""),
+            )
+        )
+    entries.sort(key=lambda s: s.skill_id)
+    return entries
+
+
+def parse_emblems_payload(records: Sequence[Dict]) -> List[EmblemEntry]:
+    entries: List[EmblemEntry] = []
+    seen: set[int] = set()
+    for rec in records:
+        top = rec.get("data") or {}
+        inner = top.get("emblemskill") or {}
+        sid = inner.get("skillid")
+        name = str(inner.get("skillname") or "").strip()
+        if sid is None or not name:
+            continue
+        skill_id = int(sid)
+        if skill_id in seen:
+            continue
+        seen.add(skill_id)
+        gift_id = top.get("giftid")
+        gift_tiers = top.get("gifttiers")
+        entries.append(
+            EmblemEntry(
+                skill_id=skill_id,
+                name=name,
+                gift_id=int(gift_id) if gift_id is not None else None,
+                gift_tiers=int(gift_tiers) if gift_tiers is not None else None,
+                icon_url=str(inner.get("skillicon") or ""),
+                description=str(inner.get("skilldesc") or ""),
+            )
+        )
+    entries.sort(key=lambda e: e.skill_id)
+    return entries
+
+
+def _fetch_paginated(
+    session: requests.Session,
+    url: str,
+    page_size: int = 200,
+    max_pages: int = 10,
+) -> List[Dict]:
+    records: List[Dict] = []
+    for index in range(1, max_pages + 1):
+        resp = session.get(
+            url,
+            params={"size": page_size, "index": index},
+            timeout=DEFAULT_TIMEOUT_S,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        page = payload.get("data", {}).get("records") or []
+        records.extend(page)
+        if len(page) < page_size:
+            break
+    return records
+
+
+def _download_one(
+    session: requests.Session,
+    url: str,
+    dest: Path,
+    skip_existing: bool,
+) -> str:
+    if skip_existing and dest.exists() and dest.stat().st_size > 0:
+        return "skipped"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    resp = session.get(url, timeout=DEFAULT_TIMEOUT_S)
+    resp.raise_for_status()
+    dest.write_bytes(resp.content)
+    return "downloaded"
+
+
+def sync_catalog(
+    catalog_dir: Path | str,
+    assets_dir: Path | str,
+    *,
+    base_url: str = BASE_URL,
+    download_icons: bool = True,
+    skip_existing: bool = True,
+    max_workers: int = 8,
+    session: Optional[requests.Session] = None,
+) -> Dict:
+    """Fetch canonical MLBB heroes, 152 items, 12 spells, and 26 emblems from Rone Arena."""
+    own_session = session is None
+    sess = session or requests.Session()
+    sess.headers["User-Agent"] = USER_AGENT
+
+    try:
+        hero_records = _fetch_paginated(sess, f"{base_url}/api/heroes", page_size=200)
+        equip_records = _fetch_paginated(
+            sess, f"{base_url}/api/academy/equipment/expanded", page_size=200
+        )
+        spell_resp = sess.get(f"{base_url}/api/academy/spells", timeout=DEFAULT_TIMEOUT_S)
+        spell_resp.raise_for_status()
+        spell_records = spell_resp.json().get("data", {}).get("records") or []
+        emblem_records = _fetch_paginated(
+            sess, f"{base_url}/api/academy/emblems", page_size=100
+        )
+
+        heroes = parse_heroes_payload(hero_records)
+        equipment = parse_equipment_payload(equip_records)
+        spells = parse_spells_payload(spell_records)
+        emblems = parse_emblems_payload(emblem_records)
+
+        catalog_path = Path(catalog_dir)
+        catalog_path.mkdir(parents=True, exist_ok=True)
+        catalog_payload = {
+            "synced_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source": base_url,
+            "counts": {
+                "heroes": len(heroes),
+                "equipment": len(equipment),
+                "spells": len(spells),
+                "emblems": len(emblems),
+            },
+            "heroes": [asdict(h) for h in heroes],
+            "equipment": [asdict(e) for e in equipment],
+            "spells": [asdict(s) for s in spells],
+            "emblems": [asdict(e) for e in emblems],
+        }
+        out_file = catalog_path / "catalog.json"
+        out_file.write_text(
+            json.dumps(catalog_payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        icon_stats = {"downloaded": 0, "skipped": 0, "failed": 0}
+        if download_icons:
+            assets_root = Path(assets_dir)
+            jobs: List[Tuple[str, Path]] = []
+            for h in heroes:
+                if h.head_url:
+                    jobs.append((h.head_url, assets_root / "heroes" / f"{h.safe_name}.png"))
+            for item in equipment:
+                if item.icon_url:
+                    jobs.append((item.icon_url, assets_root / "items" / f"{item.equip_id}.png"))
+            for sp in spells:
+                if sp.icon_url:
+                    jobs.append((sp.icon_url, assets_root / "spells" / f"{sp.skill_id}.png"))
+            for em in emblems:
+                if em.icon_url:
+                    jobs.append((em.icon_url, assets_root / "emblems" / f"{em.skill_id}.png"))
+
+            tls = threading.local()
+            sample_errors: List[str] = []
+
+            def _worker_session() -> requests.Session:
+                if session is not None:
+                    return session
+                ws = getattr(tls, "session", None)
+                if ws is None:
+                    ws = requests.Session()
+                    ws.headers["User-Agent"] = USER_AGENT
+                    tls.session = ws
+                return ws
+
+            def _run(job: Tuple[str, Path]) -> Tuple[str, Optional[str]]:
+                url, dest = job
+                try:
+                    return (_download_one(_worker_session(), url, dest, skip_existing=skip_existing), None)
+                except Exception as exc:
+                    return ("failed", f"{dest.name}: {type(exc).__name__}: {exc}")
+
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                for outcome, err in pool.map(_run, jobs):
+                    icon_stats[outcome] += 1
+                    if err and len(sample_errors) < 5:
+                        sample_errors.append(err)
+            if sample_errors:
+                icon_stats["sample_errors"] = sample_errors
+
+        return {
+            "catalog_file": str(out_file),
+            "counts": catalog_payload["counts"],
+            "icons": icon_stats,
+        }
+    finally:
+        if own_session:
+            sess.close()
