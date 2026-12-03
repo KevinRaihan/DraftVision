@@ -34,11 +34,12 @@ from draftvision.detectors.spells import (
     save_spell_events_to_db,
 )
 from draftvision.events import extract_core_events, rebuild_derived_events, save_events_to_db
-from draftvision.ocr.draft import HeroResolver, PortraitTemplateMatcher, parse_draft_frame
+from draftvision.ocr.draft import HeroResolver, PortraitTemplateMatcher, parse_draft_frame, save_draft_to_db
 from draftvision.ocr.engines import RapidOCREngine, parse_game_clock
 from draftvision.ocr.hud import HUDReader, ensure_match_row, save_hud_frames_to_db
-from draftvision.ocr.postgame import parse_postgame_frame
+from draftvision.ocr.postgame import parse_postgame_frame, save_postgame_to_db
 from draftvision.ocr.smoother import smooth_hud_series
+from draftvision.pipeline import analyze_match
 from draftvision.profiles import (
     detect_profile_from_frame,
     load_profile,
@@ -105,6 +106,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_draft.add_argument("--profile", required=True, help="YAML layout profile path")
     p_draft.add_argument("--catalog", default="data/catalog/catalog.json", help="Synced catalog.json path")
     p_draft.add_argument("--heroes-dir", default="data/assets/heroes", help="Synced hero portrait directory")
+    p_draft.add_argument("--db", default=None, help="Optional SQLite DB path to persist draft")
+    p_draft.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
+    p_draft.add_argument("--vod-time", type=float, default=0.0, help="VOD timestamp in seconds when persisting to --db")
 
     p_pg = sub.add_parser("ocr-postgame", help="Extract Post-Game 5v5 stats from a 1080p frame")
     p_pg.add_argument("--image", required=True, help="Path to 1080p post-game PNG/JPG")
@@ -130,7 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hud.add_argument("--profile", required=True, help="YAML layout profile path")
     p_hud.add_argument("--fps", type=float, default=2.0, help="Frame sampling rate in Hz")
     p_hud.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
-    p_hud.add_argument("--duration", type=float, default=15.0, help="Window duration in seconds")
+    p_hud.add_argument("--duration", type=float, default=None, help="Optional window duration in seconds (default: full VOD)")
     p_hud.add_argument("--db", default=None, help="Optional SQLite DB path to persist HUD frames and events")
     p_hud.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
 
@@ -141,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--pyt-mode", default="unknown", choices=["unknown", "scaling", "flat_15"], help="PYT CDR rule")
     p_sp.add_argument("--fps", type=float, default=2.0, help="Frame sampling rate in Hz")
     p_sp.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
-    p_sp.add_argument("--duration", type=float, default=15.0, help="Window duration in seconds")
+    p_sp.add_argument("--duration", type=float, default=None, help="Optional window duration in seconds (default: full VOD)")
     p_sp.add_argument("--db", default=None, help="Optional SQLite DB path to persist spell events")
     p_sp.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
 
@@ -152,21 +156,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_it.add_argument("--items-dir", default="data/assets/items", help="Synced item icons directory")
     p_it.add_argument("--fps", type=float, default=1.0, help="Frame sampling rate in Hz")
     p_it.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
-    p_it.add_argument("--duration", type=float, default=20.0, help="Window duration in seconds")
+    p_it.add_argument("--duration", type=float, default=None, help="Optional window duration in seconds (default: full VOD)")
     p_it.add_argument("--db", default=None, help="Optional SQLite DB path to persist item purchases")
     p_it.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
 
     p_mm = sub.add_parser("analyze-minimap", help="Track 10 drafted heroes on minimap and watch all 18 turrets")
     p_mm.add_argument("--vod", required=True, help="Local MP4 path or YouTube VOD URL")
     p_mm.add_argument("--profile", required=True, help="YAML layout profile path")
-    p_mm.add_argument("--blue-heroes", required=True, help="Comma-separated 5 Blue heroes")
-    p_mm.add_argument("--red-heroes", required=True, help="Comma-separated 5 Red heroes")
+    p_mm.add_argument("--blue-heroes", default="", help="Optional comma-separated 5 Blue heroes")
+    p_mm.add_argument("--red-heroes", default="", help="Optional comma-separated 5 Red heroes")
     p_mm.add_argument("--heroes-dir", default="data/assets/heroes", help="Synced hero portraits directory")
     p_mm.add_argument("--fps", type=float, default=1.0, help="Frame sampling rate in Hz")
     p_mm.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
-    p_mm.add_argument("--duration", type=float, default=20.0, help="Window duration in seconds")
+    p_mm.add_argument("--duration", type=float, default=None, help="Optional window duration in seconds (default: full VOD)")
     p_mm.add_argument("--db", default=None, help="Optional SQLite DB path to persist minimap tracks and turret events")
     p_mm.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
+
+    p_am = sub.add_parser("analyze-match", help="Single-pass full match analysis (profile, draft, HUD, spells, items, minimap)")
+    p_am.add_argument("--vod", required=True, help="Local MP4 path or YouTube VOD URL")
+    p_am.add_argument("--profile", default="auto", help="YAML layout profile path or 'auto'")
+    p_am.add_argument("--profiles-dir", default="profiles", help="Directory of YAML profiles when --profile=auto")
+    p_am.add_argument("--fps", type=float, default=1.0, help="Frame sampling rate in Hz")
+    p_am.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
+    p_am.add_argument("--duration", type=float, default=None, help="Optional window duration in seconds (default: full VOD)")
+    p_am.add_argument("--db", default=None, help="Optional SQLite DB path to persist all match tables")
+    p_am.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
+    p_am.add_argument("--catalog", default="data/catalog/catalog.json", help="Synced catalog.json path")
+    p_am.add_argument("--heroes-dir", default="data/assets/heroes", help="Synced hero portraits directory")
+    p_am.add_argument("--spells-dir", default="data/assets/spells", help="Synced battle spell icons directory")
+    p_am.add_argument("--items-dir", default="data/assets/items", help="Synced item icons directory")
+    p_am.add_argument("--blue-heroes", default="", help="Optional comma-separated 5 Blue heroes")
+    p_am.add_argument("--red-heroes", default="", help="Optional comma-separated 5 Red heroes")
+    p_am.add_argument("--pyt-mode", default="unknown", choices=["unknown", "scaling", "flat_15"], help="PYT CDR rule")
+    p_am.add_argument("--qa-out", default=None, help="Optional output path for annotated QA MP4")
+    p_am.add_argument("--qa-duration", type=float, default=20.0, help="QA MP4 window duration in seconds")
+    p_am.add_argument("--draftpicks-db", default=None, help="Optional read-only DraftPicks mlbb.db path for game_key lookup")
+    p_am.add_argument("--tournament", default=None, help="Optional tournament hint for DraftPicks bridge lookup")
+    p_am.add_argument("--title", default=None, help="Optional VOD title hint for --profile=auto")
 
     p_qa = sub.add_parser("qa-render", help="Render an annotated QA debug MP4 with live HUD, minimap, and event overlays")
     p_qa.add_argument("--vod", required=True, help="Local MP4 path or YouTube VOD URL")
@@ -249,6 +275,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         if img is None:
             raise RuntimeError(f"Could not read image {args.image}")
         result = parse_draft_frame(img, profile, resolver, matcher=matcher)
+        if args.db and args.match_id:
+            conn = open_db(args.db)
+            save_draft_to_db(
+                conn,
+                args.match_id,
+                result,
+                vod_time_s=args.vod_time,
+                profile_name=profile.name,
+                source_url=args.image,
+            )
+            conn.close()
         print(json.dumps(result.as_dict(), indent=2))
         return 0
 
@@ -259,7 +296,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if img is None:
             raise RuntimeError(f"Could not read image {args.image}")
         hb_k, hr_k, hb_g, hr_g = args.hud_blue_kills, args.hud_red_kills, args.hud_blue_gold, args.hud_red_gold
-        if args.db and args.match_id and all(v is None for v in (hb_k, hr_k, hb_g, hr_g)):
+        if args.db and args.match_id and Path(args.db).exists() and all(v is None for v in (hb_k, hr_k, hb_g, hr_g)):
             conn = open_db(args.db)
             last_hud = conn.execute(
                 """
@@ -287,6 +324,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             hud_blue_gold=hb_g,
             hud_red_gold=hr_g,
         )
+        if args.db and args.match_id:
+            conn = open_db(args.db)
+            ensure_match_row(conn, args.match_id, source_url=args.image, profile_name=profile.name)
+            save_postgame_to_db(conn, args.match_id, result)
+            conn.close()
         print(json.dumps(result.as_dict(), indent=2))
         return 0
 
@@ -578,6 +620,34 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         )
         return 0 if valid_frames > 0 else 1
+
+    if args.command == "analyze-match":
+        blue_h = [h.strip() for h in args.blue_heroes.split(",") if h.strip()] or None
+        red_h = [h.strip() for h in args.red_heroes.split(",") if h.strip()] or None
+        summary = analyze_match(
+            args.vod,
+            profile_path=args.profile,
+            profiles_dir=args.profiles_dir,
+            db_path=args.db,
+            match_id=args.match_id,
+            fps=args.fps,
+            start_s=args.start,
+            duration_s=args.duration,
+            catalog_path=args.catalog,
+            heroes_dir=args.heroes_dir,
+            spells_dir=args.spells_dir,
+            items_dir=args.items_dir,
+            blue_heroes=blue_h,
+            red_heroes=red_h,
+            pyt_mode=args.pyt_mode,
+            qa_out=args.qa_out,
+            qa_duration_s=args.qa_duration,
+            draftpicks_db=args.draftpicks_db,
+            tournament_hint=args.tournament,
+            title=args.title,
+        )
+        print(json.dumps(summary.as_dict(), indent=2))
+        return 0 if summary.error is None else 1
 
     if args.command == "qa-render":
         profile = load_profile(args.profile)

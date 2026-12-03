@@ -72,22 +72,34 @@ def find_draftpicks_game_key(
     unord_hits: List[Tuple[str, Optional[str], Optional[str], str, str]] = []
 
     for row in dp_conn.execute(sql, params):
-        t1_p = _safe_json_list(row["team1_picks"])
-        t2_p = _safe_json_list(row["team2_picks"])
-        t1_b = _safe_json_list(row["team1_bans"])
-        t2_b = _safe_json_list(row["team2_bans"])
+        (
+            game_key_raw,
+            tournament_raw,
+            date_raw,
+            team1_raw,
+            team2_raw,
+            side_known_raw,
+            b_idx,
+            t1_p_raw,
+            t2_p_raw,
+            t1_b_raw,
+            t2_b_raw,
+        ) = row
+        t1_p = _safe_json_list(t1_p_raw)
+        t2_p = _safe_json_list(t2_p_raw)
+        t1_b = _safe_json_list(t1_b_raw)
+        t2_b = _safe_json_list(t2_b_raw)
         if len(t1_p) != 5 or len(t2_p) != 5:
             continue
 
-        side_known = int(row["side_known"] or 0)
-        b_idx = row["blue_team_index"]
+        side_known = int(side_known_raw or 0)
         if side_known == 1 and b_idx == 2:
             bp, rp, bb, rb = t2_p, t1_p, t2_b, t1_b
         else:
             bp, rp, bb, rb = t1_p, t2_p, t1_b, t2_b
 
         fps = draft_fingerprints(bp, rp, bb, rb)
-        rec = (str(row["game_key"]), row["tournament"], row["date"], str(row["team1"] or ""), str(row["team2"] or ""))
+        rec = (str(game_key_raw), tournament_raw, date_raw, str(team1_raw or ""), str(team2_raw or ""))
 
         if side_known == 1 and fp_full and fps.fp_full == fp_full:
             full_hits.append(rec)
