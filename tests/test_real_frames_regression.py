@@ -224,3 +224,58 @@ def test_cli_returns_nonzero_when_zero_valid_frames(tmp_path, capsys):
     assert rc == 1
     assert payload["valid_frames"] == 0
     assert payload["error"]
+
+
+def test_t0132_mpl_gf_all_36_counters_and_zero_false_red_turtles_on_live_clips(tmp_path):
+    """T-0132: single persistent HUDReader reads >=33/36 MPL GF counters with 0 wrong and 0 invented red Turtles on real clips."""
+    from draftvision.pipeline import analyze_match
+    from draftvision.scene import SceneDecision
+    from draftvision.schema import open_db
+
+    gf_prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16_gf.yaml")
+    reader = HUDReader(gf_prof)
+    # Ground truth verified by eye from r10-tests/gf_bars.png:
+    # (blue_turtle, red_turtle, blue_lord, red_lord, blue_turret, red_turret)
+    truth = {
+        10200: (0, 0, 0, 0, 0, 0),
+        10400: (1, 0, 0, 0, 0, 0),
+        10600: (2, 1, 0, 0, 1, 1),
+        10800: (2, 1, 0, 0, 1, 2),
+        11000: (2, 1, 0, 0, 1, 2),
+        11200: (2, 1, 0, 1, 3, 7),
+    }
+    read_count = 0
+    for idx, (ts, exp) in enumerate(truth.items()):
+        img = cv2.imread(str(_require_path(OUTPUTS_DIR / "mpl_s16_gf" / f"gf_{ts}.png")), cv2.IMREAD_COLOR)
+        dec = SceneDecision(idx, float(ts), "IN_GAME", True, float(idx * 200 + 80), 0.98, float(idx * 200 + 80), "live")
+        h = reader.read_frame(img, dec)
+        got = (h.blue_turtles, h.red_turtles, h.blue_lords, h.red_lords, h.blue_turrets, h.red_turrets)
+        for val, exp_v in zip(got, exp):
+            if val is not None:
+                assert val == exp_v, f"gf_{ts}: wrong counter {val} != {exp_v} (got={got}, exp={exp})"
+                read_count += 1
+    assert read_count >= 33, f"expected >= 33/36 counters read, got {read_count}/36"
+
+    # Both real moving MPL GF clips: 0 invented TURTLE_TAKEN events, exact KILL counts (2 and 1).
+    clip1 = OUTPUTS_DIR / "clips" / "mpl_s16_gf_10190_10250.mp4"
+    clip2 = OUTPUTS_DIR / "clips" / "mpl_s16_gf_10390_10420.mp4"
+    if clip1.exists() and clip2.exists():
+        db = tmp_path / "t0132_clips.db"
+        for mid, clip, exp_kills in (("mpl_c1", clip1, 2), ("mpl_c2", clip2, 1)):
+            analyze_match(
+                str(clip),
+                profile_path=str(REPO_ROOT / "profiles" / "mpl_id_s16_gf.yaml"),
+                db_path=db,
+                match_id=mid,
+                fps=1.0,
+                enable_spells=False,
+                enable_items=False,
+                enable_minimap=False,
+            )
+            conn = open_db(db)
+            evts = conn.execute("SELECT event_type, side FROM vod_events WHERE match_id=?", (mid,)).fetchall()
+            conn.close()
+            turtles = [e for e in evts if e["event_type"] == "TURTLE_TAKEN"]
+            kills = [e for e in evts if e["event_type"] == "KILL"]
+            assert turtles == [], f"{mid}: invented turtles {turtles}"
+            assert len(kills) == exp_kills, f"{mid}: expected {exp_kills} kills, got {kills}"

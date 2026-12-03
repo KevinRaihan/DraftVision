@@ -143,12 +143,26 @@ class HUDReader:
             return f"{self.profile.name}:counters"
         return None
 
+    @staticmethod
+    def _is_light_bg(crop: np.ndarray) -> bool:
+        border = np.concatenate([crop[0, :], crop[-1, :], crop[:, 0], crop[:, -1]], axis=0)
+        return float(np.median(border)) > 180.0
+
+    @staticmethod
+    def _clean_light_counter_crop(crop: np.ndarray) -> np.ndarray:
+        """Isolate dark neutral digit ink on bright light-background HUD bars (removes adjacent colored icons)."""
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        # Colored broadcast icons (teal turtle/lord/turret) have high saturation; black digits have low S and low V.
+        ink_mask = (hsv[:, :, 2] < 135) & (hsv[:, :, 1] < 95)
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        cleaned = np.full_like(gray, 245, dtype=np.uint8)
+        cleaned[ink_mask] = gray[ink_mask]
+        return cv2.cvtColor(cleaned, cv2.COLOR_GRAY2BGR)
+
     def _read_padded_upscale(self, crop: np.ndarray) -> Tuple[Optional[str], float]:
         up = cv2.resize(crop, (0, 0), fx=3, fy=3, interpolation=cv2.INTER_LANCZOS4)
-        border = np.concatenate([crop[0, :], crop[-1, :], crop[:, 0], crop[:, -1]], axis=0)
-        bg_luma = float(np.median(border))
-        pad_val = (240, 240, 240) if bg_luma > 180.0 else (20, 20, 20)
-        padded = cv2.copyMakeBorder(up, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=pad_val)
+        pad_val = (245, 245, 245) if self._is_light_bg(crop) else (20, 20, 20)
+        padded = cv2.copyMakeBorder(up, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=pad_val)
         return self.rapid.read_line(padded)
 
     def _read_text(
@@ -162,6 +176,14 @@ class HUDReader:
         if crop is None:
             return (None, 0.0)
         roi_tag = self._font_bank_key(key)
+        is_light_counter = (
+            roi_tag is not None
+            and roi_tag.endswith(":counters")
+            and crop.shape[0] <= 64
+            and crop.shape[1] <= 64
+            and self._is_light_bg(crop)
+        )
+        work_crop = self._clean_light_counter_crop(crop) if is_light_counter else crop
 
         needs_reverify = (
             roi_tag is not None
@@ -170,15 +192,18 @@ class HUDReader:
         t1_before_reverify: Optional[str] = None
         if roi_tag is not None:
             if not needs_reverify:
-                t1_txt, t1_conf = self.tier1.read(roi_tag, crop)
+                t1_txt, t1_conf = self.tier1.read(roi_tag, work_crop)
                 if t1_txt is not None and t1_conf >= self.min_confidence:
                     self.tier1_hits += 1
                     self._tier1_since_verify[key] = self._tier1_since_verify.get(key, 0) + 1
                     return (t1_txt, t1_conf)
             else:
-                t1_before_reverify, _ = self.tier1.read(roi_tag, crop)
+                t1_before_reverify, _ = self.tier1.read(roi_tag, work_crop)
 
-        t2_txt, t2_conf = self.rapid.read_line(crop)
+        if is_light_counter:
+            t2_txt, t2_conf = self._read_padded_upscale(work_crop)
+        else:
+            t2_txt, t2_conf = self.rapid.read_line(work_crop)
         self.tier2_hits += 1
         self._tier1_since_verify[key] = 0
 
@@ -187,10 +212,15 @@ class HUDReader:
 
         cleaned = re.sub(r"\s+", "", t2_txt or "")
         # Cross-check small single-digit '1' reads against padded 3x upscale to catch clipped '7' -> '1' (T-0124).
-        # If padded upscale reads '7' at ANY confidence, return '7' (if >= 0.60) or None — NEVER '1'.
+        # Light counters already read via padded 3x upscale above; run the cross-check for raw dark-bar reads.
         disagreed = False
-        if cleaned == "1" and crop.shape[0] <= 64 and crop.shape[1] <= 64:
-            up_txt, up_conf = self._read_padded_upscale(crop)
+        if (
+            not is_light_counter
+            and cleaned == "1"
+            and work_crop.shape[0] <= 64
+            and work_crop.shape[1] <= 64
+        ):
+            up_txt, up_conf = self._read_padded_upscale(work_crop)
             up_clean = re.sub(r"\s+", "", up_txt or "")
             if up_clean == "7":
                 disagreed = True
@@ -211,13 +241,13 @@ class HUDReader:
             and t1_before_reverify != cleaned
         ):
             self.tier1.evict(roi_tag, set(t1_before_reverify) | set(cleaned))
-        elif cleaned.isdigit() and not self.tier1.verify(roi_tag, crop, cleaned):
+        elif cleaned.isdigit() and not self.tier1.verify(roi_tag, work_crop, cleaned):
             return (None, 0.0)
 
         if cleaned.isdigit() and t2_conf >= 0.85 and not disagreed:
             self.tier1.learn(
                 roi_tag,
-                crop,
+                work_crop,
                 cleaned,
                 confidence=t2_conf,
                 field_key=key,
