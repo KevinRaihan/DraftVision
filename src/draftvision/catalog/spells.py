@@ -1,4 +1,12 @@
-"""Canonical MLBB Battle Spell cooldown rules and ADR-0007 cast-time back-projection."""
+"""Canonical MLBB Battle Spell cooldown rules and ADR-0007 cast-time back-projection.
+
+Pull Yourself Together (emblem skillid 61110) patch history:
+- Pre-1.9.32 (including M6 Patch 1.9.29, and the current Rone Arena academy text:
+  "Cooldowns of Battle Spells and equipment's active skills are reduced by 15%"):
+  flat 15% cooldown reduction (`pyt_mode="flat_15"`).
+- Post-1.9.32 (MPL S15/S16+): 12% base + 1% per Kill/Assist, capped at 20%
+  (`pyt_mode="scaling"`, default).
+"""
 
 from __future__ import annotations
 
@@ -6,9 +14,12 @@ from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 PULL_YOURSELF_TOGETHER_SKILL_ID = 61110
+PYT_FLAT_CDR = 0.15
 PYT_BASE_CDR = 0.12
 PYT_PER_KA_CDR = 0.01
 PYT_MAX_CDR = 0.20
+
+VALID_PYT_MODES = ("scaling", "flat_15")
 
 
 @dataclass(frozen=True)
@@ -38,6 +49,7 @@ BATTLE_SPELLS: Tuple[BattleSpellSpec, ...] = (
 
 SPELLS_BY_NAME: Dict[str, BattleSpellSpec] = {s.name: s for s in BATTLE_SPELLS}
 SPELLS_BY_ID: Dict[int, BattleSpellSpec] = {s.skill_id: s for s in BATTLE_SPELLS}
+CANONICAL_SPELL_NAMES: Tuple[str, ...] = tuple(s.name for s in BATTLE_SPELLS)
 
 
 @dataclass(frozen=True)
@@ -46,16 +58,43 @@ class CastWindow:
 
     spell_name: str
     t_cast_s: Optional[float]
-    t_cast_min_s: float
-    t_cast_max_s: float
+    t_cast_min_s: Optional[float]
+    t_cast_max_s: Optional[float]
     estimated_ready_s: float
     cooldown_source: str
+    impossible_cast: bool = False
 
 
-def pyt_cdr(kills_and_assists: int = 0) -> float:
-    """Pull Yourself Together spell CDR: 12% base + 1%/KA capped at 20%."""
+def pyt_cdr(kills_and_assists: int = 0, *, pyt_mode: str = "scaling") -> float:
+    """Pull Yourself Together spell CDR under either post-1.9.32 scaling or pre-1.9.32 flat 15%."""
+    if pyt_mode not in VALID_PYT_MODES:
+        raise ValueError(f"Invalid pyt_mode {pyt_mode!r}; expected one of {VALID_PYT_MODES}")
+    if pyt_mode == "flat_15":
+        return PYT_FLAT_CDR
     ka = max(0, int(kills_and_assists))
     return round(min(PYT_MAX_CDR, PYT_BASE_CDR + PYT_PER_KA_CDR * ka), 4)
+
+
+def _pyt_cdr_bounds(
+    has_pyt: Optional[bool],
+    kills_and_assists: Optional[int],
+    pyt_mode: str,
+) -> Tuple[float, float]:
+    """Return `(cdr_min, cdr_max)` covering emblem uncertainty."""
+    if pyt_mode not in VALID_PYT_MODES:
+        raise ValueError(f"Invalid pyt_mode {pyt_mode!r}; expected one of {VALID_PYT_MODES}")
+    if has_pyt is False:
+        return (0.0, 0.0)
+    if has_pyt is True:
+        if pyt_mode == "flat_15":
+            return (PYT_FLAT_CDR, PYT_FLAT_CDR)
+        if kills_and_assists is None:
+            return (PYT_BASE_CDR, PYT_MAX_CDR)
+        exact = pyt_cdr(kills_and_assists, pyt_mode=pyt_mode)
+        return (exact, exact)
+    # Emblem unobserved: bracket from 0% CDR up to the maximum possible PYT CDR.
+    max_cdr = PYT_FLAT_CDR if pyt_mode == "flat_15" else PYT_MAX_CDR
+    return (0.0, max_cdr)
 
 
 def effective_cooldown_s(
@@ -63,6 +102,7 @@ def effective_cooldown_s(
     *,
     has_pyt: bool = False,
     kills_and_assists: int = 0,
+    pyt_mode: str = "scaling",
     killed_target: bool = False,
     channel_canceled: bool = False,
 ) -> float:
@@ -70,12 +110,44 @@ def effective_cooldown_s(
     spec = SPELLS_BY_NAME[spell_name]
     cd = spec.base_cd_s
     if has_pyt:
-        cd *= 1.0 - pyt_cdr(kills_and_assists)
+        cd *= 1.0 - pyt_cdr(kills_and_assists, pyt_mode=pyt_mode)
     if killed_target and spec.kill_cd_reduction > 0.0:
         cd *= 1.0 - spec.kill_cd_reduction
     if channel_canceled and spec.cancel_refund_s > 0.0:
         cd = max(0.0, cd - spec.cancel_refund_s)
     return round(cd, 2)
+
+
+def _cooldown_bounds_s(
+    spec: BattleSpellSpec,
+    *,
+    has_pyt: Optional[bool],
+    kills_and_assists: Optional[int],
+    pyt_mode: str,
+    killed_target: Optional[bool],
+    channel_canceled: Optional[bool],
+) -> Tuple[float, float]:
+    """Return `(cd_min_s, cd_max_s)` across all unknown emblem and spell-reset modifiers."""
+    cdr_min, cdr_max = _pyt_cdr_bounds(has_pyt, kills_and_assists, pyt_mode)
+    # Longest cooldown uses smallest CDR; shortest cooldown uses largest CDR.
+    cd_max = spec.base_cd_s * (1.0 - cdr_min)
+    cd_min = spec.base_cd_s * (1.0 - cdr_max)
+
+    if spec.kill_cd_reduction > 0.0:
+        if killed_target is True:
+            cd_max *= 1.0 - spec.kill_cd_reduction
+            cd_min *= 1.0 - spec.kill_cd_reduction
+        elif killed_target is None:
+            cd_min *= 1.0 - spec.kill_cd_reduction
+
+    if spec.cancel_refund_s > 0.0:
+        if channel_canceled is True:
+            cd_max = max(0.0, cd_max - spec.cancel_refund_s)
+            cd_min = max(0.0, cd_min - spec.cancel_refund_s)
+        elif channel_canceled is None:
+            cd_min = max(0.0, cd_min - spec.cancel_refund_s)
+
+    return (round(cd_min, 2), round(cd_max, 2))
 
 
 def back_project_cast_window(
@@ -85,63 +157,70 @@ def back_project_cast_window(
     *,
     observed_edge: bool = False,
     has_pyt: Optional[bool] = None,
-    kills_and_assists: int = 0,
+    kills_and_assists: Optional[int] = None,
+    pyt_mode: str = "scaling",
+    killed_target: Optional[bool] = None,
+    channel_canceled: Optional[bool] = None,
 ) -> CastWindow:
     """
-    Reconstruct cast timestamp and ready timestamp from an observed countdown.
+    Reconstruct cast timing and ready timestamp from an observed countdown (ADR-0007).
 
-    When `observed_edge` is True (live READY -> ON_COOLDOWN transition), `t_cast_s`
-    equals `t_obs_s`. When mid-countdown is observed after replay/occlusion and
-    emblem status `has_pyt` is unknown (`None`), `t_cast_s` stays `None` and the
-    valid `[min, max]` cast interval is returned instead of fabricating a second.
+    Only a live `observed_edge=True` (READY -> ON_COOLDOWN) produces an exact `t_cast_s`.
+    Mid-countdown observations keep `t_cast_s=None` and return `[t_cast_min_s, t_cast_max_s]`
+    accounting for PYT CDR, Execute kill reduction, and Arrival cancel refund. If even
+    the shortest possible cooldown implies casting before t=0, returns `None` bounds with
+    `impossible_cast=True` rather than clamping to `0.0`.
     """
     spec = SPELLS_BY_NAME[spell_name]
     ready_s = round(t_obs_s + remaining_s, 2)
 
     if observed_edge:
+        t_exact = round(t_obs_s, 2)
         return CastWindow(
             spell_name=spell_name,
-            t_cast_s=round(t_obs_s, 2),
-            t_cast_min_s=round(t_obs_s, 2),
-            t_cast_max_s=round(t_obs_s, 2),
+            t_cast_s=t_exact,
+            t_cast_min_s=t_exact,
+            t_cast_max_s=t_exact,
             estimated_ready_s=ready_s,
             cooldown_source="observed_edge",
+            impossible_cast=False,
         )
 
-    if has_pyt is False:
-        cd = spec.base_cd_s
-        t_cast = max(0.0, round(ready_s - cd, 2))
+    cd_min, cd_max = _cooldown_bounds_s(
+        spec,
+        has_pyt=has_pyt,
+        kills_and_assists=kills_and_assists,
+        pyt_mode=pyt_mode,
+        killed_target=killed_target,
+        channel_canceled=channel_canceled,
+    )
+
+    raw_min = round(ready_s - cd_max, 2)
+    raw_max = round(ready_s - cd_min, 2)
+
+    if raw_max < 0.0:
         return CastWindow(
             spell_name=spell_name,
-            t_cast_s=t_cast,
-            t_cast_min_s=t_cast,
-            t_cast_max_s=t_cast,
+            t_cast_s=None,
+            t_cast_min_s=None,
+            t_cast_max_s=None,
             estimated_ready_s=ready_s,
-            cooldown_source="back_projected_base",
+            cooldown_source="impossible_countdown",
+            impossible_cast=True,
         )
 
-    if has_pyt is True:
-        cd = effective_cooldown_s(
-            spell_name, has_pyt=True, kills_and_assists=kills_and_assists
-        )
-        t_cast = max(0.0, round(ready_s - cd, 2))
-        return CastWindow(
-            spell_name=spell_name,
-            t_cast_s=t_cast,
-            t_cast_min_s=t_cast,
-            t_cast_max_s=t_cast,
-            estimated_ready_s=ready_s,
-            cooldown_source="back_projected_pyt_range",
-        )
-
-    # Emblem unknown: bracket between base CD (earliest cast) and max-stack PYT (latest cast).
-    cd_max = spec.base_cd_s
-    cd_min = round(spec.base_cd_s * (1.0 - PYT_MAX_CDR), 2)
+    clamped_min = max(0.0, raw_min)
+    source = (
+        "back_projected_base"
+        if has_pyt is False and cd_min == cd_max
+        else "back_projected_pyt_range"
+    )
     return CastWindow(
         spell_name=spell_name,
         t_cast_s=None,
-        t_cast_min_s=max(0.0, round(ready_s - cd_max, 2)),
-        t_cast_max_s=max(0.0, round(ready_s - cd_min, 2)),
+        t_cast_min_s=clamped_min,
+        t_cast_max_s=raw_max,
         estimated_ready_s=ready_s,
-        cooldown_source="back_projected_pyt_range",
+        cooldown_source=source,
+        impossible_cast=False,
     )
