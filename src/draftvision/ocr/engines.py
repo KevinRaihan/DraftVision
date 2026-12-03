@@ -84,7 +84,13 @@ class FixedFontDigitMatcher:
     def _binarize(crop_bgr: np.ndarray) -> np.ndarray:
         gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
         _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        if float((binary > 0).mean()) > 0.65:
+        # Use border pixels to detect dark-on-light bars (e.g. MPL S16 GF white bar) vs light-on-dark.
+        h, w = binary.shape[:2]
+        if h >= 3 and w >= 3:
+            border = np.concatenate([binary[0, :], binary[-1, :], binary[:, 0], binary[:, -1]])
+            if float((border > 0).mean()) > 0.55:
+                binary = 255 - binary
+        elif float((binary > 0).mean()) > 0.65:
             binary = 255 - binary
         return binary
 

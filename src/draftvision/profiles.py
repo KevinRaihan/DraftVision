@@ -201,12 +201,25 @@ def select_profile_by_metadata(
             candidates = filtered
 
     if title:
-        matched = [
-            p for p in candidates
-            if any(re.search(pat, title, re.IGNORECASE) for pat in p.match_patterns)
-        ]
-        if len(matched) == 1:
-            return matched[0]
+        matched_scored: List[Tuple[int, int, LayoutProfile]] = []
+        for p in candidates:
+            best_len = 0
+            for pat in p.match_patterns:
+                m = re.search(pat, title, re.IGNORECASE)
+                if m is not None:
+                    span_len = m.end() - m.start()
+                    if span_len > best_len:
+                        best_len = span_len
+            if best_len > 0:
+                matched_scored.append((best_len, 1 if p.inherits else 0, p))
+        if len(matched_scored) == 1:
+            return matched_scored[0][2]
+        if len(matched_scored) > 1:
+            matched_scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            top = matched_scored[0]
+            runner = matched_scored[1]
+            if (top[0], top[1]) > (runner[0], runner[1]):
+                return top[2]
 
     return None
 

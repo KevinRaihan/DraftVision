@@ -1,0 +1,24 @@
+name: mpl_id_s16_gf
+inherits: mpl_id_s16.yaml
+competition: MPL
+region: ID
+season: S16-GF
+draft_layout: side_columns
+hud_layout: side_strips
+match_patterns:
+  - 'mpl\s*id\s*(s|season\s*)?16.*(grand\s*final|playoff)'
+description: "MPL ID Season 16 Playoffs / Grand Finals 1920x1080 broadcast HUD layout (clock bar at y=64..92)"
+
+rois:
+  top_bar:
+    blue_turtle: [0.2938, 0.0139, 0.0167, 0.0343]
+    blue_lord: [0.3219, 0.0139, 0.0156, 0.0343]
+    blue_turret: [0.3469, 0.0139, 0.0156, 0.0343]
+    blue_gold: [0.3740, 0.0139, 0.0385, 0.0343]
+    blue_kills: [0.4349, 0.0037, 0.0313, 0.0519]
+    game_clock: [0.4771, 0.0593, 0.0417, 0.0259]
+    red_kills: [0.5292, 0.0037, 0.0313, 0.0519]
+    red_gold: [0.5792, 0.0139, 0.0385, 0.0343]
+    red_turret: [0.6302, 0.0139, 0.0156, 0.0343]
+    red_lord: [0.6552, 0.0139, 0.0156, 0.0343]
+    red_turtle: [0.6813, 0.0139, 0.0156, 0.0343]

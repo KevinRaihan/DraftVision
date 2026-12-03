@@ -141,3 +141,37 @@ def test_events_cutaway_intervals_first_blood_null_gold_and_overlapping_hud_reru
     save_events_to_db(conn, "m_overlap", events)
     assert save_events_to_db(conn, "m_overlap", events) == 0
     conn.close()
+
+
+def test_restored_core_events_and_smoother_guards():
+    # Restore explicit assertions for FIRST_BLOOD, TURTLE_TAKEN, LORD_TAKEN, GOLD_SWING,
+    # PAUSE, RESUME, gold-jump rejection, and falling monotonic counters (T-0123).
+    raw_series = [
+        HUDFrameReading(0, 0.0, "IN_GAME", True, 60.0, 0.95, 2, 0, 0.95, 5000, 4800, 0.95, 0, 0, 0.95, 0, 0, 0.95, 0, 0, 0.95),
+        HUDFrameReading(1, 1.0, "IN_GAME", True, 61.0, 0.95, 2, 0, 0.95, 5100, 4900, 0.95, 0, 0, 0.95, 0, 0, 0.95, 0, 0, 0.95),
+        HUDFrameReading(2, 2.0, "IN_GAME", True, 62.0, 0.95, 2, 0, 0.95, 5200, 5000, 0.95, 0, 0, 0.95, 0, 0, 0.95, 0, 0, 0.95),
+        # Falling counter (2 -> 1 -> 1 -> 1) must be nulled by monotonic guard
+        HUDFrameReading(3, 3.0, "IN_GAME", True, 63.0, 0.95, 1, 0, 0.95, 5300, 5100, 0.95, 0, 0, 0.95, 0, 0, 0.95, 0, 0, 0.95),
+        HUDFrameReading(4, 4.0, "IN_GAME", True, 64.0, 0.95, 1, 0, 0.95, 5400, 5200, 0.95, 0, 0, 0.95, 0, 0, 0.95, 0, 0, 0.95),
+        # Implausible gold jump (+25k in 1s) rejected by gold jump guard
+        HUDFrameReading(5, 5.0, "IN_GAME", True, 65.0, 0.95, 2, 0, 0.95, 30400, 5300, 0.95, 0, 0, 0.95, 0, 0, 0.95, 0, 0, 0.95),
+        HUDFrameReading(6, 6.0, "IN_GAME", True, 66.0, 0.95, 2, 0, 0.95, 30600, 5400, 0.95, 0, 0, 0.95, 0, 0, 0.95, 0, 0, 0.95),
+    ]
+    sm = smooth_hud_series(raw_series, window=3, max_gold_jump_per_s=5000.0)
+    assert sm[3].blue_kills is None and sm[4].blue_kills is None
+    assert sm[5].blue_gold is None and sm[6].blue_gold is None
+
+    clean_frames = [
+        HUDFrameReading(0, 0.0, "IN_GAME", True, 60.0, 0.95, 0, 0, 0.95, 4000, 4000, 0.95, 0, 0, 0.95, 0, 0, 0.95, 0, 0, 0.95),
+        HUDFrameReading(1, 30.0, "IN_GAME", True, 90.0, 0.95, 1, 0, 0.95, 6500, 5200, 0.95, 0, 0, 0.95, 1, 0, 0.95, 0, 0, 0.95),
+        HUDFrameReading(2, 45.0, "IN_GAME", True, 105.0, 0.95, 2, 1, 0.95, 9200, 5600, 0.95, 1, 0, 0.95, 1, 0, 0.95, 0, 0, 0.95),
+        HUDFrameReading(3, 50.0, "PAUSE", False, pause_started_vod_s=46.0),
+        HUDFrameReading(4, 70.0, "IN_GAME", True, 110.0, 0.95, 2, 1, 0.95, 10500, 6000, 0.95, 1, 0, 0.95, 1, 0, 0.95, 1, 0, 0.95),
+    ]
+    evs = extract_core_events(clean_frames, gold_swing_window_s=60.0, gold_swing_threshold=2500)
+    ev_types = {e.event_type for e in evs}
+    assert {"FIRST_BLOOD", "KILL", "TURTLE_TAKEN", "TURRET_DESTROYED", "LORD_TAKEN", "GOLD_SWING", "PAUSE", "RESUME"}.issubset(ev_types)
+    fb = next(e for e in evs if e.event_type == "FIRST_BLOOD")
+    assert fb.side == "blue" and fb.game_clock_s == 90.0
+    p_ev = next(e for e in evs if e.event_type == "PAUSE")
+    assert p_ev.vod_time_s == 46.0

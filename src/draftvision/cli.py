@@ -343,21 +343,23 @@ def main(argv: Optional[List[str]] = None) -> int:
             save_events_to_db(conn, args.match_id, events)
             conn.close()
 
+        valid_count = sum(1 for f in smoothed if f.is_valid)
         print(
             json.dumps(
                 {
                     "profile": profile.name,
                     "frames": len(smoothed),
-                    "valid_frames": sum(1 for f in smoothed if f.is_valid),
+                    "valid_frames": valid_count,
                     "tier1_hits": reader.tier1_hits,
                     "tier2_hits": reader.tier2_hits,
                     "events": [e.as_dict() for e in events],
                     "sample_frames": [f.as_dict() for f in smoothed[:3]],
+                    "error": None if valid_count > 0 else "No valid gameplay frames detected (check layout profile)",
                 },
                 indent=2,
             )
         )
-        return 0
+        return 0 if valid_count > 0 else 1
 
     if args.command == "analyze-spells":
         profile = load_profile(args.profile)
@@ -416,11 +418,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "gameplay_frames": gameplay_frames,
                     "detected_spells": detected_spells,
                     "events": [e.as_dict() for e in all_events],
+                    "error": None if gameplay_frames > 0 else "No valid gameplay frames detected (check layout profile)",
                 },
                 indent=2,
             )
         )
-        return 0
+        return 0 if gameplay_frames > 0 else 1
 
     if args.command == "analyze-items":
         profile = load_profile(args.profile)
@@ -436,6 +439,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         all_events = []
         frame_count = 0
+        valid_frames = 0
         for frame in stream_frames(args.vod, fps=args.fps, start_s=args.start, duration_s=args.duration):
             frame_count += 1
             obs = observe_frame(
@@ -447,6 +451,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 text_reader=rapid.read_line,
             )
             dec = fsm.step(obs)
+            if dec.is_valid:
+                valid_frames += 1
             all_events.extend(
                 detector.scan_frame(
                     frame.image_bgr,
@@ -468,12 +474,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 {
                     "profile": profile.name,
                     "frames": frame_count,
+                    "valid_frames": valid_frames,
                     "events": [e.as_dict() for e in all_events],
+                    "error": None if valid_frames > 0 else "No valid gameplay frames detected (check layout profile)",
                 },
                 indent=2,
             )
         )
-        return 0
+        return 0 if valid_frames > 0 else 1
 
     if args.command == "analyze-minimap":
         profile = load_profile(args.profile)
@@ -490,6 +498,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         all_tracks = []
         all_turret_events = []
         frame_count = 0
+        valid_frames = 0
         for frame in stream_frames(args.vod, fps=args.fps, start_s=args.start, duration_s=args.duration):
             frame_count += 1
             obs = observe_frame(
@@ -501,6 +510,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 text_reader=rapid.read_line,
             )
             dec = fsm.step(obs)
+            if dec.is_valid and dec.scene == "IN_GAME":
+                valid_frames += 1
             pts, tevs = tracker.process_frame(
                 frame.image_bgr,
                 scene=dec.scene,
@@ -512,7 +523,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             all_turret_events.extend(tevs)
 
         analytics = compute_spatial_analytics(all_tracks)
-        if args.db and args.match_id:
+        if args.db and args.match_id and valid_frames > 0:
             conn = open_db(args.db)
             ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
             save_minimap_tracks_to_db(conn, args.match_id, all_tracks)
@@ -524,17 +535,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 {
                     "profile": profile.name,
                     "frames": frame_count,
+                    "valid_frames": valid_frames,
                     "tracks": len(all_tracks),
                     "visible_tracks": sum(1 for t in all_tracks if t.visibility == "visible"),
                     "blue_turrets_standing": tracker.turrets.standing_count("blue"),
                     "red_turrets_standing": tracker.turrets.standing_count("red"),
                     "turret_events": [e.as_dict() for e in all_turret_events],
                     "analytics": analytics,
+                    "error": None if valid_frames > 0 else "No valid gameplay frames detected (check layout profile)",
                 },
                 indent=2,
             )
         )
-        return 0
+        return 0 if valid_frames > 0 else 1
 
     if args.command == "qa-render":
         profile = load_profile(args.profile)
