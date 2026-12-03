@@ -382,6 +382,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         all_events = []
         frame_count = 0
         gameplay_frames = 0
+        last_game_index = 0
         draft_players = []
         slot_map = None
         if args.db and args.match_id and Path(args.db).exists():
@@ -399,6 +400,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 vod_time_s=frame.vod_time_s,
             )
             dec = fsm.step(obs)
+            if dec.game_index != last_game_index:
+                tracker.reset_game()
+                last_game_index = dec.game_index
             if dec.scene in ("IN_GAME", "SCOREBOARD") and dec.game_clock_s is not None:
                 gameplay_frames += 1
                 if slot_map is None and draft_players:

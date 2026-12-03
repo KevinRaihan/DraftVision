@@ -174,8 +174,8 @@ def test_live_observed_edge_cast_and_ready_recovery() -> None:
     assert cast.spell_name == "Flicker"
     assert cast.cooldown_source == "observed_edge"
     assert cast.t_cast_s == 110.0
-    assert cast.t_cast_min_s == 109.0
-    assert cast.t_cast_max_s == 110.0
+    assert cast.t_cast_min_s == 102.0
+    assert cast.t_cast_max_s == 111.0
     assert cast.observed_cd_s == 119.5
     assert cast.estimated_ready_s == 229.5
 

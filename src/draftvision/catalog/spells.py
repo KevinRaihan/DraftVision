@@ -205,11 +205,13 @@ def back_project_cast_window(
     if observed_edge:
         t_exact = round(t_obs_s, 2)
         t_min = round(max(0.0, t_obs_s - resolution_s), 2)
+        # Floored integer HUD clocks can display t_obs_s = floor(t_true) up to +1.0s behind true time.
+        t_max = round(t_obs_s + resolution_s, 2)
         return CastWindow(
             spell_name=spell_name,
             t_cast_s=t_exact,
             t_cast_min_s=t_min,
-            t_cast_max_s=t_exact,
+            t_cast_max_s=t_max,
             estimated_ready_s=ready_s,
             cooldown_source="observed_edge",
             impossible_cast=False,

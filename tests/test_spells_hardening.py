@@ -1,0 +1,234 @@
+"""Hardening tests for T-0116: cutaway/rerun dedup, 60% fade guard, no fabricated ready_s, 4000-cast bracket sweep."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from draftvision.detectors.spells import (
+    MatchSpellTracker,
+    PlayerSpellTracker,
+    SpellSlotReading,
+    SpellTemplateMatcher,
+    save_spell_events_to_db,
+)
+from draftvision.ocr.engines import RapidOCREngine
+from draftvision.profiles import load_profile
+from draftvision.schema import open_db
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+M6_720 = REPO_ROOT / "outputs" / "calibrate_m6_g5" / "frame_720s.png"
+M6_1140 = REPO_ROOT / "outputs" / "calibrate_m6_postgame" / "frame_1140s.png"
+M6_1200 = REPO_ROOT / "outputs" / "calibrate_m6_postgame" / "frame_1200s.png"
+SPELLS_DIR = REPO_ROOT / "data" / "assets" / "spells"
+
+
+def _r(
+    *,
+    on_cd: bool | None,
+    rem: int | None = None,
+    ocr_c: float = 0.90,
+    ult_ready: bool | None = True,
+    ult_green: float = 0.60,
+    step: float = 2.5,
+    sconf: float = 0.85,
+    occluded: bool = False,
+) -> SpellSlotReading:
+    return SpellSlotReading(
+        side="blue",
+        slot=0,
+        spell_name="Flicker",
+        spell_variant=None,
+        spell_confidence=sconf,
+        is_on_cooldown=on_cd,
+        step_ratio=step if on_cd else 1.05,
+        v_mean=100.0 if on_cd else 140.0,
+        remaining_cd_s=rem,
+        ocr_confidence=ocr_c if rem is not None else 0.0,
+        ult_ready=ult_ready,
+        ult_green_ratio=ult_green if ult_ready else 0.0,
+        occluded=occluded,
+    )
+
+
+def test_t0116_one_cast_plus_four_cutaways_and_overlapping_rerun_gives_one_row():
+    """T-0116: 1 cast + 4 cutaways/pauses/unreadable clocks produces 1 SPELL_USED, and overlapping reruns stay 1 DB row."""
+    tr = PlayerSpellTracker("blue", 0, spell_name="Flicker")
+    events = []
+    # Establish READY at t=100, 101
+    for t in (100.0, 101.0):
+        events.extend(tr.update(_r(on_cd=False), scene="IN_GAME", vod_time_s=t, game_clock_s=t))
+    # Cast observed at t=102, 103 with countdown 119, 118 -> ready ~221
+    events.extend(tr.update(_r(on_cd=True, rem=119), scene="IN_GAME", vod_time_s=102.0, game_clock_s=102.0))
+    events.extend(tr.update(_r(on_cd=True, rem=118), scene="IN_GAME", vod_time_s=103.0, game_clock_s=103.0))
+
+    # 4 cutaways/pauses/unreadable clocks during the SAME cooldown cycle!
+    for cut_t in (115.0, 135.0, 155.0, 175.0):
+        events.extend(tr.update(_r(on_cd=None, occluded=True), scene="REPLAY", vod_time_s=cut_t, game_clock_s=None))
+        for dt in (1.0, 2.0, 3.0, 4.0):
+            t_cur = cut_t + dt
+            rem_cur = int(round(221.0 - t_cur))
+            events.extend(tr.update(_r(on_cd=True, rem=rem_cur), scene="IN_GAME", vod_time_s=t_cur, game_clock_s=t_cur))
+
+    used = [e for e in events if e.event_type == "SPELL_USED"]
+    assert len(used) == 1
+
+    # Overlapping rerun starting mid-cooldown at t=140s sees countdown 81..78 -> DB stays at 1 row!
+    tr2 = PlayerSpellTracker("blue", 0, spell_name="Flicker")
+    ev2 = []
+    for t in (140.0, 141.0, 142.0, 143.0):
+        ev2.extend(tr2.update(_r(on_cd=True, rem=int(221 - t)), scene="IN_GAME", vod_time_s=t, game_clock_s=t))
+    assert sum(1 for e in ev2 if e.event_type == "SPELL_USED") == 1
+
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m1', 'm6_world')")
+    save_spell_events_to_db(conn, "m1", used)
+    save_spell_events_to_db(conn, "m1", ev2)
+    assert conn.execute("SELECT COUNT(*) FROM vod_spell_events WHERE match_id='m1' AND event_type='SPELL_USED'").fetchone()[0] == 1
+    conn.close()
+
+
+def test_t0116_60_percent_darkened_real_frame_and_covered_card_emit_zero_fake_events():
+    """T-0116: darkening real M6 frame_720s.png to 60% for 2 frames produces 0 fake casts and 0 fake ults."""
+    assert M6_720.exists() and SPELLS_DIR.exists()
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    img = cv2.imread(str(M6_720), cv2.IMREAD_COLOR)
+    assert img is not None
+    dark60 = np.clip(img.astype(np.float32) * 0.60, 0, 255).astype(np.uint8)
+
+    tracker = MatchSpellTracker(prof, matcher=SpellTemplateMatcher(SPELLS_DIR))
+    # Establish clean baseline on 3 frames of real M6 720s
+    for i in range(3):
+        tracker.process_frame(img, scene="IN_GAME", vod_time_s=720.0 + i, game_clock_s=372.0 + i)
+
+    # 2 frames darkened to 60% -> MUST emit 0 events (previously emitted 9 casts and 8 ults!)
+    fade_events = []
+    for i in range(2):
+        _, evs = tracker.process_frame(dark60, scene="IN_GAME", vod_time_s=723.0 + i, game_clock_s=375.0 + i)
+        fade_events.extend(evs)
+    assert fade_events == []
+
+    # Cover single blue slot 0 card with a solid black rectangle for 2 frames -> 0 fake casts, 0 fake ults!
+    covered = img.copy()
+    covered[310:425, 0:215] = 0
+    cov_events = []
+    for i in range(2):
+        _, evs = tracker.process_frame(covered, scene="IN_GAME", vod_time_s=726.0 + i, game_clock_s=378.0 + i)
+        cov_events.extend(evs)
+    assert cov_events == []
+
+
+def test_t0116_no_fabricated_ready_time_mid_cd_ready_glitch_guard_real_conf_and_game_reset():
+    """T-0116: unread countdown keeps estimated_ready_s=None, mid-CD READY glitch blocked, no conf floors, votes reset."""
+    # 1. Cast with NO countdown OCR read -> estimated_ready_s MUST be None and confidence derived from real signal!
+    tr = PlayerSpellTracker("blue", 0, spell_name="Flicker")
+    for t in (50.0, 51.0):
+        tr.update(_r(on_cd=False), scene="IN_GAME", vod_time_s=t, game_clock_s=t)
+    evs = []
+    for t in (52.0, 53.0):
+        evs.extend(tr.update(_r(on_cd=True, rem=None, step=1.4, sconf=0.60), scene="IN_GAME", vod_time_s=t, game_clock_s=t))
+    assert len(evs) == 1
+    assert evs[0].estimated_ready_s is None
+    assert evs[0].observed_cd_s is None
+    assert evs[0].confidence < 0.50  # no hardcoded 0.75 floor!
+
+    # 2. Two READY misreads mid-cooldown (remaining=40s) MUST NOT fabricate an observed_edge exact cast!
+    tr2 = PlayerSpellTracker("blue", 1, spell_name="Flicker")
+    for t in (100.0, 101.0):
+        tr2.update(_r(on_cd=False), scene="IN_GAME", vod_time_s=t, game_clock_s=t)
+    # Suddenly sees on_cd=True with remaining=40s (clearly mid-CD for 120s Flicker!)
+    glitch_evs = []
+    for t, rem in ((102.0, 40), (103.0, 39)):
+        glitch_evs.extend(tr2.update(_r(on_cd=True, rem=rem), scene="IN_GAME", vod_time_s=t, game_clock_s=t))
+    assert not any(e.cooldown_source == "observed_edge" for e in glitch_evs)
+
+    # 3. reset_game clears spell votes so Game 2 does not inherit Game 1's spell!
+    tr3 = PlayerSpellTracker("blue", 2)
+    for t in (10.0, 11.0, 12.0):
+        tr3.update(_r(on_cd=False), scene="IN_GAME", vod_time_s=t, game_clock_s=t)
+    assert tr3.spell_name == "Flicker"
+    tr3.reset_game()
+    assert tr3.spell_name is None and len(tr3._spell_votes) == 0
+
+
+def test_t0116_4000_floored_clock_casts_zero_misses_for_both_spell_and_ult():
+    """T-0116: across 4,000 simulated casts on floored integer HUD clocks, 0 true casts fall outside [t_min, t_max]."""
+    rng = np.random.default_rng(42)
+    misses_spell = 0
+    misses_ult = 0
+    total = 4000
+
+    for i in range(total):
+        dt = 0.5 if i % 2 == 0 else 1.0
+        t0 = 100.0 + float(rng.uniform(0.0, 1.0))
+        t_true = t0 + 2.0 * dt + float(rng.uniform(0.01, dt))
+
+        tr = PlayerSpellTracker("blue", 0, spell_name="Flicker")
+        spell_ev = None
+        ult_ev = None
+        for step_k in range(6):
+            t_sample = t0 + step_k * dt
+            clk_floored = float(int(t_sample))
+            is_cast = t_sample >= t_true
+            rem = int(max(1, 120.0 - (t_sample - t_true))) if is_cast else None
+            out = tr.update(
+                _r(on_cd=is_cast, rem=rem, ult_ready=not is_cast),
+                scene="IN_GAME",
+                vod_time_s=t_sample,
+                game_clock_s=clk_floored,
+            )
+            for e in out:
+                if e.event_type == "SPELL_USED" and spell_ev is None:
+                    spell_ev = e
+                if e.event_type == "ULT_USED" and ult_ev is None:
+                    ult_ev = e
+
+        assert spell_ev is not None and ult_ev is not None
+        if not (spell_ev.t_cast_min_s <= t_true <= spell_ev.t_cast_max_s):
+            misses_spell += 1
+        if not (ult_ev.t_cast_min_s <= t_true <= ult_ev.t_cast_max_s):
+            misses_ult += 1
+        assert ult_ev.t_cast_max_s > ult_ev.t_cast_min_s  # never zero-width!
+
+    assert misses_spell == 0
+    assert misses_ult == 0
+
+
+def test_t0116_round10_real_frames_m6_1140_and_1200_spells_and_ults():
+    """Round 10 audit check: verify real spell & ult detection on M6 1140s and 1200s (beyond tuned 720s)."""
+    assert M6_1140.exists() and M6_1200.exists() and SPELLS_DIR.exists()
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    matcher = SpellTemplateMatcher(SPELLS_DIR)
+    rapid = RapidOCREngine()
+
+    # M6 1200s: all 10 spells and ult pip states match visually verified ground truth!
+    st1200 = MatchSpellTracker(prof, matcher=matcher, read_line_fn=rapid.read_line)
+    r1200, _ = st1200.process_frame(cv2.imread(str(M6_1200)), scene="IN_GAME", vod_time_s=1200.0, game_clock_s=852.0)
+    by1200 = {(r.side, r.slot): r for r in r1200}
+    exp1200 = {
+        ("blue", 0): ("Flicker", False, True),
+        ("blue", 1): ("Revitalize", False, True),
+        ("blue", 2): ("Flicker", False, True),
+        ("blue", 3): ("Retribution", False, True),
+        ("blue", 4): ("Flicker", False, True),
+        ("red", 0): ("Sprint", False, True),
+        ("red", 1): ("Flicker", False, True),
+        ("red", 2): ("Flicker", False, True),
+        ("red", 3): ("Retribution", False, False),
+        ("red", 4): ("Flicker", True, False),
+    }
+    for k, (sp, cd, ult) in exp1200.items():
+        assert (by1200[k].spell_name, by1200[k].is_on_cooldown, by1200[k].ult_ready) == (sp, cd, ult)
+
+    # M6 1140s: 8 identified spells + 2 abstentions (0 wrong!) and exact ult pip states!
+    st1140 = MatchSpellTracker(prof, matcher=matcher, read_line_fn=rapid.read_line)
+    r1140, _ = st1140.process_frame(cv2.imread(str(M6_1140)), scene="IN_GAME", vod_time_s=1140.0, game_clock_s=792.0)
+    by1140 = {(r.side, r.slot): r for r in r1140}
+    assert by1140[("blue", 0)].spell_name == "Flicker" and by1140[("blue", 0)].ult_ready is True
+    assert by1140[("blue", 1)].spell_name == "Revitalize" and by1140[("blue", 1)].is_on_cooldown is True
+    assert by1140[("red", 0)].spell_name == "Sprint" and by1140[("red", 0)].remaining_cd_s == 47
+    assert by1140[("red", 3)].spell_name in (None, "Retribution")  # abstains or right, never wrong!
+    assert by1140[("red", 4)].spell_name in (None, "Flicker")

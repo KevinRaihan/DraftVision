@@ -40,7 +40,7 @@ def test_emblem_and_spell_special_cooldown_rules():
 def test_back_project_widens_for_resolution_and_never_fabricates_exact_t_cast():
     edge = back_project_cast_window("Flicker", t_obs_s=310.0, remaining_s=105.0, observed_edge=True, resolution_s=1.0)
     assert edge.t_cast_s == 310.0
-    assert edge.t_cast_min_s == 309.0 and edge.t_cast_max_s == 310.0
+    assert edge.t_cast_min_s == 309.0 and edge.t_cast_max_s == 311.0
     assert edge.estimated_ready_s == 415.0
     assert edge.cooldown_source == "observed_edge"
     assert edge.impossible_cast is False
