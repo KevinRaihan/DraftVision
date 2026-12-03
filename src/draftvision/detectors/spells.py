@@ -38,7 +38,7 @@ _DY_GRID = _DY_GRID - 18.5
 _DX_GRID = _DX_GRID - 18.5
 _RR_GRID = np.sqrt(_DX_GRID * _DX_GRID + _DY_GRID * _DY_GRID)
 _CCW_ANGLE = np.mod(np.arctan2(-_DX_GRID, -_DY_GRID), 2.0 * np.pi)
-_POLAR_RING = (_RR_GRID >= 8.0) & (_RR_GRID <= 14.0)
+_POLAR_RING = (_RR_GRID >= 9.0) & (_RR_GRID <= 14.5)
 _POLAR_WEDGES: Tuple[np.ndarray, ...] = tuple(
     _POLAR_RING
     & (_CCW_ANGLE >= k * (2.0 * np.pi / 24.0))
@@ -47,6 +47,8 @@ _POLAR_WEDGES: Tuple[np.ndarray, ...] = tuple(
 )
 
 _DIGIT_CONFUSION_MAP = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "|": "1"})
+
+_RADIAL_COUNTDOWN_TOL = 0.05
 
 
 @dataclass(frozen=True)
@@ -73,9 +75,10 @@ class SpellSlotReading:
     ult_green_ratio: float
     radial_remaining_frac: Optional[float] = None
     occluded: bool = False
+    spell_margin: float = 0.0
 
 
-@dataclass(frozen=True)
+@dataclass
 class SpellEvent:
     side: str
     slot: Optional[int]
@@ -229,6 +232,61 @@ def parse_countdown_text(text: Optional[str], *, max_cd_s: int = 120) -> Optiona
     return value
 
 
+def read_countdown_candidates(
+    crop_bgr: np.ndarray,
+    read_line_fn: Callable[[np.ndarray], Tuple[Optional[str], float]],
+    *,
+    max_cd_s: int = 120,
+    min_confidence: float = 0.35,
+) -> List[Tuple[int, float, bool]]:
+    """Collect `(value, confidence, full_text_parse)` countdown candidates over several preprocessings.
+
+    Small HUD digits confuse 2/3, 5/9, 1/7 across scales, so every preview that OCR can read
+    contributes candidates; texts with stray glyphs contribute their 1-3 digit runs (T-0118).
+    """
+    icon = _normalize_icon(crop_bgr)
+    center = icon[10:28, 5:33]
+    norm_center = cv2.normalize(cv2.cvtColor(center, cv2.COLOR_BGR2GRAY), None, 0, 255, cv2.NORM_MINMAX)
+    previews = [
+        (cv2.resize(center, (168, 108), interpolation=cv2.INTER_LANCZOS4), 24, (20, 20, 20)),
+        (cv2.resize(center, (112, 72), interpolation=cv2.INTER_CUBIC), 20, (20, 20, 20)),
+        (cv2.resize(center, (224, 144), interpolation=cv2.INTER_LANCZOS4), 28, (20, 20, 20)),
+        (cv2.resize(norm_center, (168, 108), interpolation=cv2.INTER_LANCZOS4), 24, (20, 20, 20)),
+        (cv2.resize(center, (280, 180), interpolation=cv2.INTER_CUBIC), 32, (0, 0, 0)),
+    ]
+    found: Dict[int, Tuple[float, bool]] = {}
+    order: List[int] = []
+    for up, pad, color in previews:
+        padded = cv2.copyMakeBorder(up, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=color)
+        text, conf = read_line_fn(padded)
+        if not text or conf < min_confidence:
+            continue
+        cleaned = re.sub(r"[\s.,'\"`\-_]+", "", text.strip().translate(_DIGIT_CONFUSION_MAP))
+        values: List[int] = []
+        full = False
+        if cleaned.isdigit() and len(cleaned) <= 3 and 1 <= int(cleaned) <= max_cd_s:
+            values.append(int(cleaned))
+            full = True
+        if not full:
+            for run in re.findall(r"\d+", cleaned):
+                if len(run) <= 3 and 1 <= int(run) <= max_cd_s:
+                    values.append(int(run))
+                for i in range(len(run)):
+                    for length in (1, 2, 3):
+                        slice_ = run[i : i + length]
+                        if slice_ and len(slice_) == length and 1 <= int(slice_) <= max_cd_s:
+                            values.append(int(slice_))
+        for v in values:
+            if v not in found:
+                order.append(v)
+                found[v] = (round(float(conf), 4), full)
+            elif full and not found[v][1]:
+                found[v] = (round(float(conf), 4), True)
+            elif conf > found[v][0]:
+                found[v] = (round(float(conf), 4), found[v][1])
+    return [(v, found[v][0], found[v][1]) for v in order]
+
+
 def read_countdown_seconds(
     crop_bgr: np.ndarray,
     read_line_fn: Callable[[np.ndarray], Tuple[Optional[str], float]],
@@ -237,21 +295,11 @@ def read_countdown_seconds(
     min_confidence: float = 0.35,
 ) -> Tuple[Optional[int], float]:
     """Read centered white countdown digits from an on-cooldown battle spell icon."""
-    icon = _normalize_icon(crop_bgr)
-    center = icon[10:28, 5:33]
-    up = cv2.resize(center, (168, 108), interpolation=cv2.INTER_LANCZOS4)
-    padded = cv2.copyMakeBorder(up, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=(20, 20, 20))
-    text, conf = read_line_fn(padded)
-    parsed = parse_countdown_text(text, max_cd_s=max_cd_s)
-    if parsed is not None and conf >= min_confidence:
-        return (parsed, round(float(conf), 4))
-
-    up3 = cv2.resize(center, (112, 72), interpolation=cv2.INTER_CUBIC)
-    padded3 = cv2.copyMakeBorder(up3, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=(20, 20, 20))
-    text3, conf3 = read_line_fn(padded3)
-    parsed3 = parse_countdown_text(text3, max_cd_s=max_cd_s)
-    if parsed3 is not None and conf3 >= min_confidence:
-        return (parsed3, round(float(conf3), 4))
+    for value, conf, full in read_countdown_candidates(
+        crop_bgr, read_line_fn, max_cd_s=max_cd_s, min_confidence=min_confidence
+    ):
+        if full:
+            return (value, conf)
     return (None, 0.0)
 
 
@@ -261,8 +309,8 @@ class _PreparedSpellTemplate:
     variant: Optional[str]
     rgb_circle: np.ndarray
     gray_circle: np.ndarray
-    rgb_ring: np.ndarray
-    gray_ring: np.ndarray
+    icon_bgr: np.ndarray
+    icon_gray: np.ndarray
 
 
 def _unit_zero_mean(vec: np.ndarray) -> np.ndarray:
@@ -296,8 +344,8 @@ class SpellTemplateMatcher:
             variant=variant,
             rgb_circle=_unit_zero_mean(icon[_CIRCLE_MASK].ravel()),
             gray_circle=_unit_zero_mean(gray[_CIRCLE_MASK].ravel()),
-            rgb_ring=_unit_zero_mean(icon[_RING_MASK].ravel()),
-            gray_ring=_unit_zero_mean(gray[_RING_MASK].ravel()),
+            icon_bgr=icon,
+            icon_gray=gray,
         )
 
     def _load_templates(self) -> None:
@@ -313,7 +361,13 @@ class SpellTemplateMatcher:
             self._templates.append(self._prepare(spec.name, None, icon))
             if spec.name == "Retribution":
                 hsv = cv2.cvtColor(icon, cv2.COLOR_BGR2HSV)
-                for variant_name, target_h in (("Ice", 105), ("Flame", 175), ("Bloody", 148)):
+                for variant_name, target_h in (
+                    ("Ice", 116),
+                    ("IceCyan", 102),
+                    ("Flame", 5),
+                    ("Bloody", 172),
+                    ("BloodyViolet", 148),
+                ):
                     shifted = hsv.copy()
                     shifted[:, :, 0] = ((hsv[:, :, 0].astype(np.int16) - 18 + target_h) % 180).astype(np.uint8)
                     tinted = cv2.cvtColor(shifted, cv2.COLOR_HSV2BGR)
@@ -328,14 +382,23 @@ class SpellTemplateMatcher:
             return SpellMatch(None, None, 0.0, 0.0)
         icon = _normalize_icon(crop_bgr)
         gray = cv2.cvtColor(icon, cv2.COLOR_BGR2GRAY)
-        mask = _RING_MASK if on_cooldown else _CIRCLE_MASK
+        mask = _CIRCLE_MASK
+        if on_cooldown:
+            hsv_q = cv2.cvtColor(icon, cv2.COLOR_BGR2HSV)
+            digit_px = (_RR_GRID <= 12.5) & (hsv_q[:, :, 1] < 45) & (hsv_q[:, :, 2] > 175)
+            reduced = _RING_MASK & ~digit_px
+            mask = reduced if int(reduced.sum()) >= 40 else _RING_MASK
         q_rgb = _unit_zero_mean(icon[mask].ravel())
         q_gray = _unit_zero_mean(gray[mask].ravel())
 
         best_per_spell: Dict[str, Tuple[float, Optional[str]]] = {}
         for tmpl in self._templates:
-            t_rgb = tmpl.rgb_ring if on_cooldown else tmpl.rgb_circle
-            t_gray = tmpl.gray_ring if on_cooldown else tmpl.gray_circle
+            if on_cooldown:
+                t_rgb = _unit_zero_mean(tmpl.icon_bgr[mask].ravel())
+                t_gray = _unit_zero_mean(tmpl.icon_gray[mask].ravel())
+            else:
+                t_rgb = tmpl.rgb_circle
+                t_gray = tmpl.gray_circle
             score = 0.70 * float(np.dot(q_rgb, t_rgb)) + 0.30 * float(np.dot(q_gray, t_gray))
             prev = best_per_spell.get(tmpl.spell_name)
             if prev is None or score > prev[0]:
@@ -346,39 +409,114 @@ class SpellTemplateMatcher:
         second_score = ranked[1][1][0] if len(ranked) > 1 else 0.0
         margin = top_score - second_score
         if top_score < self.min_score or margin < self.min_margin:
-            return SpellMatch(None, None, round(max(0.0, top_score), 4), round(max(0.0, margin), 4))
-        return SpellMatch(
-            spell_name=top_name,
-            variant=top_var,
-            confidence=round(min(1.0, max(0.0, top_score)), 4),
-            margin=round(max(0.0, margin), 4),
-        )
+            full_match = SpellMatch(None, None, round(max(0.0, top_score), 4), round(max(0.0, margin), 4))
+        else:
+            full_match = SpellMatch(
+                spell_name=top_name,
+                variant=top_var,
+                confidence=round(min(1.0, max(0.0, top_score)), 4),
+                margin=round(max(0.0, margin), 4),
+            )
+        if not on_cooldown:
+            return full_match
+
+        # T-0118: Cross-check on-cooldown ring match against bright (non-darkened) wedges so a half-dark
+        # cooldown sweep dipole (e.g. Ice/Bloody Retribution) never mimics a naturally half-dark spell (Arrival).
+        gray_f = gray.astype(np.float32)
+        w_means = np.array([float(gray_f[w].mean()) for w in _POLAR_WEDGES], dtype=np.float32)
+        bright_ref = float(np.percentile(w_means, 85))
+        bright_mask = np.zeros_like(_RING_MASK)
+        bright_wedges = 0
+        if bright_ref > 20.0:
+            for k in range(24):
+                if w_means[k] >= bright_ref * 0.65:
+                    bright_mask |= (
+                        _RING_MASK
+                        & (_CCW_ANGLE >= k * (2.0 * np.pi / 24.0))
+                        & (_CCW_ANGLE < (k + 1) * (2.0 * np.pi / 24.0))
+                    )
+                    bright_wedges += 1
+        if bright_wedges < 6:
+            return full_match
+        hsv = cv2.cvtColor(icon, cv2.COLOR_BGR2HSV)
+        use_mask = bright_mask & ~((hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 180))
+        if int(use_mask.sum()) < 40:
+            return full_match
+
+        bq_rgb = _unit_zero_mean(icon[use_mask].ravel())
+        bq_gray = _unit_zero_mean(gray[use_mask].ravel())
+        bright_per_spell: Dict[str, Tuple[float, Optional[str]]] = {}
+        for tmpl in self._templates:
+            sc = (
+                0.70 * float(np.dot(bq_rgb, _unit_zero_mean(tmpl.icon_bgr[use_mask].ravel())))
+                + 0.30 * float(np.dot(bq_gray, _unit_zero_mean(tmpl.icon_gray[use_mask].ravel())))
+            )
+            prev = bright_per_spell.get(tmpl.spell_name)
+            if prev is None or sc > prev[0]:
+                bright_per_spell[tmpl.spell_name] = (sc, tmpl.variant)
+
+        b_ranked = sorted(bright_per_spell.items(), key=lambda kv: kv[1][0], reverse=True)
+        b_name, (b_score, b_var) = b_ranked[0]
+        b_second = b_ranked[1][1][0] if len(b_ranked) > 1 else 0.0
+        b_margin = b_score - b_second
+
+        if full_match.spell_name is not None:
+            full_bright_sc = bright_per_spell.get(full_match.spell_name, (0.0, None))[0]
+            if full_match.spell_name == b_name or full_bright_sc >= 0.42 or full_bright_sc >= b_score - 0.08:
+                return full_match
+            if b_score >= 0.46 and b_margin >= 0.07:
+                return SpellMatch(b_name, b_var, round(min(1.0, max(0.0, b_score)), 4), round(max(0.0, b_margin), 4))
+            return SpellMatch(None, None, round(max(0.0, b_score), 4), round(max(0.0, b_margin), 4))
+
+        if b_score >= 0.50 and b_margin >= 0.08:
+            return SpellMatch(b_name, b_var, round(min(1.0, max(0.0, b_score)), 4), round(max(0.0, b_margin), 4))
+        return full_match
 
     def estimate_remaining_fraction(
         self,
         crop_bgr: np.ndarray,
         spell_name: str,
+        *,
+        ready_gray: Optional[np.ndarray] = None,
     ) -> Optional[float]:
-        """Estimate remaining cooldown fraction `[0.0, 1.0]` from the polar radial sweep."""
-        tmpl_gray = self._base_gray.get(spell_name)
-        if tmpl_gray is None or crop_bgr is None or crop_bgr.size == 0:
+        """Estimate remaining cooldown fraction `[0.0, 1.0]` from the polar radial sweep (T-0118).
+
+        Uses the player's captured READY icon brightness reference when available (falling back
+        to the catalog icon), subtracts black-level floor, masks center white countdown digits,
+        and supports near-100% / 100% dark fresh cooldowns (e.g. 109/120 or 120/120).
+        """
+        ref_gray = ready_gray if ready_gray is not None else self._base_gray.get(spell_name)
+        if ref_gray is None or crop_bgr is None or crop_bgr.size == 0:
             return None
         icon = _normalize_icon(crop_bgr)
         gray = cv2.cvtColor(icon, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        hsv = cv2.cvtColor(icon, cv2.COLOR_BGR2HSV)
+        # Exclude bright white center countdown digits from the polar ring ratio.
+        not_digit = ~((_RR_GRID <= 12.0) & (hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 175))
 
         ratios = np.full(24, np.nan, dtype=np.float32)
         for k, wedge in enumerate(_POLAR_WEDGES):
-            mask = wedge & (tmpl_gray >= 25.0)
+            mask = wedge & not_digit & (ref_gray >= 55.0)
+            if int(mask.sum()) < 3:
+                mask = wedge & not_digit & (ref_gray >= 35.0)
             if int(mask.sum()) >= 3:
-                ratios[k] = float(np.median(gray[mask] / tmpl_gray[mask]))
+                num = np.maximum(0.0, gray[mask] - 12.0)
+                den = np.maximum(1.0, ref_gray[mask] - 12.0)
+                ratios[k] = float(np.median(num / den))
 
         valid = ratios[~np.isnan(ratios)]
-        if len(valid) < 8:
+        if len(valid) < 6:
             return None
-        bright_ref = float(np.percentile(valid, 85))
-        if bright_ref < 0.2:
-            return None
-        norm = ratios / bright_ref
+        top_ref = float(np.sort(valid)[-2:].mean()) if len(valid) >= 2 else float(valid.max())
+        if ready_gray is not None:
+            if top_ref < 0.65:
+                return 1.0
+            bright_ref = max(0.85, top_ref)
+        else:
+            if top_ref < 0.55:
+                return 1.0
+            bright_ref = max(0.25, top_ref)
+        norm = np.clip(ratios / bright_ref, 0.0, 1.3)
 
         best_k = 0
         best_sse = float("inf")
@@ -389,12 +527,14 @@ class SpellTemplateMatcher:
             right = right[~np.isnan(right)]
             if len(left) == 0 or len(right) == 0:
                 continue
-            if float(right.mean()) - float(left.mean()) < 0.18:
+            if float(right.mean()) - float(left.mean()) < 0.22:
                 continue
             sse = float(((left - left.mean()) ** 2).sum() + ((right - right.mean()) ** 2).sum())
             if sse < best_sse:
                 best_sse = sse
                 best_k = k
+        if best_k == 0 and float(np.nanmedian(norm)) < 0.65:
+            return 1.0
         return round(best_k / 24.0, 4)
 
 
@@ -403,7 +543,7 @@ def is_countdown_consistent_with_radial(
     spell_name: str,
     radial_frac: Optional[float],
     *,
-    tolerance: float = 0.16,
+    tolerance: float = 0.11,
 ) -> bool:
     """Cross-check OCR countdown against physical radial sweep angle (ADR-0007)."""
     if radial_frac is None or spell_name not in SPELLS_BY_NAME:
@@ -447,6 +587,39 @@ def _verify_countdown_slope(
     return (slope_min <= slope <= slope_max, round(slope, 4))
 
 
+def _confirm_agreeing_countdown(
+    samples: Sequence[Tuple[float, int, float]],
+    *,
+    ready_tol_s: float = 2.0,
+) -> Optional[Tuple[float, float]]:
+    """Require at least 2 agreeing countdown readings implying the same ready time within `ready_tol_s` (T-0118).
+
+    A reading later contradicted by a higher one (countdowns only fall) is OCR noise and drops out,
+    so an early misread pair cannot outvote the true readings that follow it (T-0135).
+    """
+    if len(samples) < 2:
+        return None
+    kept = [
+        s
+        for i, s in enumerate(samples)
+        if not any(later[0] > s[0] and later[1] > s[1] + 1 for later in samples[i + 1 :])
+    ]
+    # Prefer the latest agreeing pair so stale early OCR noise is ignored.
+    for j in range(len(kept) - 1, 0, -1):
+        tj, rj, cj = kept[j]
+        for i in range(j - 1, -1, -1):
+            ti, ri, ci = kept[i]
+            if tj < ti:
+                continue
+            if rj > ri + 1:
+                continue
+            ready_i = ti + float(ri)
+            ready_j = tj + float(rj)
+            if abs(ready_j - ready_i) <= ready_tol_s:
+                return (round(0.5 * (ready_i + ready_j), 2), round(0.5 * (ci + cj), 4))
+    return None
+
+
 class PlayerSpellTracker:
     """State machine tracking one player's battle spell and ultimate pip across frames."""
 
@@ -486,12 +659,17 @@ class PlayerSpellTracker:
         self.game_index: int = 0
 
         self._spell_votes: Counter[str] = Counter()
+        self._ready_spell_confirmations: Counter[str] = Counter()
+        self._spell_locked: bool = spell_name is not None
+        self._last_ready_spell_conf: float = 1.0 if spell_name is not None else 0.0
+        self._ready_icon_gray: Optional[np.ndarray] = None
         if spell_name is not None:
             self._spell_votes[spell_name] = 100
+            self._ready_spell_confirmations[spell_name] = 10
 
         self.spell_state: str = "UNKNOWN"
         self._ready_streak: int = 0
-        self._pending_cast: List[Tuple[float, float, Optional[int], float, float, float]] = []
+        self._pending_cast: List[Tuple[float, float, Optional[int], float, float, float, float]] = []
         self._pending_ready: List[Tuple[float, float, float]] = []
         self._mid_cd_samples: List[Tuple[float, int, float, float]] = []
         self._ready_v_samples: List[float] = []
@@ -499,6 +677,11 @@ class PlayerSpellTracker:
         self._last_cast_ready_s: Optional[float] = None
         self._last_ready_clock_s: Optional[float] = None
         self._last_ready_step_ratio: float = 1.0
+        self._open_cast_event: Optional[SpellEvent] = None
+        self._open_cast_cd_samples: List[Tuple[float, int, float]] = []
+        self._tentative_events: List[SpellEvent] = []
+        self._on_cd_cycle_frames: int = 0
+        self.unresolved_cooldown_count: int = 0
 
         self.ult_state: str = "UNKNOWN"
         self._ult_ready_streak: int = 0
@@ -512,6 +695,10 @@ class PlayerSpellTracker:
         if not keep_seeded_spell:
             self.spell_name = None
             self._spell_votes.clear()
+            self._ready_spell_confirmations.clear()
+            self._spell_locked = False
+            self._last_ready_spell_conf = 0.0
+        self._ready_icon_gray = None
         self.spell_state = "UNKNOWN"
         self._ready_streak = 0
         self._pending_cast.clear()
@@ -521,6 +708,10 @@ class PlayerSpellTracker:
         self._active_cd_emitted = False
         self._last_cast_ready_s = None
         self._last_ready_clock_s = None
+        self._open_cast_event = None
+        self._open_cast_cd_samples.clear()
+        self._tentative_events.clear()
+        self._on_cd_cycle_frames = 0
         self.ult_state = "UNKNOWN"
         self._ult_ready_streak = 0
         self._ult_off_pending.clear()
@@ -533,15 +724,79 @@ class PlayerSpellTracker:
             return None
         return float(np.median(self._ready_v_samples[-15:]))
 
+    @property
+    def ready_icon_gray(self) -> Optional[np.ndarray]:
+        return self._ready_icon_gray
+
+    @property
+    def has_open_unresolved_cooldown(self) -> bool:
+        return self._on_cd_cycle_frames >= 2 and not self._active_cd_emitted
+
+    def _update_ready_icon(self, crop_bgr: np.ndarray) -> None:
+        icon = _normalize_icon(crop_bgr)
+        gray = cv2.cvtColor(icon, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if self._ready_icon_gray is None:
+            self._ready_icon_gray = gray
+        else:
+            self._ready_icon_gray = 0.80 * self._ready_icon_gray + 0.20 * gray
+
+    def _finalize_open_unresolved_cycle(self) -> None:
+        if self._on_cd_cycle_frames >= 2 and not self._active_cd_emitted:
+            self.unresolved_cooldown_count += 1
+        self._on_cd_cycle_frames = 0
+
     def _update_spell_identity(self, reading: SpellSlotReading) -> None:
         if reading.spell_name is None or reading.spell_name not in SPELLS_BY_NAME:
             return
-        weight = 3 if (reading.is_on_cooldown is False and reading.spell_confidence >= 0.55) else 1
-        if reading.spell_confidence >= 0.45:
-            self._spell_votes[reading.spell_name] += weight
-            top_name, top_votes = self._spell_votes.most_common(1)[0]
-            if top_votes >= 2 or self.spell_name is None:
+        if self._spell_locked:
+            if reading.is_on_cooldown is False and reading.spell_name == self.spell_name:
+                self._last_ready_spell_conf = max(self._last_ready_spell_conf, reading.spell_confidence)
+            return
+        if reading.is_on_cooldown is False:
+            if reading.spell_confidence >= 0.48:
+                weight = 3 if reading.spell_confidence >= 0.55 else 2
+                self._spell_votes[reading.spell_name] += weight
+                self._ready_spell_confirmations[reading.spell_name] += 1
+                top_name, _ = self._spell_votes.most_common(1)[0]
                 self.spell_name = top_name
+                if reading.spell_name == self.spell_name:
+                    self._last_ready_spell_conf = max(self._last_ready_spell_conf, reading.spell_confidence)
+                if self._ready_spell_confirmations[top_name] >= 2:
+                    self._spell_locked = True
+                    # Back-reconcile any tentative events emitted before READY-locking (a player's battle spell is fixed per game).
+                    for tev in self._tentative_events:
+                        if tev.event_type in ("SPELL_USED", "SPELL_READY") and tev.spell_name != top_name:
+                            tev.spell_name = top_name
+                            if (
+                                tev.event_type == "SPELL_USED"
+                                and tev.cooldown_source in ("back_projected_base", "back_projected_pyt_range")
+                                and tev.game_clock_s is not None
+                                and tev.observed_cd_s is not None
+                            ):
+                                cw = back_project_cast_window(
+                                    top_name,
+                                    tev.game_clock_s,
+                                    tev.observed_cd_s,
+                                    observed_edge=False,
+                                    has_pyt=self.has_pyt,
+                                    kills_and_assists=self.kills_and_assists,
+                                    pyt_mode=self.pyt_mode,
+                                    killed_target=self.killed_target,
+                                    channel_canceled=self.channel_canceled,
+                                )
+                                tev.t_cast_min_s = cw.t_cast_min_s
+                                tev.t_cast_max_s = cw.t_cast_max_s
+                                tev.estimated_ready_s = cw.estimated_ready_s
+                                tev.cooldown_source = cw.cooldown_source
+                    self._tentative_events.clear()
+        else:
+            # Darkened on-cooldown frames require strong confidence + margin and >= 2 votes (blocks K1NGKONG Arrival FP).
+            margin_ok = reading.spell_margin == 0.0 or reading.spell_margin >= 0.08
+            if reading.spell_confidence >= 0.56 and margin_ok:
+                self._spell_votes[reading.spell_name] += 1
+                top_name, top_votes = self._spell_votes.most_common(1)[0]
+                if top_votes >= 2:
+                    self.spell_name = top_name
 
     def _enter_occluded(self) -> None:
         self.spell_state = "OCCLUDED"
@@ -550,6 +805,7 @@ class PlayerSpellTracker:
         self._pending_ready.clear()
         self._mid_cd_samples.clear()
         self._active_cd_emitted = False
+        # Preserve `_open_cast_event` across cutaways so post-cutaway countdowns fill its ready time instead of duplicating!
 
         self.ult_state = "OCCLUDED"
         self._ult_ready_streak = 0
@@ -613,8 +869,7 @@ class PlayerSpellTracker:
                         and self.spell_name is not None
                         and (self._active_cd_emitted or self.spell_state == "ON_COOLDOWN")
                     ):
-                        events.append(
-                            SpellEvent(
+                        ev_rdy = SpellEvent(
                                 side=self.side,
                                 slot=self.canonical_slot,
                                 hud_slot=self.slot,
@@ -632,23 +887,63 @@ class PlayerSpellTracker:
                                 confidence=round(min(1.0, max(0.0, conf)), 4),
                                 game_index=self.game_index,
                             )
-                        )
+                        events.append(ev_rdy)
+                        if not self._spell_locked:
+                            self._tentative_events.append(ev_rdy)
                     self.spell_state = "READY"
                     self._ready_streak = len(self._pending_ready)
                     self._last_ready_clock_s = game_clock_s
                     self._pending_ready.clear()
                     if not in_prior_cd:
+                        self._finalize_open_unresolved_cycle()
                         self._active_cd_emitted = False
+                        self._open_cast_event = None
+                        self._open_cast_cd_samples.clear()
             else:
                 self._pending_ready.clear()
                 self._ready_streak += 1
                 self._last_ready_clock_s = game_clock_s
                 if self._ready_streak >= 2:
+                    self._finalize_open_unresolved_cycle()
                     self.spell_state = "READY"
+                    self._open_cast_event = None
+                    self._open_cast_cd_samples.clear()
             return events
 
         # on_cd is True
         self._pending_ready.clear()
+        self._on_cd_cycle_frames += 1
+
+        if self.spell_state == "ON_COOLDOWN":
+            # T-0135 & T-0118: If the open cast had no confirmed countdown yet, wait for 2 agreeing readings
+            # and fill `estimated_ready_s` / `observed_cd_s` on the open cast IN PLACE (never add a 2nd row!).
+            if (
+                self._open_cast_event is not None
+                and self._open_cast_event.estimated_ready_s is None
+                and self.spell_name is not None
+                and reading.remaining_cd_s is not None
+            ):
+                spec = SPELLS_BY_NAME[self.spell_name]
+                if 1 <= reading.remaining_cd_s <= int(spec.base_cd_s):
+                    self._open_cast_cd_samples.append(
+                        (game_clock_s, reading.remaining_cd_s, reading.ocr_confidence)
+                    )
+                    if len(self._open_cast_cd_samples) > 12:
+                        self._open_cast_cd_samples.pop(0)
+                    agreed = _confirm_agreeing_countdown(self._open_cast_cd_samples)
+                    if agreed is not None:
+                        est_ready, cd_conf = agreed
+                        open_clk = self._open_cast_event.game_clock_s
+                        if open_clk is not None and open_clk < est_ready <= open_clk + spec.base_cd_s + 5.0:
+                            self._open_cast_event.estimated_ready_s = est_ready
+                            self._open_cast_event.observed_cd_s = round(max(0.0, est_ready - open_clk), 2)
+                            self._open_cast_event.confidence = round(
+                                max(self._open_cast_event.confidence, cd_conf), 4
+                            )
+                            self._last_cast_ready_s = est_ready
+                            self._open_cast_cd_samples.clear()
+            return events
+
         if self.spell_state == "READY":
             self._pending_cast.append(
                 (
@@ -658,48 +953,46 @@ class PlayerSpellTracker:
                     reading.ocr_confidence,
                     reading.step_ratio,
                     reading.spell_confidence,
+                    reading.v_mean,
                 )
             )
             if len(self._pending_cast) >= self.cast_debounce_frames:
-                first_vod, first_clk, _, _, first_step, first_sconf = self._pending_cast[0]
+                first_vod = self._pending_cast[0][0]
+                first_clk = self._pending_cast[0][1]
                 if self.spell_name is not None:
-                    # Estimate remaining_s at first_clk from any valid OCR read in the debounce window.
-                    obs_cd: Optional[float] = None
-                    ocr_conf_used: Optional[float] = None
-                    for _, t_i, rem_i, c_i, _, _ in self._pending_cast:
-                        if rem_i is not None:
-                            obs_cd = round(float(rem_i) + max(0.0, t_i - first_clk), 2)
-                            ocr_conf_used = float(c_i)
-                            break
-
+                    # T-0118/T-0135: the edge stores an open cast with no countdown; two agreeing
+                    # readings on later frames fill it in place, so a misread pair at the edge
+                    # is corrected by the true readings that follow instead of being stored.
+                    cd_samples = [
+                        (t_i, rem_i, c_i)
+                        for _, t_i, rem_i, c_i, _, _, _ in self._pending_cast
+                        if rem_i is not None
+                    ]
                     spec = SPELLS_BY_NAME[self.spell_name]
-                    # Guard against mid-cooldown READY misreads fabricating a fresh observed_edge cast (T-0116):
-                    # 1. If we already emitted an active cooldown whose estimated_ready_s is still ahead, suppress!
-                    est_ready = round(first_clk + obs_cd, 2) if obs_cd is not None else None
-                    is_same_active_cd = (
-                        self._last_cast_ready_s is not None
-                        and (
-                            (est_ready is not None and abs(est_ready - self._last_cast_ready_s) <= 5.0)
-                            or first_clk < self._last_cast_ready_s - 4.0
-                        )
-                    )
-                    # 2. If OCR countdown is present, verify it's a plausible fresh cast (not mid-cooldown!).
+                    min_eff_cd = spec.base_cd_s * 0.80
+                    if spec.kill_cd_reduction > 0.0:
+                        min_eff_cd *= 1.0 - spec.kill_cd_reduction
+                    if spec.cancel_refund_s > 0.0:
+                        min_eff_cd = max(10.0, min_eff_cd - spec.cancel_refund_s)
                     min_fresh_ratio = 0.50 if spec.kill_cd_reduction > 0.0 else 0.65
-                    is_plausible_fresh = obs_cd is None or obs_cd >= (spec.base_cd_s * min_fresh_ratio)
-
+                    fresh_evidence = any(r >= spec.base_cd_s * min_fresh_ratio for _, r, _ in cd_samples)
+                    # Guard against mid-cooldown READY misreads fabricating a fresh observed_edge cast (T-0116):
+                    # if an active cooldown's ready time is still ahead, this edge belongs to it.
+                    is_same_active_cd = (
+                        self._last_cast_ready_s is not None and first_clk < self._last_cast_ready_s - 4.0
+                    )
                     if is_same_active_cd:
                         self.spell_state = "ON_COOLDOWN"
                         self._active_cd_emitted = True
                         self._ready_streak = 0
                         self._pending_cast.clear()
                         return events
-
-                    if not is_plausible_fresh:
-                        # Mid-cooldown countdown seen after false READY glitch -> route to slope-gated mid-CD!
+                    if cd_samples and not fresh_evidence:
+                        # Every read is mid-cooldown: slope-gated back-projection, not a fresh edge.
                         self.spell_state = "MID_COOLDOWN_PENDING"
                         self._ready_streak = 0
                         self._mid_cd_samples.clear()
-                        for v_i, t_i, rem_i, c_i, _, _ in self._pending_cast:
+                        for v_i, t_i, rem_i, c_i, _, _, _ in self._pending_cast:
                             if rem_i is not None:
                                 self._mid_cd_samples.append((t_i, rem_i, v_i, c_i))
                         self._pending_cast.clear()
@@ -718,38 +1011,52 @@ class PlayerSpellTracker:
                     )
                     t_max = round(first_clk + 1.0, 2)
                     t_exact = round(first_clk, 2)
-                    # Never fabricate estimated_ready_s when no countdown OCR was read (ADR-0007 / T-0116).
-                    est_ready_out = est_ready if obs_cd is not None else None
-                    # Real reading-derived confidence (no artificial 0.75 floor!).
-                    if ocr_conf_used is not None:
-                        real_conf = ocr_conf_used
-                    else:
-                        step_strength = min(1.0, max(0.0, (first_step - 1.0) / 2.2))
-                        real_conf = step_strength * max(0.1, min(1.0, first_sconf))
-
-                    events.append(
-                        SpellEvent(
-                            side=self.side,
-                            slot=self.canonical_slot,
-                            hud_slot=self.slot,
-                            hero=self.hero,
-                            spell_name=self.spell_name,
-                            event_type="SPELL_USED",
-                            vod_time_s=round(first_vod, 3),
-                            game_clock_s=t_exact,
-                            t_cast_s=t_exact,
-                            t_cast_min_s=t_min,
-                            t_cast_max_s=t_max,
-                            observed_cd_s=obs_cd,
-                            estimated_ready_s=est_ready_out,
-                            cooldown_source="observed_edge",
-                            confidence=round(min(1.0, max(0.0, real_conf)), 4),
-                            game_index=self.game_index,
-                        )
+                    # T-0135 (S4): Derive confidence from BOTH radial-seam step AND ready-to-cooldown brightness drop
+                    # so fresh 100%-dark casts (step_ratio ~ 1.0) reflect real transition strength instead of 0.005.
+                    step_strength = max(
+                        min(1.0, max(0.0, (st_i - 1.0) / 2.0))
+                        for _, _, _, _, st_i, _, _ in self._pending_cast
                     )
+                    base_v = self.ready_v_baseline
+                    if base_v is not None and base_v >= 20.0:
+                        dim_strength = max(
+                            min(1.0, max(0.0, (1.0 - (vm_i / base_v)) / 0.60))
+                            for _, _, _, _, _, _, vm_i in self._pending_cast
+                        )
+                    else:
+                        dim_strength = 0.0
+                    eff_sconf = max(
+                        max(sc_i for _, _, _, _, _, sc_i, _ in self._pending_cast),
+                        self._last_ready_spell_conf,
+                    )
+                    real_conf = max(step_strength, dim_strength) * max(0.20, min(1.0, eff_sconf))
+
+                    ev = SpellEvent(
+                        side=self.side,
+                        slot=self.canonical_slot,
+                        hud_slot=self.slot,
+                        hero=self.hero,
+                        spell_name=self.spell_name,
+                        event_type="SPELL_USED",
+                        vod_time_s=round(first_vod, 3),
+                        game_clock_s=t_exact,
+                        t_cast_s=t_exact,
+                        t_cast_min_s=t_min,
+                        t_cast_max_s=t_max,
+                        observed_cd_s=None,
+                        estimated_ready_s=None,
+                        cooldown_source="observed_edge",
+                        confidence=round(min(1.0, max(0.0, real_conf)), 4),
+                        game_index=self.game_index,
+                    )
+                    events.append(ev)
+                    if not self._spell_locked:
+                        self._tentative_events.append(ev)
                     self._active_cd_emitted = True
-                    if est_ready_out is not None:
-                        self._last_cast_ready_s = est_ready_out
+                    self._open_cast_event = ev
+                    provisional_cd = max((r for _, r, _ in cd_samples), default=min_eff_cd)
+                    self._last_cast_ready_s = first_clk + provisional_cd
+                    self._open_cast_cd_samples = list(cd_samples)
                 self.spell_state = "ON_COOLDOWN"
                 self._ready_streak = 0
                 self._pending_cast.clear()
@@ -806,28 +1113,57 @@ class PlayerSpellTracker:
                             and cw.estimated_ready_s is not None
                             and abs(cw.estimated_ready_s - self._last_cast_ready_s) <= 5.0
                         )
-                        if not cw.impossible_cast and not same_as_prior:
-                            events.append(
-                                SpellEvent(
-                                    side=self.side,
-                                    slot=self.canonical_slot,
-                                    hud_slot=self.slot,
-                                    hero=self.hero,
-                                    spell_name=self.spell_name,
-                                    event_type="SPELL_USED",
-                                    vod_time_s=round(vod_last, 3),
-                                    game_clock_s=round(t_last, 2),
-                                    t_cast_s=cw.t_cast_s,
-                                    t_cast_min_s=cw.t_cast_min_s,
-                                    t_cast_max_s=cw.t_cast_max_s,
-                                    observed_cd_s=float(r_last),
-                                    estimated_ready_s=cw.estimated_ready_s,
-                                    cooldown_source=cw.cooldown_source,
-                                    confidence=round(min(1.0, max(0.0, mean_conf)), 4),
-                                    game_index=self.game_index,
+                        # T-0135: If we already emitted an open cast with estimated_ready_s=None for this same
+                        # cooldown before the cutaway, enrich it IN PLACE instead of emitting a duplicate row!
+                        filled_open = False
+                        if (
+                            not cw.impossible_cast
+                            and not same_as_prior
+                            and cw.estimated_ready_s is not None
+                            and self._open_cast_event is not None
+                            and self._open_cast_event.estimated_ready_s is None
+                            and self._open_cast_event.spell_name == self.spell_name
+                            and self._open_cast_event.game_clock_s is not None
+                        ):
+                            spec = SPELLS_BY_NAME[self.spell_name]
+                            open_clk = self._open_cast_event.game_clock_s
+                            if (cw.estimated_ready_s - spec.base_cd_s - 8.0) <= open_clk <= (cw.estimated_ready_s + 2.0):
+                                self._open_cast_event.estimated_ready_s = cw.estimated_ready_s
+                                self._open_cast_event.observed_cd_s = round(
+                                    max(0.0, cw.estimated_ready_s - open_clk), 2
                                 )
+                                self._open_cast_event.confidence = round(
+                                    max(self._open_cast_event.confidence, min(1.0, max(0.0, mean_conf))), 4
+                                )
+                                self._last_cast_ready_s = cw.estimated_ready_s
+                                self._active_cd_emitted = True
+                                self._open_cast_cd_samples.clear()
+                                filled_open = True
+
+                        if not cw.impossible_cast and not same_as_prior and not filled_open:
+                            ev = SpellEvent(
+                                side=self.side,
+                                slot=self.canonical_slot,
+                                hud_slot=self.slot,
+                                hero=self.hero,
+                                spell_name=self.spell_name,
+                                event_type="SPELL_USED",
+                                vod_time_s=round(vod_last, 3),
+                                game_clock_s=round(t_last, 2),
+                                t_cast_s=cw.t_cast_s,
+                                t_cast_min_s=cw.t_cast_min_s,
+                                t_cast_max_s=cw.t_cast_max_s,
+                                observed_cd_s=float(r_last),
+                                estimated_ready_s=cw.estimated_ready_s,
+                                cooldown_source=cw.cooldown_source,
+                                confidence=round(min(1.0, max(0.0, mean_conf)), 4),
+                                game_index=self.game_index,
                             )
+                            events.append(ev)
+                            if not self._spell_locked:
+                                self._tentative_events.append(ev)
                             self._active_cd_emitted = True
+                            self._open_cast_event = ev
                             if cw.estimated_ready_s is not None:
                                 self._last_cast_ready_s = cw.estimated_ready_s
                         elif same_as_prior:
@@ -925,6 +1261,7 @@ class MatchSpellTracker:
         self._read_line_fn = read_line_fn
         self._frame_luma_samples: List[float] = []
         self._card_luma_samples: Dict[Tuple[str, int], List[float]] = {}
+        self._card_covered_lumas: Dict[Tuple[str, int], List[float]] = {}
         self.players: Dict[Tuple[str, int], PlayerSpellTracker] = {}
         heroes_map = heroes or {}
         spells_map = seeded_spells or {}
@@ -949,8 +1286,16 @@ class MatchSpellTracker:
         self.game_index = (self.game_index + 1) if game_index is None else int(game_index)
         self._frame_luma_samples.clear()
         self._card_luma_samples.clear()
+        self._card_covered_lumas.clear()
         for tracker in self.players.values():
             tracker.reset_game(game_index=self.game_index)
+
+    def count_unresolved_cooldowns(self) -> int:
+        """Count cooldown cycles observed on-cooldown >=2 frames that never resolved to a SPELL_USED row (T-0118)."""
+        return sum(
+            tr.unresolved_cooldown_count + (1 if tr.has_open_unresolved_cooldown else 0)
+            for tr in self.players.values()
+        )
 
     def apply_slot_map(self, slot_map) -> None:
         """Bind each HUD row `(side, hud_slot)` to its canonical draft slot & hero (NULL when unsure)."""
@@ -977,7 +1322,7 @@ class MatchSpellTracker:
         return False
 
     def _card_surround_occluded(self, frame_bgr: np.ndarray, side: str, slot: int, sx1: int, sy1: int, sx2: int, sy2: int) -> bool:
-        """Detect a single card covered by a dark banner/solid overlay without dimming the entire screen."""
+        """Detect a single card covered by a dark banner/solid overlay without staying stuck on darker terrain (T-0135)."""
         h, w = frame_bgr.shape[:2]
         # Sample a small card band adjacent to the spell icon (away from screen edge)
         band_x1 = max(0, sx2 + 4) if side == "blue" else max(0, sx1 - 44)
@@ -990,12 +1335,24 @@ class MatchSpellTracker:
         std_luma = float(gray.std())
         key = (side, slot)
         samples = self._card_luma_samples.setdefault(key, [])
-        if std_luma < 4.5 and mean_luma < 40.0:
+        cov_lumas = self._card_covered_lumas.setdefault(key, [])
+        # Solid flat black/dark cover (e.g. opaque overlay box) stays occluded indefinitely.
+        if std_luma < 3.5 and mean_luma < 22.0:
+            cov_lumas.clear()
             return True
         if len(samples) >= 2:
             base = float(np.median(samples[-15:]))
-            if base >= 30.0 and mean_luma < base * 0.65:
+            drop_thresh = 0.60 if std_luma < 14.0 else 0.55
+            if base >= 30.0 and mean_luma < base * drop_thresh:
+                # T-0135 (S2): If the darkened adjacent region holds steady for 4 frames (~2s),
+                # re-baseline so readable players NEVER stay stuck "covered" for 30s on dark terrain!
+                cov_lumas.append(mean_luma)
+                if len(cov_lumas) >= 4 and float(np.std(cov_lumas[-4:])) < 10.0:
+                    samples[:] = cov_lumas[-4:]
+                    cov_lumas.clear()
+                    return False
                 return True
+        cov_lumas.clear()
         samples.append(mean_luma)
         if len(samples) > 20:
             samples.pop(0)
@@ -1075,24 +1432,42 @@ class MatchSpellTracker:
                 effective_spell = tracker.spell_name or match.spell_name
                 max_cd = int(SPELLS_BY_NAME[effective_spell].base_cd_s) if effective_spell in SPELLS_BY_NAME else 120
 
+                if not on_cd:
+                    tracker._update_ready_icon(spell_crop)
+
                 rem_cd: Optional[int] = None
                 ocr_conf = 0.0
                 radial_frac: Optional[float] = None
                 if on_cd:
                     if self.matcher is not None and effective_spell is not None:
-                        radial_frac = self.matcher.estimate_remaining_fraction(spell_crop, effective_spell)
+                        radial_frac = self.matcher.estimate_remaining_fraction(
+                            spell_crop,
+                            effective_spell,
+                            ready_gray=tracker.ready_icon_gray,
+                        )
                     if self._read_line_fn is not None:
-                        cand_cd, cand_conf = read_countdown_seconds(
+                        candidates = read_countdown_candidates(
                             spell_crop,
                             self._read_line_fn,
                             max_cd_s=max_cd,
                         )
-                        if cand_cd is not None and (
-                            effective_spell is None
-                            or is_countdown_consistent_with_radial(cand_cd, effective_spell, radial_frac)
-                        ):
-                            rem_cd = cand_cd
-                            ocr_conf = cand_conf
+                        if radial_frac is not None and effective_spell in SPELLS_BY_NAME:
+                            # The sweep angle measures remaining/base directly; pick the candidate
+                            # closest to it and reject all when none lands within tolerance (T-0118).
+                            base_cd = SPELLS_BY_NAME[effective_spell].base_cd_s
+                            best_dist = _RADIAL_COUNTDOWN_TOL
+                            for value, conf, _full in candidates:
+                                dist = abs(value / base_cd - radial_frac)
+                                if dist <= best_dist:
+                                    best_dist = dist
+                                    rem_cd = value
+                                    ocr_conf = conf
+                        else:
+                            for value, conf, full in candidates:
+                                if full:
+                                    rem_cd = value
+                                    ocr_conf = conf
+                                    break
 
                 readings.append(
                     SpellSlotReading(
@@ -1110,6 +1485,7 @@ class MatchSpellTracker:
                         ult_green_ratio=ult_green,
                         radial_remaining_frac=radial_frac,
                         occluded=False,
+                        spell_margin=match.margin,
                     )
                 )
 
@@ -1187,39 +1563,149 @@ def save_spell_events_to_db(
     *,
     ready_match_tol_s: float = 6.0,
 ) -> int:
-    """Persist `SpellEvent` rows idempotently into `vod_spell_events`, matching casts by spell + ready time (T-0116)."""
+    """Persist `SpellEvent` rows idempotently into `vod_spell_events`, matching and enriching open casts (T-0116/T-0135)."""
     inserted = 0
     for e in events:
         eff_hud_slot = e.hud_slot if e.hud_slot is not None else e.slot
-        # Deduplicate SPELL_USED across overlapping reruns / cutaways by matching (side, player, spell, estimated_ready_s).
-        if e.event_type == "SPELL_USED" and e.spell_name is not None and e.estimated_ready_s is not None:
-            existing = conn.execute(
-                """
-                SELECT spell_event_id, cooldown_source, confidence
-                FROM vod_spell_events
-                WHERE match_id = ?
-                  AND game_index = ?
-                  AND event_type = 'SPELL_USED'
-                  AND side = ?
-                  AND spell_name = ?
-                  AND COALESCE(slot, hud_slot) = COALESCE(?, ?)
-                  AND estimated_ready_s IS NOT NULL
-                  AND ABS(estimated_ready_s - ?) <= ?
-                LIMIT 1
-                """,
-                (
-                    match_id,
-                    int(e.game_index),
-                    e.side,
-                    e.spell_name,
-                    e.slot,
-                    eff_hud_slot,
-                    e.estimated_ready_s,
-                    ready_match_tol_s,
-                ),
-            ).fetchone()
-            if existing is not None:
-                continue
+        gidx = int(e.game_index)
+        base_cd = float(SPELLS_BY_NAME[e.spell_name].base_cd_s) if e.spell_name in SPELLS_BY_NAME else 120.0
+
+        # Deduplicate SPELL_USED across overlapping reruns / cutaways by matching (side, player, spell, ready time / open cast)
+        # within the same VOD window (<= 240s apart, so separate Game 1 & Game 2 runs at the same clock never collide — G3!).
+        if e.event_type == "SPELL_USED" and e.spell_name is not None:
+            if e.estimated_ready_s is not None:
+                existing = conn.execute(
+                    """
+                    SELECT spell_event_id, slot, hero
+                    FROM vod_spell_events
+                    WHERE match_id = ?
+                      AND game_index = ?
+                      AND event_type = 'SPELL_USED'
+                      AND side = ?
+                      AND spell_name = ?
+                      AND COALESCE(hud_slot, slot) = COALESCE(?, ?)
+                      AND estimated_ready_s IS NOT NULL
+                      AND ABS(estimated_ready_s - ?) <= ?
+                      AND ABS(vod_time_s - ?) <= 240.0
+                    LIMIT 1
+                    """,
+                    (
+                        match_id,
+                        gidx,
+                        e.side,
+                        e.spell_name,
+                        eff_hud_slot,
+                        e.slot,
+                        e.estimated_ready_s,
+                        ready_match_tol_s,
+                        e.vod_time_s,
+                    ),
+                ).fetchone()
+                if existing is not None:
+                    if (e.slot is not None and existing[1] is None) or (e.hero is not None and existing[2] is None):
+                        conn.execute(
+                            "UPDATE vod_spell_events SET slot = COALESCE(?, slot), hero = COALESCE(?, hero) WHERE spell_event_id = ?",
+                            (e.slot, e.hero, existing[0]),
+                        )
+                    continue
+
+                # T-0135: If an open cast row (estimated_ready_s IS NULL) exists for this same cooldown,
+                # fill its ready time & observed_cd_s in place instead of inserting a duplicate row!
+                open_row = conn.execute(
+                    """
+                    SELECT spell_event_id, game_clock_s, confidence
+                    FROM vod_spell_events
+                    WHERE match_id = ?
+                      AND game_index = ?
+                      AND event_type = 'SPELL_USED'
+                      AND side = ?
+                      AND spell_name = ?
+                      AND COALESCE(hud_slot, slot) = COALESCE(?, ?)
+                      AND estimated_ready_s IS NULL
+                      AND game_clock_s IS NOT NULL
+                      AND game_clock_s BETWEEN ? AND ?
+                      AND ABS(vod_time_s - ?) <= 240.0
+                    ORDER BY ABS(game_clock_s - ?) ASC
+                    LIMIT 1
+                    """,
+                    (
+                        match_id,
+                        gidx,
+                        e.side,
+                        e.spell_name,
+                        eff_hud_slot,
+                        e.slot,
+                        e.estimated_ready_s - base_cd - 8.0,
+                        e.estimated_ready_s + 2.0,
+                        e.vod_time_s,
+                        e.game_clock_s if e.game_clock_s is not None else e.estimated_ready_s - base_cd,
+                    ),
+                ).fetchone()
+                if open_row is not None:
+                    open_id, open_clk, open_conf = int(open_row[0]), float(open_row[1]), open_row[2]
+                    filled_obs = round(max(0.0, e.estimated_ready_s - open_clk), 2)
+                    filled_conf = round(max(float(open_conf or 0.0), float(e.confidence)), 4)
+                    conn.execute(
+                        """
+                        UPDATE vod_spell_events
+                        SET observed_cd_s = ?,
+                            estimated_ready_s = ?,
+                            confidence = ?,
+                            slot = COALESCE(?, slot),
+                            hero = COALESCE(?, hero)
+                        WHERE spell_event_id = ?
+                        """,
+                        (filled_obs, e.estimated_ready_s, filled_conf, e.slot, e.hero, open_id),
+                    )
+                    continue
+            elif e.game_clock_s is not None:
+                # Open cast with estimated_ready_s=None: skip if an existing row already covers this cooldown!
+                covering = conn.execute(
+                    """
+                    SELECT spell_event_id, slot, hero
+                    FROM vod_spell_events
+                    WHERE match_id = ?
+                      AND game_index = ?
+                      AND event_type = 'SPELL_USED'
+                      AND side = ?
+                      AND spell_name = ?
+                      AND COALESCE(hud_slot, slot) = COALESCE(?, ?)
+                      AND ABS(vod_time_s - ?) <= 240.0
+                      AND (
+                          (estimated_ready_s IS NOT NULL AND ? BETWEEN (estimated_ready_s - ? - 8.0) AND (estimated_ready_s + 2.0))
+                          OR (estimated_ready_s IS NULL AND game_clock_s IS NOT NULL AND ABS(game_clock_s - ?) <= 8.0)
+                      )
+                    LIMIT 1
+                    """,
+                    (
+                        match_id,
+                        gidx,
+                        e.side,
+                        e.spell_name,
+                        eff_hud_slot,
+                        e.slot,
+                        e.vod_time_s,
+                        e.game_clock_s,
+                        base_cd,
+                        e.game_clock_s,
+                    ),
+                ).fetchone()
+                if covering is not None:
+                    if (e.slot is not None and covering[1] is None) or (e.hero is not None and covering[2] is None):
+                        conn.execute(
+                            "UPDATE vod_spell_events SET slot = COALESCE(?, slot), hero = COALESCE(?, hero) WHERE spell_event_id = ?",
+                            (e.slot, e.hero, covering[0]),
+                        )
+                    continue
+
+        dkey = e.resolved_dedup_key()
+        # If an existing row shares `dkey` but is from a different game (>240s VOD time away), disambiguate `dkey` (G3)!
+        clash = conn.execute(
+            "SELECT vod_time_s FROM vod_spell_events WHERE match_id = ? AND dedup_key = ?",
+            (match_id, dkey),
+        ).fetchone()
+        if clash is not None and abs(float(clash[0]) - float(e.vod_time_s)) > 240.0:
+            dkey = f"{dkey}:v{int(round(e.vod_time_s // 240.0))}"
 
         cur = conn.execute(
             """
@@ -1230,10 +1716,18 @@ def save_spell_events_to_db(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(match_id, dedup_key) DO UPDATE SET
                 slot = COALESCE(excluded.slot, vod_spell_events.slot),
-                hero = COALESCE(excluded.hero, vod_spell_events.hero)
+                hero = COALESCE(excluded.hero, vod_spell_events.hero),
+                observed_cd_s = COALESCE(vod_spell_events.observed_cd_s, excluded.observed_cd_s),
+                estimated_ready_s = COALESCE(vod_spell_events.estimated_ready_s, excluded.estimated_ready_s),
+                confidence = CASE
+                    WHEN excluded.confidence IS NOT NULL AND (vod_spell_events.confidence IS NULL OR excluded.confidence > vod_spell_events.confidence)
+                    THEN excluded.confidence
+                    ELSE vod_spell_events.confidence
+                END
             WHERE (
                 (excluded.slot IS NOT NULL AND vod_spell_events.slot IS NULL)
                 OR (excluded.hero IS NOT NULL AND vod_spell_events.hero IS NULL)
+                OR (excluded.estimated_ready_s IS NOT NULL AND vod_spell_events.estimated_ready_s IS NULL)
             )
             """,
             (
@@ -1253,8 +1747,8 @@ def save_spell_events_to_db(
                 e.estimated_ready_s,
                 e.cooldown_source,
                 e.confidence,
-                int(e.game_index),
-                e.resolved_dedup_key(),
+                gidx,
+                dkey,
             ),
         )
         inserted += cur.rowcount

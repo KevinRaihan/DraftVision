@@ -161,6 +161,7 @@ def test_live_observed_edge_cast_and_ready_recovery() -> None:
     assert events == []
 
     # Real cast at t=110.0: frame 1 OCR misses (None), frame 2 OCR reads 119 at t=110.5.
+    # One countdown reading stores the cast with no ready time (ADR-0007).
     events.extend(
         tracker.update(_reading(on_cd=True, step_ratio=2.1, rem_cd=None), scene="IN_GAME", vod_time_s=210.0, game_clock_s=110.0)
     )
@@ -176,8 +177,16 @@ def test_live_observed_edge_cast_and_ready_recovery() -> None:
     assert cast.t_cast_s == 110.0
     assert cast.t_cast_min_s == 102.0
     assert cast.t_cast_max_s == 111.0
-    assert cast.observed_cd_s == 119.5
-    assert cast.estimated_ready_s == 229.5
+    assert cast.observed_cd_s is None
+    assert cast.estimated_ready_s is None
+
+    # A second agreeing reading fills the same cast in place instead of adding a row.
+    events.extend(
+        tracker.update(_reading(on_cd=True, step_ratio=2.4, rem_cd=118), scene="IN_GAME", vod_time_s=211.0, game_clock_s=111.0)
+    )
+    assert len(events) == 1
+    assert cast.observed_cd_s == 119.25
+    assert cast.estimated_ready_s == 229.25
 
     # Returns to READY at t=230.0 (2-frame debounce).
     evs_r1 = tracker.update(_reading(on_cd=False), scene="IN_GAME", vod_time_s=330.0, game_clock_s=230.0)
@@ -314,7 +323,7 @@ def test_ult_pip_debounce_and_sqlite_v020_persistence() -> None:
 @pytest.mark.skipif(not SPELLS_DIR.exists(), reason="Synced battle spell icons not present")
 def test_spell_template_matcher_all_12_canonical_icons() -> None:
     matcher = SpellTemplateMatcher(SPELLS_DIR)
-    assert matcher.template_count == 15  # 12 canonical + 3 Retribution variants
+    assert matcher.template_count == 17  # 12 canonical + 5 Retribution variants
     for spec in BATTLE_SPELLS:
         img = cv2.imread(str(SPELLS_DIR / f"{spec.skill_id}.png"), cv2.IMREAD_COLOR)
         assert img is not None
@@ -383,3 +392,50 @@ def test_live_m6_and_mpl_s16_frames_exact_ult_cooldown_and_spell_identity() -> N
     assert is_countdown_consistent_with_radial(75, "Flicker", 0.125) is False
     assert is_countdown_consistent_with_radial(53, "Flicker", 0.4167) is True
     assert is_countdown_consistent_with_radial(1, "Inspire", 0.0) is True
+
+
+@pytest.mark.skipif(
+    not (SPELLS_DIR.exists() and M6_FRAME.exists()),
+    reason="Live calibration frame or spell assets not present",
+)
+def test_t0118_real_m6_720_countdown_digits_arbitrated_by_radial() -> None:
+    from draftvision.ocr.engines import RapidOCREngine
+
+    profile = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    tracker = MatchSpellTracker(
+        profile,
+        matcher=SpellTemplateMatcher(SPELLS_DIR),
+        read_line_fn=RapidOCREngine().read_line,
+    )
+    readings = {(r.side, r.slot): r for r in tracker.read_frame_slots(cv2.imread(str(M6_FRAME)))}
+    expected = {
+        ("blue", 1): 7,
+        ("blue", 2): 53,
+        ("red", 0): 22,
+        ("red", 1): None,
+        ("red", 2): 49,
+        ("red", 3): 3,
+        ("red", 4): 15,
+    }
+    for key, value in expected.items():
+        assert readings[key].remaining_cd_s == value, f"{key} rem={readings[key].remaining_cd_s} want {value}"
+
+
+def test_t0135_edge_misread_pair_is_corrected_by_later_agreeing_reads() -> None:
+    tracker = PlayerSpellTracker("blue", 0, spell_name="Flicker")
+    events: list[SpellEvent] = []
+    for t in (90.0, 95.0):
+        events.extend(tracker.update(_reading(on_cd=False), scene="IN_GAME", vod_time_s=t, game_clock_s=t))
+    assert events == []
+    for t in (100.0, 100.5):
+        events.extend(
+            tracker.update(_reading(on_cd=True, step_ratio=2.4, rem_cd=105), scene="IN_GAME", vod_time_s=t, game_clock_s=t)
+        )
+    assert len(events) == 1
+    assert events[0].estimated_ready_s is None
+    assert events[0].observed_cd_s is None
+    for t, rem in ((101.0, 114), (101.5, 114), (102.0, 113)):
+        assert tracker.update(_reading(on_cd=True, step_ratio=2.4, rem_cd=rem), scene="IN_GAME", vod_time_s=t, game_clock_s=t) == []
+    assert len(events) == 1
+    assert events[0].estimated_ready_s == 215.25
+    assert events[0].observed_cd_s == 115.25

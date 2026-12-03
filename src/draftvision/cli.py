@@ -502,6 +502,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "frames": frame_count,
                     "gameplay_frames": gameplay_frames,
                     "detected_spells": detected_spells,
+                    "unresolved_cooldowns": tracker.count_unresolved_cooldowns(),
                     "events": [e.as_dict() for e in all_events],
                     "error": None if gameplay_frames > 0 else "No valid gameplay frames detected (check layout profile)",
                 },

@@ -232,3 +232,214 @@ def test_t0116_round10_real_frames_m6_1140_and_1200_spells_and_ults():
     assert by1140[("red", 0)].spell_name == "Sprint" and by1140[("red", 0)].remaining_cd_s == 47
     assert by1140[("red", 3)].spell_name in (None, "Retribution")  # abstains or right, never wrong!
     assert by1140[("red", 4)].spell_name in (None, "Flicker")
+
+
+def test_t0135_unread_countdown_fills_open_cast_in_memory_and_db_g2_g3_and_transition_conf():
+    """T-0135 (G2, G3, S4) + T-0118: later countdown fills open cast without duplicating, G3 keeps G2 spells, real conf."""
+    # G2: One cast at t=100, countdown unreadable for 0s, 1s, 2s, 5s, or 25s (past cutaway at 120..125) -> ALWAYS 1 row with ready=220!
+    for blind_s in (0, 1, 2, 5, 25):
+        tr = PlayerSpellTracker("blue", 0, spell_name="Flicker")
+        events = []
+        t = 90.0
+        while t < 160.0:
+            on = 100.0 <= t < 220.0
+            rem = int(np.ceil(220.0 - t)) if (on and t >= 100.0 + blind_s) else None
+            cut = 120.0 <= t < 125.0
+            events.extend(
+                tr.update(
+                    _r(on_cd=on, rem=rem, step=1.02 if (on and t < 102.0) else 2.5, sconf=0.90),
+                    scene="INTERMISSION" if cut else "IN_GAME",
+                    vod_time_s=t,
+                    game_clock_s=None if cut else float(int(t)),
+                )
+            )
+            t += 0.5
+        used = [e for e in events if e.event_type == "SPELL_USED"]
+        assert len(used) == 1, f"blind={blind_s}s emitted {len(used)} rows: {used}"
+        assert used[0].cooldown_source == "observed_edge"
+        assert used[0].estimated_ready_s is not None and abs(used[0].estimated_ready_s - 220.0) <= 2.0
+        assert used[0].confidence >= 0.50
+
+    # S4: Cast observed at 100%-dark (step_ratio ~ 1.01, brightness dropped to 40% of READY) with NO countdown
+    # must reflect the real ready-to-cooldown brightness drop (not 0.005)!
+    tr_dark = PlayerSpellTracker("blue", 0, spell_name="Flicker")
+    for t in (50.0, 51.0):
+        tr_dark.update(
+            SpellSlotReading("blue", 0, "Flicker", None, 0.92, False, 1.02, 140.0, None, 0.0, True, 0.6),
+            scene="IN_GAME",
+            vod_time_s=t,
+            game_clock_s=t,
+        )
+    dark_evs = []
+    for t in (52.0, 52.5):
+        dark_evs.extend(
+            tr_dark.update(
+                SpellSlotReading("blue", 0, "Flicker", None, 0.35, True, 1.01, 55.0, None, 0.0, True, 0.6),
+                scene="IN_GAME",
+                vod_time_s=t,
+                game_clock_s=float(int(t)),
+            )
+        )
+    assert len(dark_evs) == 1 and dark_evs[0].estimated_ready_s is None
+    assert dark_evs[0].confidence >= 0.70
+
+    # DB open-cast enrichment + G3 (same player + spell + clock in Game 1 vs Game 2 at vod +2000s -> 2 rows!).
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m_s135', 'm6_world')")
+    # Save open cast (ready=None) at clk=100, then overlapping window saves mid-CD (ready=220) -> DB updates to 1 row!
+    from draftvision.detectors.spells import SpellEvent
+
+    open_ev = SpellEvent(
+        "blue", None, None, "Flicker", "SPELL_USED", 100.0, 100.0, 100.0, 99.0, 101.0, None, None, "observed_edge", 0.75, hud_slot=0
+    )
+    mid_ev = SpellEvent(
+        "blue", None, None, "Flicker", "SPELL_USED", 126.0, 126.0, None, 95.0, 106.0, 94.0, 220.0, "back_projected_pyt_range", 0.92, hud_slot=0
+    )
+    g2_ev = SpellEvent(
+        "blue", None, None, "Flicker", "SPELL_USED", 2098.0, 98.0, 98.0, 97.0, 99.0, 120.0, 218.0, "observed_edge", 0.92, hud_slot=0
+    )
+    save_spell_events_to_db(conn, "m_s135", [open_ev])
+    save_spell_events_to_db(conn, "m_s135", [mid_ev])
+    rows_g1 = conn.execute("SELECT observed_cd_s, estimated_ready_s FROM vod_spell_events WHERE match_id='m_s135'").fetchall()
+    assert len(rows_g1) == 1 and tuple(rows_g1[0]) == (120.0, 220.0)
+    save_spell_events_to_db(conn, "m_s135", [g2_ev])
+    assert conn.execute("SELECT COUNT(*) FROM vod_spell_events WHERE match_id='m_s135'").fetchone()[0] == 2
+    conn.close()
+
+
+def test_t0135_g1_covered_card_recovers_on_darker_real_m6_frames_and_t0118_two_agreeing_and_unresolved():
+    """T-0135 (G1): darker M6 frame recovers in <=2s (0 stuck covered); T-0118: 2-agreeing countdowns, 109 kept, unresolved counted."""
+    # T-0118: Single noisy OCR countdown digit is NOT stored; 2 agreeing readings ARE stored; unresolved cooldown counted.
+    tr_two = PlayerSpellTracker("blue", 0, spell_name="Flicker")
+    for t in (10.0, 11.0):
+        tr_two.update(_r(on_cd=False), scene="IN_GAME", vod_time_s=t, game_clock_s=t)
+    # First two cast frames disagree wildly (47 vs 119) -> emits observed_edge with estimated_ready_s=None!
+    evs = []
+    evs.extend(tr_two.update(_r(on_cd=True, rem=47), scene="IN_GAME", vod_time_s=12.0, game_clock_s=12.0))
+    evs.extend(tr_two.update(_r(on_cd=True, rem=119), scene="IN_GAME", vod_time_s=13.0, game_clock_s=13.0))
+    assert len(evs) == 1 and evs[0].estimated_ready_s is None
+    # Next frame reads 118 at t=14.0 (agrees with 119 at t=13.0 -> ready=132.0!) -> fills open cast in place!
+    evs2 = tr_two.update(_r(on_cd=True, rem=118), scene="IN_GAME", vod_time_s=14.0, game_clock_s=14.0)
+    assert evs2 == []
+    assert evs[0].estimated_ready_s == 132.0 and evs[0].observed_cd_s == 120.0
+
+    # T-0118: Unresolved cooldown (unknown spell stays on cooldown >=2 frames) is counted!
+    tr_unres = PlayerSpellTracker("red", 1, spell_name=None)
+    for t in (20.0, 21.0, 22.0):
+        tr_unres.update(
+            SpellSlotReading("red", 1, None, None, 0.0, True, 2.2, 80.0, None, 0.0, False, 0.0),
+            scene="IN_GAME",
+            vod_time_s=t,
+            game_clock_s=t,
+        )
+    assert tr_unres.has_open_unresolved_cooldown is True
+
+    # T-0118: M6 1140s seeded red4 Flicker 109 MUST be kept (radial ~0.9167, previously discarded as 0.4167!).
+    if M6_1140.exists() and M6_1200.exists() and SPELLS_DIR.exists():
+        prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+        matcher = SpellTemplateMatcher(SPELLS_DIR)
+        rapid = RapidOCREngine()
+        st_seed = MatchSpellTracker(
+            prof,
+            matcher=matcher,
+            read_line_fn=rapid.read_line,
+            seeded_spells={("red", 4): "Flicker", ("red", 3): "Retribution"},
+        )
+        by_s = {(r.side, r.slot): r for r in st_seed.read_frame_slots(cv2.imread(str(M6_1140)))}
+        assert by_s[("red", 4)].remaining_cd_s == 109
+        assert by_s[("red", 4)].radial_remaining_frac is not None and by_s[("red", 4)].radial_remaining_frac >= 0.85
+        assert by_s[("red", 3)].remaining_cd_s == 19
+
+        # T-0135 (G1): M6 1200s (5s) -> darker real M6 770s (30s) must NOT leave any readable player stuck covered!
+        m6_770 = REPO_ROOT / "outputs" / "item_scan" / "m6_770s.png"
+        if m6_770.exists():
+            im1200 = cv2.imread(str(M6_1200))
+            im770 = cv2.imread(str(m6_770))
+            t_g1 = MatchSpellTracker(prof, matcher=matcher)
+            occ = []
+            for k in range(40):
+                im = im1200 if k < 10 else im770
+                rd, _ = t_g1.process_frame(im, scene="IN_GAME", vod_time_s=k * 0.5, game_clock_s=float(300 + k // 2))
+                occ.append(sum(r.occluded for r in rd))
+            assert occ[15:] == [0] * len(occ[15:]), f"Readable player stayed covered: {occ[10:]}"
+
+
+def test_t0135_cli_e2e_single_cast_with_unreadable_clock_and_overlapping_reruns_stays_one_row(tmp_path):
+    """T-0135 (cli_e2e): real analyze-spells CLI on 2fps clip with unreadable clock + rerun + overlap stores 1 row."""
+    if not (M6_1200.exists() and SPELLS_DIR.exists()):
+        return
+    import contextlib
+    import io
+    import json
+    import math
+    import subprocess
+    from PIL import Image, ImageDraw, ImageFont
+    import draftvision.cli as dv_cli
+    from draftvision.detectors import spells as sp_mod
+
+    prof_path = REPO_ROOT / "profiles" / "m6_world.yaml"
+    pr = load_profile(prof_path)
+    base = cv2.imread(str(M6_1200))
+    boxes = sp_mod.get_player_strip_boxes(pr, 1920, 1080)
+    x1, y1, x2, y2 = boxes["blue_spell_icons"][0]
+    cx = pr.get("top_bar", "game_clock").to_pixels(1920, 1080)
+    # Replace red4 (already on CD) with ready red2 so only blue0 Flicker casts.
+    a, c = boxes["red_spell_icons"][4], boxes["red_spell_icons"][2]
+    base[a[1]:a[3], a[0]:a[2]] = base[c[1]:c[3], c[0]:c[2]]
+
+    font_path = "/System/Library/Fonts/Supplemental/Arial.ttf"
+    font_clk = ImageFont.truetype(font_path, 28) if Path(font_path).exists() else ImageFont.load_default()
+    font_cd = ImageFont.truetype(font_path, 15) if Path(font_path).exists() else ImageFont.load_default()
+
+    def _draw(im, box, txt, fnt):
+        pil = Image.fromarray(im[:, :, ::-1].copy())
+        ImageDraw.Draw(pil).text(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), txt, font=fnt, fill=(255, 255, 255), anchor="mm")
+        return np.array(pil)[:, :, ::-1].copy()
+
+    mp4 = tmp_path / "clip.mp4"
+    proc = subprocess.Popen(
+        [
+            "ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", "1920x1080", "-r", "2", "-i", "-", "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", str(mp4),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    for i in range(56):
+        v = i / 2.0
+        im = base.copy()
+        im[cx[1]:cx[3], cx[0]:cx[2]] = 30
+        if v != 12.0:
+            g = int(850 + v)
+            im = _draw(im, cx, f"{g // 60:02d}:{g % 60:02d}", font_clk)
+        if v >= 4.0:
+            rem = 120.0 - (v - 4.0)
+            ic = im[y1:y2, x1:x2].astype(np.float32)
+            ic[(sp_mod._CCW_ANGLE < rem / 120.0 * 2 * np.pi) & (sp_mod._RR_GRID <= 15.5)] *= 0.35
+            im[y1:y2, x1:x2] = ic.astype(np.uint8)
+            im = _draw(im, (x1, y1, x2, y2), str(math.ceil(rem)), font_cd)
+        proc.stdin.write(im.tobytes())
+    proc.stdin.close()
+    assert proc.wait() == 0
+
+    db_file = tmp_path / "e2e.db"
+    for start, dur in ((0, 28), (0, 28), (14, 14)):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = dv_cli.main([
+                "analyze-spells", "--vod", str(mp4), "--profile", str(prof_path),
+                "--spells-dir", str(SPELLS_DIR), "--start", str(start), "--duration", str(dur),
+                "--db", str(db_file), "--match-id", "m_e2e",
+            ])
+        assert rc == 0
+        payload = json.loads(buf.getvalue())
+        assert "unresolved_cooldowns" in payload
+
+    conn = open_db(db_file)
+    rows = conn.execute(
+        "SELECT spell_name, observed_cd_s, estimated_ready_s, cooldown_source, confidence FROM vod_spell_events WHERE match_id='m_e2e'"
+    ).fetchall()
+    conn.close()
+    assert len(rows) == 1
+    assert rows[0][0] == "Flicker"
+    assert rows[0][2] is not None and abs(float(rows[0][2]) - 974.0) <= 2.0
+    assert float(rows[0][4]) >= 0.70

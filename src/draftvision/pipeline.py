@@ -98,6 +98,7 @@ class MatchAnalysisSummary:
     draftpicks_game_key: Optional[str]
     qa_out: Optional[str]
     elapsed_s: float
+    unresolved_cooldowns: int = 0
     error: Optional[str] = None
 
     def as_dict(self) -> Dict:
@@ -745,5 +746,6 @@ def analyze_match(
         draftpicks_game_key=dp_game_key,
         qa_out=qa_written,
         elapsed_s=round(time.perf_counter() - t0, 2),
+        unresolved_cooldowns=spell_tracker.count_unresolved_cooldowns() if spell_tracker is not None else 0,
         error=None,
     )
