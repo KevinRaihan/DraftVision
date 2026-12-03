@@ -1,0 +1,32 @@
+{
+  "match_segment": "M6 Game 5, VOD 700s-790s (game clock 05:55-07:22)",
+  "source": "hand-labelled from ~/.claude/draft-audit/r15-live/m6_all.png scoreboard strips; event counts cross-checked against TRUTH in ~/.claude/draft-audit/score_clips.py",
+  "notes": "Event times lie inside a 6s scoreboard strip window and are stored as the window midpoint, so a correct detector reading is always within the 4s tolerance. The blue Turtle reads 1 on the first strip at 05:55, a take before the clip starts, so only its rise to 2 between 07:13 and 07:19 is an event in this clip.",
+  "covered_event_types": ["KILL", "TURTLE_TAKEN", "LORD_TAKEN", "TURRET_DESTROYED"],
+  "events": [
+    {"event_type": "KILL", "side": "red", "game_clock_s": 370},
+    {"event_type": "KILL", "side": "blue", "game_clock_s": 400},
+    {"event_type": "KILL", "side": "blue", "game_clock_s": 400},
+    {"event_type": "TURRET_DESTROYED", "side": "red", "game_clock_s": 400},
+    {"event_type": "KILL", "side": "blue", "game_clock_s": 406},
+    {"event_type": "TURRET_DESTROYED", "side": "red", "game_clock_s": 406},
+    {"event_type": "KILL", "side": "blue", "game_clock_s": 436},
+    {"event_type": "TURTLE_TAKEN", "side": "blue", "game_clock_s": 436}
+  ],
+  "hud_snapshots": [
+    {"game_clock_s": 361, "blue_kills": 3, "red_kills": 5, "blue_gold": 15600, "red_gold": 17600, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 367, "blue_kills": 3, "red_kills": 5, "blue_gold": 16000, "red_gold": 17900, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 373, "blue_kills": 3, "red_kills": 6, "blue_gold": 16300, "red_gold": 18600, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 379, "blue_kills": 3, "red_kills": 6, "blue_gold": 16400, "red_gold": 19000, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 385, "blue_kills": 3, "red_kills": 6, "blue_gold": 16500, "red_gold": 19200, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 391, "blue_kills": 3, "red_kills": 6, "blue_gold": 16700, "red_gold": 19300, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 397, "blue_kills": 3, "red_kills": 6, "blue_gold": 17000, "red_gold": 19800, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 403, "blue_kills": 5, "red_kills": 6, "blue_gold": 18100, "red_gold": 20300, "blue_turrets": 0, "red_turrets": 1, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 409, "blue_kills": 6, "red_kills": 6, "blue_gold": 18600, "red_gold": 20600, "blue_turrets": 0, "red_turrets": 2, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 415, "blue_kills": 6, "red_kills": 6, "blue_gold": 19000, "red_gold": 20800, "blue_turrets": 0, "red_turrets": 2, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 421, "blue_kills": 6, "red_kills": 6, "blue_gold": 19100, "red_gold": 21000, "blue_turrets": 0, "red_turrets": 2, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 427, "blue_kills": 6, "red_kills": 6, "blue_gold": 19400, "red_gold": 21200, "blue_turrets": 0, "red_turrets": 2, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 433, "blue_kills": 6, "red_kills": 6, "blue_gold": 19600, "red_gold": 21300, "blue_turrets": 0, "red_turrets": 2, "blue_turtles": 1, "red_turtles": 1},
+    {"game_clock_s": 439, "blue_kills": 7, "red_kills": 6, "blue_gold": 20600, "red_gold": 21400, "blue_turrets": 0, "red_turrets": 2, "blue_turtles": 2, "red_turtles": 1}
+  ]
+}

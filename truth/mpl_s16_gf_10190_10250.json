@@ -1,0 +1,22 @@
+{
+  "match_segment": "MPL ID S16 grand final Game 1, VOD 10190s-10250s (game clock 01:13-02:07)",
+  "source": "hand-labelled from ~/.claude/draft-audit/r15-live/gf_all.png scoreboard strips; event counts cross-checked against TRUTH in ~/.claude/draft-audit/score_clips.py",
+  "notes": "Event times lie inside a 6s scoreboard strip window and are stored as the window midpoint. All objective counters read 0 on every strip.",
+  "covered_event_types": ["KILL", "TURTLE_TAKEN", "LORD_TAKEN", "TURRET_DESTROYED"],
+  "events": [
+    {"event_type": "KILL", "side": "blue", "game_clock_s": 76},
+    {"event_type": "KILL", "side": "red", "game_clock_s": 112}
+  ],
+  "hud_snapshots": [
+    {"game_clock_s": 73, "blue_kills": 0, "red_kills": 0, "blue_gold": 3000, "red_gold": 3200, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 79, "blue_kills": 1, "red_kills": 0, "blue_gold": 3500, "red_gold": 3400, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 85, "blue_kills": 1, "red_kills": 0, "blue_gold": 3800, "red_gold": 3700, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 91, "blue_kills": 1, "red_kills": 0, "blue_gold": 3900, "red_gold": 3900, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 97, "blue_kills": 1, "red_kills": 0, "blue_gold": 4400, "red_gold": 4000, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 103, "blue_kills": 1, "red_kills": 0, "blue_gold": 4700, "red_gold": 4500, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 109, "blue_kills": 1, "red_kills": 0, "blue_gold": 4800, "red_gold": 4800, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 115, "blue_kills": 1, "red_kills": 1, "blue_gold": 5000, "red_gold": 5100, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 121, "blue_kills": 1, "red_kills": 1, "blue_gold": 5200, "red_gold": 5200, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 127, "blue_kills": 1, "red_kills": 1, "blue_gold": 5400, "red_gold": 5500, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0}
+  ]
+}

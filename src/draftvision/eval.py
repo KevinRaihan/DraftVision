@@ -31,6 +31,8 @@ class EvalReport:
     hud_turrets_exact_rate: Optional[float]
     hud_gold_within_3pct_rate: Optional[float]
     hud_gold_mae: Optional[float]
+    hud_snapshots_read: Optional[int]
+    hud_snapshots_total: Optional[int]
     event_metrics: Dict[str, EventMetrics]
     overall_precision: Optional[float]
     overall_recall: Optional[float]
@@ -44,6 +46,8 @@ class EvalReport:
             "hud_turrets_exact_rate": self.hud_turrets_exact_rate,
             "hud_gold_within_3pct_rate": self.hud_gold_within_3pct_rate,
             "hud_gold_mae": self.hud_gold_mae,
+            "hud_snapshots_read": self.hud_snapshots_read,
+            "hud_snapshots_total": self.hud_snapshots_total,
             "event_metrics": {k: asdict(v) for k, v in self.event_metrics.items()},
             "overall_precision": self.overall_precision,
             "overall_recall": self.overall_recall,
@@ -69,7 +73,7 @@ def _match_events_1to1(
     *,
     time_tolerance_s: float = 4.0,
 ) -> Tuple[int, int, int, Optional[float]]:
-    """Greedy closest-in-time 1-to-1 event matcher requiring matching side/label."""
+    """Greedy closest-in-time 1-to-1 event matcher requiring matching side/label/slot/hero."""
     used_pred: set[int] = set()
     errs: List[float] = []
 
@@ -77,6 +81,8 @@ def _match_events_1to1(
         g_t = g.get("game_clock_s")
         g_side = g.get("side")
         g_label = g.get("label")
+        g_slot = g.get("slot")
+        g_hero = g.get("hero")
         best_idx: Optional[int] = None
         best_err = float("inf")
         for idx, p in enumerate(pred_items):
@@ -85,6 +91,10 @@ def _match_events_1to1(
             if g_side is not None and p.get("side") != g_side:
                 continue
             if g_label is not None and (p.get("label") or "").lower() != str(g_label).lower():
+                continue
+            if g_slot is not None and p.get("slot") != g_slot:
+                continue
+            if g_hero is not None and (p.get("hero") or "").lower() != str(g_hero).lower():
                 continue
             p_t = p.get("game_clock_s")
             if g_t is not None and p_t is not None:
@@ -146,24 +156,40 @@ def evaluate_match_against_gt(
     turrets_checks: List[bool] = []
     gold_ok: List[bool] = []
     gold_errs: List[float] = []
+    snapshots_read = 0
+    snapshots_total = 0
 
     for snap in gt.get("hud_snapshots") or ():
         target_clk = float(snap["game_clock_s"])
-        if not hud_rows:
+        snapshots_total += 1
+        row = None
+        if hud_rows:
+            nearest = min(hud_rows, key=lambda r: abs(float(r["game_clock_s"]) - target_clk))
+            if abs(float(nearest["game_clock_s"]) - target_clk) <= hud_clock_tolerance_s:
+                row = nearest
+        if row is None:
+            # A scoreboard moment the reader never captured counts as missed, not skipped (T-0129).
+            for col in ("blue_kills", "red_kills"):
+                if col in snap and snap[col] is not None:
+                    kills_checks.append(False)
+            for col in ("blue_turrets", "red_turrets"):
+                if col in snap and snap[col] is not None:
+                    turrets_checks.append(False)
+            for col in ("blue_gold", "red_gold"):
+                if col in snap and snap[col] is not None:
+                    gold_ok.append(False)
             continue
-        nearest = min(hud_rows, key=lambda r: abs(float(r["game_clock_s"]) - target_clk))
-        if abs(float(nearest["game_clock_s"]) - target_clk) > hud_clock_tolerance_s:
-            continue
+        snapshots_read += 1
         for col in ("blue_kills", "red_kills"):
             if col in snap and snap[col] is not None:
-                kills_checks.append(nearest[col] == int(snap[col]))
+                kills_checks.append(row[col] == int(snap[col]))
         for col in ("blue_turrets", "red_turrets"):
             if col in snap and snap[col] is not None:
-                turrets_checks.append(nearest[col] == int(snap[col]))
+                turrets_checks.append(row[col] == int(snap[col]))
         for col in ("blue_gold", "red_gold"):
-            if col in snap and snap[col] is not None and nearest[col] is not None:
+            if col in snap and snap[col] is not None and row[col] is not None:
                 gt_g = float(snap[col])
-                err = abs(float(nearest[col]) - gt_g)
+                err = abs(float(row[col]) - gt_g)
                 gold_errs.append(err)
                 gold_ok.append((err / max(1.0, gt_g)) <= 0.03)
             elif col in snap and snap[col] is not None:
@@ -174,28 +200,59 @@ def evaluate_match_against_gt(
     gold_rate = round(sum(gold_ok) / len(gold_ok), 4) if gold_ok else None
     gold_mae = round(sum(gold_errs) / len(gold_errs), 1) if gold_errs else None
 
-    # 3. Discrete events across vod_events, vod_spell_events, and vod_item_purchases
+    # 3. Discrete events across vod_events, vod_spell_events, and vod_item_purchases.
+    # Draft rows live in vod_events but are scored by the draft section, not as events (T-0129).
     pred_by_type: Dict[str, List[Dict]] = {}
-    for r in conn.execute("SELECT event_type, side, game_clock_s, actor_hero FROM vod_events WHERE match_id = ?", (match_id,)):
+    for r in conn.execute(
+        "SELECT event_type, side, game_clock_s, actor_hero, actor_slot FROM vod_events "
+        "WHERE match_id = ? AND event_type NOT IN ('DRAFT_PICK', 'DRAFT_BAN')",
+        (match_id,),
+    ):
         pred_by_type.setdefault(r["event_type"], []).append(
-            {"side": r["side"], "game_clock_s": r["game_clock_s"], "label": r["actor_hero"]}
+            {"side": r["side"], "game_clock_s": r["game_clock_s"], "label": r["actor_hero"], "slot": r["actor_slot"]}
         )
-    for r in conn.execute("SELECT event_type, side, game_clock_s, t_cast_s, spell_name FROM vod_spell_events WHERE match_id = ?", (match_id,)):
+    for r in conn.execute(
+        "SELECT event_type, side, game_clock_s, t_cast_s, spell_name, COALESCE(hud_slot, slot) AS eff_slot, hero "
+        "FROM vod_spell_events WHERE match_id = ?",
+        (match_id,),
+    ):
         t_val = r["t_cast_s"] if r["t_cast_s"] is not None else r["game_clock_s"]
         pred_by_type.setdefault(r["event_type"], []).append(
-            {"side": r["side"], "game_clock_s": t_val, "label": r["spell_name"]}
+            {
+                "side": r["side"],
+                "game_clock_s": t_val,
+                "label": r["spell_name"],
+                "slot": r["eff_slot"],
+                "hero": r["hero"],
+            }
         )
-    for r in conn.execute("SELECT action, side, game_clock_s, item_name FROM vod_item_purchases WHERE match_id = ?", (match_id,)):
+    for r in conn.execute(
+        "SELECT action, side, game_clock_s, item_name, COALESCE(hud_slot, slot) AS eff_slot, hero "
+        "FROM vod_item_purchases WHERE match_id = ?",
+        (match_id,),
+    ):
         ev_type = {"bought": "ITEM_BOUGHT", "upgraded": "ITEM_UPGRADED", "sold": "ITEM_SOLD"}[r["action"]]
         pred_by_type.setdefault(ev_type, []).append(
-            {"side": r["side"], "game_clock_s": r["game_clock_s"], "label": r["item_name"]}
+            {
+                "side": r["side"],
+                "game_clock_s": r["game_clock_s"],
+                "label": r["item_name"],
+                "slot": r["eff_slot"],
+                "hero": r["hero"],
+            }
         )
 
     gt_by_type: Dict[str, List[Dict]] = {}
     for item in gt.get("events") or ():
         gt_by_type.setdefault(str(item["event_type"]), []).append(item)
 
-    all_types = sorted(set(gt_by_type.keys()))
+    # The truth file declares which event types it covers fully. Within coverage, a stored row
+    # with no truth counterpart is an invention; outside coverage the evaluator stays silent.
+    # A file without the declaration covers every type it or the database shows (T-0129).
+    covered_arg = gt.get("covered_event_types")
+    seen_types = set(gt_by_type.keys()) | set(pred_by_type.keys())
+    covered = set(covered_arg) if covered_arg is not None else seen_types
+    all_types = sorted((seen_types & covered) | set(gt_by_type.keys()) | covered)
     metrics: Dict[str, EventMetrics] = {}
     tot_tp = tot_fp = tot_fn = 0
     for ev_type in all_types:
@@ -227,6 +284,8 @@ def evaluate_match_against_gt(
         hud_turrets_exact_rate=turrets_rate,
         hud_gold_within_3pct_rate=gold_rate,
         hud_gold_mae=gold_mae,
+        hud_snapshots_read=snapshots_read,
+        hud_snapshots_total=snapshots_total,
         event_metrics=metrics,
         overall_precision=o_prec,
         overall_recall=o_rec,

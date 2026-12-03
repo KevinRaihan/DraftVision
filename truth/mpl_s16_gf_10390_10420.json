@@ -1,0 +1,17 @@
+{
+  "match_segment": "MPL ID S16 grand final Game 1, VOD 10390s-10420s (game clock 04:33-04:58)",
+  "source": "hand-labelled from ~/.claude/draft-audit/r15-live/gf_all.png scoreboard strips; event counts cross-checked against TRUTH in ~/.claude/draft-audit/score_clips.py",
+  "notes": "Event times lie inside a 5s scoreboard strip window and are stored as the window midpoint. All objective counters read 0 on every strip.",
+  "covered_event_types": ["KILL", "TURTLE_TAKEN", "LORD_TAKEN", "TURRET_DESTROYED"],
+  "events": [
+    {"event_type": "KILL", "side": "red", "game_clock_s": 295.5}
+  ],
+  "hud_snapshots": [
+    {"game_clock_s": 273, "blue_kills": 4, "red_kills": 4, "blue_gold": 12100, "red_gold": 12100, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 278, "blue_kills": 4, "red_kills": 4, "blue_gold": 12400, "red_gold": 12500, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 283, "blue_kills": 4, "red_kills": 4, "blue_gold": 12600, "red_gold": 12800, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 288, "blue_kills": 4, "red_kills": 4, "blue_gold": 12900, "red_gold": 12900, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 293, "blue_kills": 4, "red_kills": 4, "blue_gold": 13100, "red_gold": 13000, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0},
+    {"game_clock_s": 298, "blue_kills": 4, "red_kills": 5, "blue_gold": 13200, "red_gold": 13600, "blue_turrets": 0, "red_turrets": 0, "blue_turtles": 0, "red_turtles": 0}
+  ]
+}

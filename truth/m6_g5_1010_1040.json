@@ -1,0 +1,18 @@
+{
+  "match_segment": "M6 Game 5, VOD 1010s-1040s (game clock 11:05-11:32)",
+  "source": "hand-labelled from ~/.claude/draft-audit/r15-live/m6_all.png scoreboard strips; event counts cross-checked against TRUTH in ~/.claude/draft-audit/score_clips.py",
+  "notes": "Event times lie inside a 5s scoreboard strip window and are stored as the window midpoint. Turtles and the red Lord are constant across the clip, so they appear in the snapshots but not as events.",
+  "covered_event_types": ["KILL", "TURTLE_TAKEN", "LORD_TAKEN", "TURRET_DESTROYED"],
+  "events": [
+    {"event_type": "TURRET_DESTROYED", "side": "red", "game_clock_s": 667.5},
+    {"event_type": "TURRET_DESTROYED", "side": "red", "game_clock_s": 672.5}
+  ],
+  "hud_snapshots": [
+    {"game_clock_s": 665, "blue_kills": 12, "red_kills": 10, "blue_gold": 31400, "red_gold": 33300, "blue_turrets": 1, "red_turrets": 3, "blue_turtles": 2, "red_turtles": 1, "red_lord": 1},
+    {"game_clock_s": 670, "blue_kills": 12, "red_kills": 10, "blue_gold": 31500, "red_gold": 33900, "blue_turrets": 1, "red_turrets": 4, "blue_turtles": 2, "red_turtles": 1, "red_lord": 1},
+    {"game_clock_s": 675, "blue_kills": 12, "red_kills": 10, "blue_gold": 31900, "red_gold": 34300, "blue_turrets": 1, "red_turrets": 5, "blue_turtles": 2, "red_turtles": 1, "red_lord": 1},
+    {"game_clock_s": 680, "blue_kills": 12, "red_kills": 10, "blue_gold": 32200, "red_gold": 34400, "blue_turrets": 1, "red_turrets": 5, "blue_turtles": 2, "red_turtles": 1, "red_lord": 1},
+    {"game_clock_s": 685, "blue_kills": 12, "red_kills": 10, "blue_gold": 32400, "red_gold": 34600, "blue_turrets": 1, "red_turrets": 5, "blue_turtles": 2, "red_turtles": 1, "red_lord": 1},
+    {"game_clock_s": 690, "blue_kills": 12, "red_kills": 10, "blue_gold": 32600, "red_gold": 34800, "blue_turrets": 1, "red_turrets": 5, "blue_turtles": 2, "red_turtles": 1, "red_lord": 1}
+  ]
+}
