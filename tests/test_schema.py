@@ -1,8 +1,9 @@
 import sqlite3
 import pytest
 
+from draftvision.events import VodEvent, save_events_to_db
 from draftvision.ocr.draft import HeroResolver
-from draftvision.schema import TABLE_NAMES, draft_fingerprints, open_db
+from draftvision.schema import SCHEMA_USER_VERSION, TABLE_NAMES, SchemaVersionError, draft_fingerprints, open_db
 
 
 def test_open_db_creates_all_eight_tables_and_enforces_adr0007_checks():
@@ -69,36 +70,33 @@ def test_open_db_creates_all_eight_tables_and_enforces_adr0007_checks():
             """
         )
 
-    # vod_spell_events: ULT_USED requires spell_name NULL; SPELL_USED requires canonical spell and min<=max.
+    # vod_spell_events: ULT_USED requires spell_name NULL; SPELL_USED/SPELL_READY reject spell_name NULL.
     conn.execute(
         """
-        INSERT INTO vod_spell_events (match_id, side, slot, spell_name, event_type, vod_time_s, cooldown_source)
-        VALUES ('m6_g5', 'blue', 0, NULL, 'ULT_USED', 120.0, 'ult_pip')
+        INSERT INTO vod_spell_events (match_id, side, slot, spell_name, event_type, vod_time_s, cooldown_source, dedup_key)
+        VALUES ('m6_g5', 'blue', 0, NULL, 'ULT_USED', 120.0, 'ult_pip', 'ult:blue:0:120')
         """
     )
     conn.execute(
         """
         INSERT INTO vod_spell_events (
-            match_id, side, slot, spell_name, event_type, vod_time_s,
-            t_cast_min_s, t_cast_max_s, cooldown_source
-        ) VALUES ('m6_g5', 'blue', 0, 'Flicker', 'SPELL_USED', 125.0, 100.0, 120.0, 'back_projected_pyt_range')
+            match_id, side, slot, spell_name, event_type, vod_time_s, game_clock_s,
+            t_cast_min_s, t_cast_max_s, cooldown_source, dedup_key
+        ) VALUES ('m6_g5', 'blue', 0, 'Flicker', 'SPELL_USED', 125.0, 125.0, 100.0, 120.0, 'back_projected_pyt_range', 'sp:blue:0:125')
         """
     )
-    with pytest.raises(sqlite3.IntegrityError):
-        conn.execute(
-            """
-            INSERT INTO vod_spell_events (
-                match_id, side, slot, spell_name, event_type, vod_time_s, t_cast_min_s, t_cast_max_s
-            ) VALUES ('m6_g5', 'blue', 0, 'Flicker', 'SPELL_USED', 125.0, 130.0, 120.0)
-            """
-        )
-    with pytest.raises(sqlite3.IntegrityError):
-        conn.execute(
-            """
-            INSERT INTO vod_spell_events (match_id, side, slot, spell_name, event_type, vod_time_s)
-            VALUES ('m6_g5', 'blue', 0, 'FakeSpell', 'SPELL_USED', 125.0)
-            """
-        )
+    for sql in (
+        "INSERT INTO vod_spell_events (match_id, side, slot, spell_name, event_type, vod_time_s, dedup_key) VALUES ('m6_g5', 'blue', 0, NULL, 'SPELL_USED', 126.0, 'bad:null_spell')",
+        "INSERT INTO vod_spell_events (match_id, side, slot, spell_name, event_type, vod_time_s, dedup_key) VALUES ('m6_g5', 'blue', 0, NULL, 'SPELL_READY', 127.0, 'bad:null_ready')",
+        "INSERT INTO vod_spell_events (match_id, side, slot, spell_name, event_type, vod_time_s, game_clock_s, t_cast_s, t_cast_min_s, t_cast_max_s, cooldown_source, confidence, dedup_key) VALUES ('m6_g5', 'blue', 0, 'Flicker', 'SPELL_USED', 130.0, 130.0, 110.0, 100.0, 120.0, 'back_projected_pyt_range', 0.9, 'bad:bp_exact')",
+        "INSERT INTO vod_spell_events (match_id, side, slot, spell_name, event_type, vod_time_s, game_clock_s, t_cast_s, t_cast_min_s, t_cast_max_s, cooldown_source, confidence, dedup_key) VALUES ('m6_g5', 'blue', 0, 'Flicker', 'SPELL_USED', 130.0, 130.0, 110.0, 109.0, 110.0, 'observed_edge', NULL, 'bad:no_conf')",
+        "INSERT INTO vod_spell_events (match_id, side, slot, spell_name, event_type, vod_time_s, game_clock_s, t_cast_s, t_cast_min_s, t_cast_max_s, cooldown_source, confidence, dedup_key) VALUES ('m6_g5', 'blue', 0, 'Flicker', 'SPELL_USED', 130.0, 130.0, 125.0, 100.0, 120.0, 'observed_edge', 0.9, 'bad:out_of_bracket')",
+        "INSERT INTO vod_spell_events (match_id, side, slot, spell_name, event_type, vod_time_s, t_cast_min_s, t_cast_max_s, dedup_key) VALUES ('m6_g5', 'blue', 0, 'Flicker', 'SPELL_USED', 125.0, 130.0, 120.0, 'bad:inverted')",
+        "INSERT INTO vod_spell_events (match_id, side, slot, spell_name, event_type, vod_time_s, dedup_key) VALUES ('m6_g5', 'blue', 0, 'FakeSpell', 'SPELL_USED', 125.0, 'bad:fake')",
+        "INSERT INTO vod_events (match_id, event_type, vod_time_s, dedup_key) VALUES ('m6_g5', 'FIRST_BLOOD', 90.0, NULL)",
+    ):
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(sql)
 
     # Minimap visibility rules: fog_last_seen requires last_seen_clock_s; unknown/dead forbids x/y.
     conn.execute(
@@ -171,3 +169,31 @@ def test_draft_fingerprints_canonical_side_agnostic_and_duplicate_rejection():
     # Ban colliding with a pick drops fp_full while keeping valid fp_picks.
     bad_ban = draft_fingerprints(blue, red, ["Fanny"] + blue_bans[1:], red_bans, resolver=resolver)
     assert bad_ban.fp_picks == fp1.fp_picks and bad_ban.fp_full is None
+
+
+def test_open_db_refuses_legacy_schema_and_save_events_raises_on_check_error(tmp_path):
+    legacy_db = tmp_path / "legacy_v01.db"
+    raw = sqlite3.connect(str(legacy_db))
+    raw.execute("CREATE TABLE vod_matches (match_id TEXT PRIMARY KEY)")
+    raw.commit()
+    raw.close()
+
+    with pytest.raises(SchemaVersionError, match="user_version=0"):
+        open_db(legacy_db)
+
+    fresh_db = tmp_path / "fresh.db"
+    conn = open_db(fresh_db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_USER_VERSION
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m1', 'm6_world')")
+    # CHECK violation in save_events_to_db must RAISE, never silently drop via INSERT OR IGNORE.
+    bad_event = VodEvent(
+        event_type="NOT_A_REAL_EVENT",
+        game_clock_s=10.0,
+        vod_time_s=10.0,
+        side="blue",
+        confidence=0.9,
+        dedup_key="bad:1",
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        save_events_to_db(conn, "m1", [bad_event])
+    conn.close()

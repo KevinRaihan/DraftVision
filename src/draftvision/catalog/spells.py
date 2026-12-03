@@ -19,7 +19,7 @@ PYT_BASE_CDR = 0.12
 PYT_PER_KA_CDR = 0.01
 PYT_MAX_CDR = 0.20
 
-VALID_PYT_MODES = ("scaling", "flat_15")
+VALID_PYT_MODES = ("scaling", "flat_15", "unknown")
 
 
 @dataclass(frozen=True)
@@ -66,9 +66,12 @@ class CastWindow:
 
 
 def pyt_cdr(kills_and_assists: int = 0, *, pyt_mode: str = "scaling") -> float:
-    """Pull Yourself Together spell CDR under either post-1.9.32 scaling or pre-1.9.32 flat 15%."""
-    if pyt_mode not in VALID_PYT_MODES:
-        raise ValueError(f"Invalid pyt_mode {pyt_mode!r}; expected one of {VALID_PYT_MODES}")
+    """Pull Yourself Together spell CDR under either post-1.9.32 scaling or pre-1.9.32 flat 15%.
+
+    `kills_and_assists` is the player's K+A count at cast time.
+    """
+    if pyt_mode not in ("scaling", "flat_15"):
+        raise ValueError(f"Invalid pyt_mode {pyt_mode!r}; expected 'scaling' or 'flat_15'")
     if pyt_mode == "flat_15":
         return PYT_FLAT_CDR
     ka = max(0, int(kills_and_assists))
@@ -80,7 +83,10 @@ def _pyt_cdr_bounds(
     kills_and_assists: Optional[int],
     pyt_mode: str,
 ) -> Tuple[float, float]:
-    """Return `(cdr_min, cdr_max)` covering emblem uncertainty."""
+    """Return `(cdr_min, cdr_max)` covering emblem and patch-rule uncertainty.
+
+    `kills_and_assists` is defined at cast time (MLBB snapshots PYT CDR on cast).
+    """
     if pyt_mode not in VALID_PYT_MODES:
         raise ValueError(f"Invalid pyt_mode {pyt_mode!r}; expected one of {VALID_PYT_MODES}")
     if has_pyt is False:
@@ -88,10 +94,16 @@ def _pyt_cdr_bounds(
     if has_pyt is True:
         if pyt_mode == "flat_15":
             return (PYT_FLAT_CDR, PYT_FLAT_CDR)
+        if pyt_mode == "scaling":
+            if kills_and_assists is None:
+                return (PYT_BASE_CDR, PYT_MAX_CDR)
+            exact = pyt_cdr(kills_and_assists, pyt_mode="scaling")
+            return (exact, exact)
+        # pyt_mode == "unknown": cover both pre-1.9.32 flat 15% and post-1.9.32 scaling.
         if kills_and_assists is None:
-            return (PYT_BASE_CDR, PYT_MAX_CDR)
-        exact = pyt_cdr(kills_and_assists, pyt_mode=pyt_mode)
-        return (exact, exact)
+            return (min(PYT_BASE_CDR, PYT_FLAT_CDR), max(PYT_MAX_CDR, PYT_FLAT_CDR))
+        sc = pyt_cdr(kills_and_assists, pyt_mode="scaling")
+        return (min(sc, PYT_FLAT_CDR), max(sc, PYT_FLAT_CDR))
     # Emblem unobserved: bracket from 0% CDR up to the maximum possible PYT CDR.
     max_cdr = PYT_FLAT_CDR if pyt_mode == "flat_15" else PYT_MAX_CDR
     return (0.0, max_cdr)
@@ -158,28 +170,45 @@ def back_project_cast_window(
     observed_edge: bool = False,
     has_pyt: Optional[bool] = None,
     kills_and_assists: Optional[int] = None,
-    pyt_mode: str = "scaling",
+    pyt_mode: str = "unknown",
     killed_target: Optional[bool] = None,
     channel_canceled: Optional[bool] = None,
+    resolution_s: float = 1.0,
 ) -> CastWindow:
     """
     Reconstruct cast timing and ready timestamp from an observed countdown (ADR-0007).
 
     Only a live `observed_edge=True` (READY -> ON_COOLDOWN) produces an exact `t_cast_s`.
-    Mid-countdown observations keep `t_cast_s=None` and return `[t_cast_min_s, t_cast_max_s]`
-    accounting for PYT CDR, Execute kill reduction, and Arrival cancel refund. If even
-    the shortest possible cooldown implies casting before t=0, returns `None` bounds with
-    `impossible_cast=True` rather than clamping to `0.0`.
+    Mid-countdown observations keep `t_cast_s=None` and widen `[t_cast_min_s, t_cast_max_s]`
+    by `resolution_s` on both ends to account for whole-second HUD quantization, clamping
+    to `[0.0, t_obs_s]`. `kills_and_assists` is the player's K+A count at cast time.
+    Default `pyt_mode="unknown"` brackets both pre-1.9.32 flat 15% and post-1.9.32 scaling.
+    If the implied cast lies strictly before `0.0` or strictly after `t_obs_s` (or
+    `remaining_s < 0`), returns `None` bounds with `impossible_cast=True`.
     """
+    if resolution_s < 0.0:
+        raise ValueError(f"resolution_s must be >= 0, got {resolution_s}")
     spec = SPELLS_BY_NAME[spell_name]
     ready_s = round(t_obs_s + remaining_s, 2)
 
+    if remaining_s < 0.0:
+        return CastWindow(
+            spell_name=spell_name,
+            t_cast_s=None,
+            t_cast_min_s=None,
+            t_cast_max_s=None,
+            estimated_ready_s=max(0.0, ready_s),
+            cooldown_source="impossible_countdown",
+            impossible_cast=True,
+        )
+
     if observed_edge:
         t_exact = round(t_obs_s, 2)
+        t_min = round(max(0.0, t_obs_s - resolution_s), 2)
         return CastWindow(
             spell_name=spell_name,
             t_cast_s=t_exact,
-            t_cast_min_s=t_exact,
+            t_cast_min_s=t_min,
             t_cast_max_s=t_exact,
             estimated_ready_s=ready_s,
             cooldown_source="observed_edge",
@@ -195,10 +224,10 @@ def back_project_cast_window(
         channel_canceled=channel_canceled,
     )
 
-    raw_min = round(ready_s - cd_max, 2)
-    raw_max = round(ready_s - cd_min, 2)
+    raw_min = round(ready_s - cd_max - resolution_s, 2)
+    raw_max = round(ready_s - cd_min + resolution_s, 2)
 
-    if raw_max < 0.0:
+    if raw_max < 0.0 or raw_min > t_obs_s:
         return CastWindow(
             spell_name=spell_name,
             t_cast_s=None,
@@ -209,7 +238,8 @@ def back_project_cast_window(
             impossible_cast=True,
         )
 
-    clamped_min = max(0.0, raw_min)
+    clamped_min = round(max(0.0, raw_min), 2)
+    clamped_max = round(min(t_obs_s, raw_max), 2)
     source = (
         "back_projected_base"
         if has_pyt is False and cd_min == cd_max
@@ -219,7 +249,7 @@ def back_project_cast_window(
         spell_name=spell_name,
         t_cast_s=None,
         t_cast_min_s=clamped_min,
-        t_cast_max_s=raw_max,
+        t_cast_max_s=clamped_max,
         estimated_ready_s=ready_s,
         cooldown_source=source,
         impossible_cast=False,

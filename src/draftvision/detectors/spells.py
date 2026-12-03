@@ -91,9 +91,19 @@ class SpellEvent:
     estimated_ready_s: Optional[float]
     cooldown_source: Optional[str]
     confidence: float
+    dedup_key: Optional[str] = None
+
+    def resolved_dedup_key(self) -> str:
+        if self.dedup_key and self.dedup_key.strip():
+            return self.dedup_key.strip()
+        anchor_t = int(round(self.game_clock_s if self.game_clock_s is not None else self.vod_time_s))
+        tag = (self.spell_name or "ult").lower()
+        return f"{self.event_type.lower()}:{self.side}:{self.slot}:{tag}:{anchor_t}"
 
     def as_dict(self) -> Dict[str, object]:
-        return asdict(self)
+        d = asdict(self)
+        d["dedup_key"] = self.resolved_dedup_key()
+        return d
 
 
 def extract_slot_boxes(
@@ -439,7 +449,7 @@ class PlayerSpellTracker:
         spell_name: Optional[str] = None,
         has_pyt: Optional[bool] = None,
         kills_and_assists: Optional[int] = None,
-        pyt_mode: str = "scaling",
+        pyt_mode: str = "unknown",
         killed_target: Optional[bool] = None,
         channel_canceled: Optional[bool] = None,
         cast_debounce_frames: int = 2,
@@ -761,7 +771,7 @@ class MatchSpellTracker:
         heroes: Optional[Dict[Tuple[str, int], str]] = None,
         seeded_spells: Optional[Dict[Tuple[str, int], str]] = None,
         has_pyt: Optional[Dict[Tuple[str, int], Optional[bool]]] = None,
-        pyt_mode: str = "scaling",
+        pyt_mode: str = "unknown",
     ) -> None:
         self.profile = profile
         self.matcher = matcher
@@ -907,38 +917,37 @@ def save_spell_events_to_db(
     match_id: str,
     events: Iterable[SpellEvent],
 ) -> int:
-    """Persist `SpellEvent` rows into v0.2.0 `vod_spell_events`."""
-    rows = [
-        (
-            match_id,
-            e.side,
-            e.slot,
-            e.hero,
-            e.spell_name,
-            e.event_type,
-            e.vod_time_s,
-            e.game_clock_s,
-            e.t_cast_s,
-            e.t_cast_min_s,
-            e.t_cast_max_s,
-            e.observed_cd_s,
-            e.estimated_ready_s,
-            e.cooldown_source,
-            e.confidence,
+    """Persist `SpellEvent` rows idempotently into `vod_spell_events`."""
+    inserted = 0
+    for e in events:
+        cur = conn.execute(
+            """
+            INSERT INTO vod_spell_events (
+                match_id, side, slot, hero, spell_name, event_type,
+                vod_time_s, game_clock_s, t_cast_s, t_cast_min_s, t_cast_max_s,
+                observed_cd_s, estimated_ready_s, cooldown_source, confidence, dedup_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(match_id, dedup_key) DO NOTHING
+            """,
+            (
+                match_id,
+                e.side,
+                e.slot,
+                e.hero,
+                e.spell_name,
+                e.event_type,
+                e.vod_time_s,
+                e.game_clock_s,
+                e.t_cast_s,
+                e.t_cast_min_s,
+                e.t_cast_max_s,
+                e.observed_cd_s,
+                e.estimated_ready_s,
+                e.cooldown_source,
+                e.confidence,
+                e.resolved_dedup_key(),
+            ),
         )
-        for e in events
-    ]
-    if not rows:
-        return 0
-    conn.executemany(
-        """
-        INSERT INTO vod_spell_events (
-            match_id, side, slot, hero, spell_name, event_type,
-            vod_time_s, game_clock_s, t_cast_s, t_cast_min_s, t_cast_max_s,
-            observed_cd_s, estimated_ready_s, cooldown_source, confidence
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        rows,
-    )
+        inserted += cur.rowcount
     conn.commit()
-    return len(rows)
+    return inserted

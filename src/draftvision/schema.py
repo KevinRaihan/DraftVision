@@ -10,7 +10,12 @@ from typing import Callable, Iterable, Optional, Sequence, Set, Tuple
 
 from draftvision.catalog.spells import CANONICAL_SPELL_NAMES
 
-SCHEMA_VERSION = "0.2.0"
+SCHEMA_VERSION = "0.3.0"
+SCHEMA_USER_VERSION = 3
+
+
+class SchemaVersionError(RuntimeError):
+    """Raised when opening an incompatible older/newer DraftVision SQLite database."""
 
 SCENES: Tuple[str, ...] = (
     "INTERMISSION",
@@ -173,7 +178,7 @@ CREATE TABLE IF NOT EXISTS vod_events (
     actor_hero TEXT,
     target_hero TEXT,
     confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
-    dedup_key TEXT,
+    dedup_key TEXT NOT NULL CHECK (length(trim(dedup_key)) > 0),
     payload_json TEXT,
     UNIQUE (match_id, dedup_key)
 );
@@ -194,7 +199,7 @@ CREATE TABLE IF NOT EXISTS vod_item_purchases (
     vod_time_s REAL NOT NULL CHECK (vod_time_s >= 0),
     team_gold INTEGER CHECK (team_gold >= 0 OR team_gold IS NULL),
     confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
-    dedup_key TEXT,
+    dedup_key TEXT NOT NULL CHECK (length(trim(dedup_key)) > 0),
     UNIQUE (match_id, dedup_key)
 );
 
@@ -215,11 +220,25 @@ CREATE TABLE IF NOT EXISTS vod_spell_events (
     estimated_ready_s REAL CHECK (estimated_ready_s >= 0 OR estimated_ready_s IS NULL),
     cooldown_source TEXT CHECK (cooldown_source IN ({_sql_in(COOLDOWN_SOURCES)}) OR cooldown_source IS NULL),
     confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
+    dedup_key TEXT NOT NULL CHECK (length(trim(dedup_key)) > 0),
+    UNIQUE (match_id, dedup_key),
     CHECK (
         (event_type = 'ULT_USED' AND spell_name IS NULL)
-        OR (event_type != 'ULT_USED' AND spell_name IN ({_sql_in(CANONICAL_SPELL_NAMES)}))
+        OR (
+            event_type IN ('SPELL_USED', 'SPELL_READY')
+            AND spell_name IS NOT NULL
+            AND spell_name IN ({_sql_in(CANONICAL_SPELL_NAMES)})
+        )
     ),
-    CHECK (t_cast_min_s IS NULL OR t_cast_max_s IS NULL OR t_cast_min_s <= t_cast_max_s)
+    CHECK (
+        t_cast_s IS NULL
+        OR (cooldown_source IS NOT NULL AND cooldown_source IN ('observed_edge', 'ult_pip'))
+    ),
+    CHECK (t_cast_s IS NULL OR confidence IS NOT NULL),
+    CHECK (t_cast_s IS NULL OR t_cast_min_s IS NULL OR t_cast_s >= t_cast_min_s),
+    CHECK (t_cast_s IS NULL OR t_cast_max_s IS NULL OR t_cast_s <= t_cast_max_s),
+    CHECK (t_cast_min_s IS NULL OR t_cast_max_s IS NULL OR t_cast_min_s <= t_cast_max_s),
+    CHECK (t_cast_max_s IS NULL OR game_clock_s IS NULL OR t_cast_max_s <= game_clock_s)
 );
 
 CREATE TABLE IF NOT EXISTS vod_player_postgame (
@@ -273,7 +292,7 @@ CREATE INDEX IF NOT EXISTS idx_vod_minimap_match_clock ON vod_minimap_tracks(mat
 
 
 def open_db(path: Path | str) -> sqlite3.Connection:
-    """Open an ADR-0007 DraftVision SQLite database and ensure all 8 tables exist."""
+    """Open an ADR-0007 DraftVision SQLite database and enforce schema version compatibility."""
     db_path = Path(path)
     if str(path) != ":memory:":
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -282,7 +301,25 @@ def open_db(path: Path | str) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     if str(path) != ":memory:":
         conn.execute("PRAGMA journal_mode = WAL")
+
+    existing_tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+    user_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+    if existing_tables and user_ver != SCHEMA_USER_VERSION:
+        conn.close()
+        raise SchemaVersionError(
+            f"Incompatible DraftVision database schema (user_version={user_ver}, "
+            f"expected {SCHEMA_USER_VERSION} / {SCHEMA_VERSION}) at {path}. "
+            "Recreate or migrate the database before opening."
+        )
+
     conn.executescript(DDL)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
     return conn
 
 

@@ -619,11 +619,12 @@ def save_item_purchases_to_db(
     for ev in events:
         cur = conn.execute(
             """
-            INSERT OR IGNORE INTO vod_item_purchases (
+            INSERT INTO vod_item_purchases (
                 match_id, side, slot, hero, equip_id, item_name, item_tier,
                 action, source, replaced_equip_ids_json,
                 game_clock_s, vod_time_s, team_gold, confidence, dedup_key
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(match_id, dedup_key) DO NOTHING
             """,
             (
                 match_id,

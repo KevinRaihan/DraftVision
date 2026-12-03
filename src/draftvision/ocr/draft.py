@@ -443,10 +443,11 @@ def save_draft_to_db(
         if slot.hero:
             conn.execute(
                 """
-                INSERT INTO vod_events (match_id, event_type, game_clock_s, vod_time_s, side, actor_slot, actor_hero, confidence)
-                VALUES (?, 'DRAFT_PICK', NULL, ?, ?, ?, ?, ?)
+                INSERT INTO vod_events (match_id, event_type, game_clock_s, vod_time_s, side, actor_slot, actor_hero, confidence, dedup_key)
+                VALUES (?, 'DRAFT_PICK', NULL, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(match_id, dedup_key) DO NOTHING
                 """,
-                (match_id, vod_time_s, slot.side, slot.slot, slot.hero, slot.hero_confidence),
+                (match_id, vod_time_s, slot.side, slot.slot, slot.hero, slot.hero_confidence, f"draft_pick:{slot.side}:{slot.slot}"),
             )
 
     for side, bans in (("blue", draft.blue_bans), ("red", draft.red_bans)):
@@ -454,9 +455,10 @@ def save_draft_to_db(
             if hero:
                 conn.execute(
                     """
-                    INSERT INTO vod_events (match_id, event_type, game_clock_s, vod_time_s, side, actor_slot, actor_hero, confidence)
-                    VALUES (?, 'DRAFT_BAN', NULL, ?, ?, ?, ?, NULL)
+                    INSERT INTO vod_events (match_id, event_type, game_clock_s, vod_time_s, side, actor_slot, actor_hero, confidence, dedup_key)
+                    VALUES (?, 'DRAFT_BAN', NULL, ?, ?, ?, ?, NULL, ?)
+                    ON CONFLICT(match_id, dedup_key) DO NOTHING
                     """,
-                    (match_id, vod_time_s, side, idx, hero),
+                    (match_id, vod_time_s, side, idx, hero, f"draft_ban:{side}:{idx}"),
                 )
     conn.commit()

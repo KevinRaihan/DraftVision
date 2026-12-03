@@ -268,11 +268,12 @@ def save_events_to_db(
     for ev in events:
         cur = conn.execute(
             """
-            INSERT OR IGNORE INTO vod_events (
+            INSERT INTO vod_events (
                 match_id, event_type, game_clock_s, vod_time_s,
                 side, actor_slot, actor_hero, target_hero,
                 confidence, dedup_key, payload_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(match_id, dedup_key) DO NOTHING
             """,
             (
                 match_id,

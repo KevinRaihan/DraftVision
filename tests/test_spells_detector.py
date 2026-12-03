@@ -174,7 +174,7 @@ def test_live_observed_edge_cast_and_ready_recovery() -> None:
     assert cast.spell_name == "Flicker"
     assert cast.cooldown_source == "observed_edge"
     assert cast.t_cast_s == 110.0
-    assert cast.t_cast_min_s == 110.0
+    assert cast.t_cast_min_s == 109.0
     assert cast.t_cast_max_s == 110.0
     assert cast.observed_cd_s == 119.5
     assert cast.estimated_ready_s == 229.5
@@ -215,10 +215,10 @@ def test_mid_countdown_after_replay_uses_slope_gate_and_adr0007_brackets() -> No
     assert e.event_type == "SPELL_USED"
     assert e.t_cast_s is None
     assert e.cooldown_source == "back_projected_pyt_range"
-    # ready = 352 + 38 = 390; Execute max CD = 90s -> min cast 300; min CD = 90*0.8*0.6 = 43.2s -> max cast 346.8.
+    # ready = 352 + 38 = 390; Execute max CD = 90s -> min cast 300 - 1 = 299; min CD = 43.2s -> max cast 346.8 + 1 = 347.8.
     assert e.estimated_ready_s == 390.0
-    assert e.t_cast_min_s == 300.0
-    assert e.t_cast_max_s == 346.8
+    assert e.t_cast_min_s == 299.0
+    assert e.t_cast_max_s == 347.8
 
 
 def test_mid_countdown_rejects_flat_noise_and_impossible_cast() -> None:
@@ -300,6 +300,8 @@ def test_ult_pip_debounce_and_sqlite_v020_persistence() -> None:
     ]
     n = save_spell_events_to_db(conn, "m1", sample_events)
     assert n == 3
+    # Second save with identical events deduplicates cleanly via dedup_key.
+    assert save_spell_events_to_db(conn, "m1", sample_events) == 0
     rows = conn.execute("SELECT event_type, spell_name, cooldown_source FROM vod_spell_events ORDER BY spell_event_id").fetchall()
     assert [(r["event_type"], r["spell_name"], r["cooldown_source"]) for r in rows] == [
         ("ULT_USED", None, "ult_pip"),

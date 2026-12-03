@@ -117,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--vod", required=True, help="Local MP4 path or YouTube VOD URL")
     p_sp.add_argument("--profile", required=True, help="YAML layout profile path")
     p_sp.add_argument("--spells-dir", default="data/assets/spells", help="Synced battle spell icon directory")
-    p_sp.add_argument("--pyt-mode", default="scaling", choices=["scaling", "flat_15"], help="PYT CDR rule")
+    p_sp.add_argument("--pyt-mode", default="unknown", choices=["unknown", "scaling", "flat_15"], help="PYT CDR rule")
     p_sp.add_argument("--fps", type=float, default=2.0, help="Frame sampling rate in Hz")
     p_sp.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
     p_sp.add_argument("--duration", type=float, default=15.0, help="Window duration in seconds")
