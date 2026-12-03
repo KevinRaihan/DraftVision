@@ -10,8 +10,8 @@ from typing import Callable, Iterable, Optional, Sequence, Set, Tuple
 
 from draftvision.catalog.spells import CANONICAL_SPELL_NAMES
 
-SCHEMA_VERSION = "0.3.0"
-SCHEMA_USER_VERSION = 3
+SCHEMA_VERSION = "0.4.0"
+SCHEMA_USER_VERSION = 4
 
 
 class SchemaVersionError(RuntimeError):
@@ -95,6 +95,8 @@ CREATE TABLE IF NOT EXISTS vod_matches (
     profile_name TEXT,
     blue_team TEXT,
     red_team TEXT,
+    blue_team_confidence REAL CHECK (blue_team_confidence BETWEEN 0.0 AND 1.0 OR blue_team_confidence IS NULL),
+    red_team_confidence REAL CHECK (red_team_confidence BETWEEN 0.0 AND 1.0 OR red_team_confidence IS NULL),
     winner_side TEXT CHECK (winner_side IN ('blue', 'red') OR winner_side IS NULL),
     duration_s REAL CHECK (duration_s >= 0 OR duration_s IS NULL),
     fps REAL CHECK (fps > 0 OR fps IS NULL),
@@ -113,6 +115,7 @@ CREATE TABLE IF NOT EXISTS vod_players (
     match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
     side TEXT NOT NULL CHECK (side IN ('blue', 'red')),
     slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 4),
+    hud_slot INTEGER CHECK (hud_slot BETWEEN 0 AND 4 OR hud_slot IS NULL),
     ign TEXT,
     hero TEXT,
     role TEXT,
@@ -187,7 +190,8 @@ CREATE TABLE IF NOT EXISTS vod_item_purchases (
     purchase_id INTEGER PRIMARY KEY AUTOINCREMENT,
     match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
     side TEXT NOT NULL CHECK (side IN ('blue', 'red')),
-    slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 4),
+    slot INTEGER CHECK (slot BETWEEN 0 AND 4 OR slot IS NULL),
+    hud_slot INTEGER CHECK (hud_slot BETWEEN 0 AND 4 OR hud_slot IS NULL),
     hero TEXT,
     equip_id INTEGER NOT NULL,
     item_name TEXT NOT NULL,
@@ -207,7 +211,8 @@ CREATE TABLE IF NOT EXISTS vod_spell_events (
     spell_event_id INTEGER PRIMARY KEY AUTOINCREMENT,
     match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
     side TEXT NOT NULL CHECK (side IN ('blue', 'red')),
-    slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 4),
+    slot INTEGER CHECK (slot BETWEEN 0 AND 4 OR slot IS NULL),
+    hud_slot INTEGER CHECK (hud_slot BETWEEN 0 AND 4 OR hud_slot IS NULL),
     hero TEXT,
     spell_name TEXT,
     event_type TEXT NOT NULL CHECK (event_type IN ('SPELL_USED', 'SPELL_READY', 'ULT_USED')),
@@ -238,7 +243,7 @@ CREATE TABLE IF NOT EXISTS vod_spell_events (
     CHECK (t_cast_s IS NULL OR t_cast_min_s IS NULL OR t_cast_s >= t_cast_min_s),
     CHECK (t_cast_s IS NULL OR t_cast_max_s IS NULL OR t_cast_s <= t_cast_max_s),
     CHECK (t_cast_min_s IS NULL OR t_cast_max_s IS NULL OR t_cast_min_s <= t_cast_max_s),
-    CHECK (t_cast_max_s IS NULL OR game_clock_s IS NULL OR t_cast_max_s <= game_clock_s)
+    CHECK (t_cast_max_s IS NULL OR game_clock_s IS NULL OR t_cast_max_s <= game_clock_s + 1.0)
 );
 
 CREATE TABLE IF NOT EXISTS vod_player_postgame (

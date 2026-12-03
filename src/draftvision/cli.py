@@ -15,6 +15,7 @@ from draftvision.bridge import export_to_draftpicks_db
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
 from draftvision.eval import evaluate_match_from_file
+from draftvision.hud_slots import load_draft_players_from_db, resolve_hud_slot_mapping
 from draftvision.qa import render_qa_video
 from draftvision.detectors.items import (
     ItemCatalogIndex,
@@ -380,6 +381,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         all_events = []
         frame_count = 0
         gameplay_frames = 0
+        draft_players = []
+        slot_map = None
+        if args.db and args.match_id and Path(args.db).exists():
+            _conn = open_db(args.db)
+            draft_players = load_draft_players_from_db(_conn, args.match_id)
+            _conn.close()
+
         for frame in stream_frames(args.vod, fps=args.fps, start_s=args.start, duration_s=args.duration):
             frame_count += 1
             obs = observe_frame(
@@ -392,6 +400,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             dec = fsm.step(obs)
             if dec.scene in ("IN_GAME", "SCOREBOARD") and dec.game_clock_s is not None:
                 gameplay_frames += 1
+                if slot_map is None and draft_players:
+                    slot_map = resolve_hud_slot_mapping(frame.image_bgr, profile, draft_players)
+                    tracker.apply_slot_map(slot_map)
             _, evs = tracker.process_frame(
                 frame.image_bgr,
                 scene=dec.scene,
@@ -400,9 +411,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             all_events.extend(evs)
 
-        if args.db and args.match_id:
+        if args.db and args.match_id and gameplay_frames > 0:
             conn = open_db(args.db)
             ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
+            if slot_map is not None:
+                slot_map.save_to_db(conn, args.match_id)
             save_spell_events_to_db(conn, args.match_id, all_events)
             conn.close()
 
@@ -440,6 +453,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         all_events = []
         frame_count = 0
         valid_frames = 0
+        draft_players = []
+        slot_map = None
+        if args.db and args.match_id and Path(args.db).exists():
+            _conn = open_db(args.db)
+            draft_players = load_draft_players_from_db(_conn, args.match_id)
+            _conn.close()
+
         for frame in stream_frames(args.vod, fps=args.fps, start_s=args.start, duration_s=args.duration):
             frame_count += 1
             obs = observe_frame(
@@ -453,6 +473,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             dec = fsm.step(obs)
             if dec.is_valid:
                 valid_frames += 1
+                if slot_map is None and draft_players:
+                    slot_map = resolve_hud_slot_mapping(frame.image_bgr, profile, draft_players)
+                    detector.apply_slot_map(slot_map)
             all_events.extend(
                 detector.scan_frame(
                     frame.image_bgr,
@@ -463,9 +486,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             )
 
-        if args.db and args.match_id:
+        if args.db and args.match_id and valid_frames > 0:
             conn = open_db(args.db)
             ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
+            if slot_map is not None:
+                slot_map.save_to_db(conn, args.match_id)
             save_item_purchases_to_db(conn, args.match_id, all_events)
             conn.close()
 

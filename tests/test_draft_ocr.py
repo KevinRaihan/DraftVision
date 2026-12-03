@@ -136,7 +136,7 @@ def test_ban_collision_guard_and_idempotent_save_draft_to_db():
     )
     save_draft_to_db(conn, "m6_g5", empty_draft, vod_time_s=305.0, profile_name="m6_world")
     m = conn.execute("SELECT blue_team, red_team, fp_picks FROM vod_matches WHERE match_id='m6_g5'").fetchone()
-    assert m["blue_team"] == "TLID" and m["red_team"] == "FNOP" and m["fp_picks"] == "a" * 64
+    assert m["blue_team"] == "TLID" and m["red_team"] == "FNOP" and m["fp_picks"] is not None and len(m["fp_picks"]) == 64
     p0 = conn.execute("SELECT ign, hero FROM vod_players WHERE match_id='m6_g5' AND side='blue' AND slot=0").fetchone()
     assert p0["ign"] == "B0" and p0["hero"] == "Zhuxin"
     conn.close()
@@ -156,3 +156,113 @@ def test_m6_draft_frame_300s_ban_threshold_rejects_false_lesley():
     # Blue ban 3 previously misread as Lesley at 0.527 -> stricter 0.58 threshold must reject it.
     assert res.blue_bans[3] != "Lesley"
     assert res.blue_team_confidence is None or res.blue_team_confidence > 0.0
+
+    # T-0119: bottom-edge sorting recovers all 10 IGNs and >=4 heroes with 0 wrong.
+    blue_igns = [s.ign for s in res.blue_picks]
+    red_igns = [s.ign for s in res.red_picks]
+    assert blue_igns == ["AeronnShikii", "Widy", "yehezkiel", "Faviannn", "Aran"]
+    assert red_igns == ["Kirk", "K1NGKONG", "Super Frince", "Brusko", "Kelra"]
+    expected_heroes = {
+        ("blue", 3): "Carmilla",
+        ("blue", 4): "Granger",
+        ("red", 3): "Alpha",
+        ("red", 4): "Yve",
+    }
+    found_heroes = {(s.side, s.slot): s.hero for s in (*res.blue_picks, *res.red_picks) if s.hero is not None}
+    assert len(found_heroes) >= 4
+    for k, exp_h in expected_heroes.items():
+        assert found_heroes.get(k) == exp_h
+
+
+def test_save_draft_keeps_higher_confidence_nulls_cross_frame_conflicts_and_persists_team_conf():
+    """T-0119: higher confidence wins, cross-frame pick/ban conflicts become NULL, team confidence stored."""
+    conn = open_db(":memory:")
+    d1 = DraftResult(
+        blue_team="TLID",
+        red_team="FNOP",
+        blue_team_confidence=0.96,
+        red_team_confidence=0.94,
+        blue_picks=[
+            DraftSlot("blue", 0, "Aeronn", "Fanny", 0.95, 0.98),
+            DraftSlot("blue", 1, "Widy", "Hylos", 0.95, 0.90),
+            DraftSlot("blue", 2, "Yez", None, 0.95, None),
+            DraftSlot("blue", 3, "Fav", None, 0.95, None),
+            DraftSlot("blue", 4, "Aran", None, 0.95, None),
+        ],
+        red_picks=[
+            DraftSlot("red", 0, "Kirk", "Gloo", 0.95, 0.92),
+            DraftSlot("red", 1, "King", None, 0.95, None),
+            DraftSlot("red", 2, "Frince", None, 0.95, None),
+            DraftSlot("red", 3, "Brusko", None, 0.95, None),
+            DraftSlot("red", 4, "Kelra", None, 0.95, None),
+        ],
+        blue_bans=["Chou", "Hayabusa", None, None, None],
+        red_bans=["Alice", None, None, None, None],
+        blue_ban_confidences=[0.91, 0.89, None, None, None],
+        red_ban_confidences=[0.88, None, None, None, None],
+        fp_picks=None,
+        fp_full=None,
+    )
+    save_draft_to_db(conn, "m_conf", d1, vod_time_s=300.0, profile_name="m6_world")
+
+    # Frame 2 tries to overwrite blue:0 Fanny (0.98) with Ling (0.60), blue_ban:1 Hayabusa (0.89) with Joy (0.62),
+    # creates a cross-frame duplicate pick of Hylos in red:1, AND picks Chou (banned in frame 1) in red:2!
+    d2 = DraftResult(
+        blue_team="WRONG_BLUE",
+        red_team="FNOP_BETTER",
+        blue_team_confidence=0.50,
+        red_team_confidence=0.99,
+        blue_picks=[
+            DraftSlot("blue", 0, "WrongIGN", "Ling", 0.50, 0.60),
+            DraftSlot("blue", 1, None, None, None, None),
+            DraftSlot("blue", 2, None, None, None, None),
+            DraftSlot("blue", 3, None, None, None, None),
+            DraftSlot("blue", 4, None, None, None, None),
+        ],
+        red_picks=[
+            DraftSlot("red", 0, None, None, None, None),
+            DraftSlot("red", 1, None, "Hylos", None, 0.85),
+            DraftSlot("red", 2, None, "Chou", None, 0.93),
+            DraftSlot("red", 3, None, None, None, None),
+            DraftSlot("red", 4, None, None, None, None),
+        ],
+        blue_bans=[None, "Joy", None, None, None],
+        red_bans=[None, None, None, None, None],
+        blue_ban_confidences=[None, 0.62, None, None, None],
+        red_ban_confidences=[None, None, None, None, None],
+        fp_picks=None,
+        fp_full=None,
+    )
+    save_draft_to_db(conn, "m_conf", d2, vod_time_s=305.0, profile_name="m6_world")
+
+    # Team confidences persisted and higher-confidence team name kept!
+    m = conn.execute(
+        "SELECT blue_team, blue_team_confidence, red_team, red_team_confidence FROM vod_matches WHERE match_id='m_conf'"
+    ).fetchone()
+    assert (m["blue_team"], m["blue_team_confidence"]) == ("TLID", 0.96)
+    assert (m["red_team"], m["red_team_confidence"]) == ("FNOP_BETTER", 0.99)
+
+    # Higher-confidence Fanny (0.98) and Aeronn (0.95) kept over Ling (0.60) / WrongIGN (0.50).
+    p_b0 = conn.execute(
+        "SELECT ign, hero, hero_confidence FROM vod_players WHERE match_id='m_conf' AND side='blue' AND slot=0"
+    ).fetchone()
+    assert (p_b0["ign"], p_b0["hero"], p_b0["hero_confidence"]) == ("Aeronn", "Fanny", 0.98)
+
+    # Higher-confidence ban Hayabusa (0.89) kept over Joy (0.62).
+    ban_b1 = conn.execute(
+        "SELECT actor_hero, confidence FROM vod_events WHERE match_id='m_conf' AND dedup_key='draft_ban:blue:1'"
+    ).fetchone()
+    assert (ban_b1["actor_hero"], ban_b1["confidence"]) == ("Hayabusa", 0.89)
+
+    # Cross-frame duplicate pick Hylos (blue:1 and red:1) nulled on BOTH slots!
+    hylos_rows = conn.execute(
+        "SELECT hero FROM vod_players WHERE match_id='m_conf' AND ((side='blue' AND slot=1) OR (side='red' AND slot=1))"
+    ).fetchall()
+    assert [r["hero"] for r in hylos_rows] == [None, None]
+
+    # Cross-frame ban Chou collides with pick Chou (red:2) -> ban removed!
+    chou_ban = conn.execute(
+        "SELECT actor_hero FROM vod_events WHERE match_id='m_conf' AND event_type='DRAFT_BAN' AND actor_hero='Chou'"
+    ).fetchall()
+    assert chou_ban == []
+    conn.close()

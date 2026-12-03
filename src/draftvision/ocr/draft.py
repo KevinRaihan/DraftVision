@@ -280,7 +280,9 @@ def parse_card_ocr_boxes(
     if not clean:
         return (None, None, None, None, None)
 
-    ordered = sorted(clean, key=lambda b: b.bbox[1])
+    # Sort by bottom edge (y + h) because overlapping IGN and hero-label OCR boxes on some
+    # overlays share y1 ~= 0 while the hero label consistently extends lower in the footer.
+    ordered = sorted(clean, key=lambda b: (b.bbox[1] + b.bbox[3], b.bbox[1]))
     if len(ordered) >= 2:
         hero_box = ordered[-1]
         ign_box = ordered[-2]
@@ -327,6 +329,33 @@ def _split_vertical(crop: np.ndarray, count: int) -> List[np.ndarray]:
         y2 = int(round((i + 1) * h / count))
         slices.append(crop[y1:max(y1 + 1, y2), :])
     return slices
+
+
+def _null_colliding_picks(picks_by_side: Dict[str, List[DraftSlot]]) -> None:
+    """Null out any hero picked more than once in the same frame (ADR-0007)."""
+    counts: Dict[str, int] = {}
+    for side in ("blue", "red"):
+        for slot in picks_by_side[side]:
+            if slot.hero is not None:
+                counts[slot.hero] = counts.get(slot.hero, 0) + 1
+    dups = {h for h, c in counts.items() if c > 1}
+    if not dups:
+        return
+    for side in ("blue", "red"):
+        picks_by_side[side] = [
+            DraftSlot(
+                side=s.side,
+                slot=s.slot,
+                ign=s.ign,
+                hero=None,
+                ign_confidence=s.ign_confidence,
+                hero_confidence=None,
+                hero_match_kind=None,
+            )
+            if s.hero in dups
+            else s
+            for s in picks_by_side[side]
+        ]
 
 
 def _null_colliding_bans(
@@ -441,6 +470,7 @@ def parse_draft_frame(
                     bans_by_side[side][idx] = m_hero
                     ban_confs_by_side[side][idx] = m_conf
 
+    _null_colliding_picks(picks_by_side)
     _null_colliding_bans(picks_by_side, bans_by_side, ban_confs_by_side)
 
     fps = draft_fingerprints(
@@ -477,19 +507,48 @@ def save_draft_to_db(
     profile_name: Optional[str] = None,
     source_url: Optional[str] = None,
 ) -> None:
-    """Persist Draft OCR output idempotently without ever overwriting known fields with NULL."""
+    """Persist Draft OCR output idempotently, keeping higher-confidence reads and nulling cross-frame conflicts."""
     if vod_time_s is None or vod_time_s < 0.0:
         raise ValueError(f"vod_time_s must be a non-negative float, got {vod_time_s!r}")
 
     conn.execute(
         """
-        INSERT INTO vod_matches (match_id, source_url, profile_name, blue_team, red_team, fp_picks, fp_full, fp_unordered)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO vod_matches (
+            match_id, source_url, profile_name, blue_team, red_team,
+            blue_team_confidence, red_team_confidence, fp_picks, fp_full, fp_unordered
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(match_id) DO UPDATE SET
             source_url=COALESCE(vod_matches.source_url, excluded.source_url),
             profile_name=COALESCE(excluded.profile_name, vod_matches.profile_name),
-            blue_team=COALESCE(excluded.blue_team, vod_matches.blue_team),
-            red_team=COALESCE(excluded.red_team, vod_matches.red_team),
+            blue_team=CASE
+                WHEN excluded.blue_team IS NOT NULL AND (
+                    vod_matches.blue_team IS NULL
+                    OR COALESCE(excluded.blue_team_confidence, -1.0) >= COALESCE(vod_matches.blue_team_confidence, -1.0)
+                ) THEN excluded.blue_team
+                ELSE vod_matches.blue_team
+            END,
+            blue_team_confidence=CASE
+                WHEN excluded.blue_team IS NOT NULL AND (
+                    vod_matches.blue_team IS NULL
+                    OR COALESCE(excluded.blue_team_confidence, -1.0) >= COALESCE(vod_matches.blue_team_confidence, -1.0)
+                ) THEN excluded.blue_team_confidence
+                ELSE vod_matches.blue_team_confidence
+            END,
+            red_team=CASE
+                WHEN excluded.red_team IS NOT NULL AND (
+                    vod_matches.red_team IS NULL
+                    OR COALESCE(excluded.red_team_confidence, -1.0) >= COALESCE(vod_matches.red_team_confidence, -1.0)
+                ) THEN excluded.red_team
+                ELSE vod_matches.red_team
+            END,
+            red_team_confidence=CASE
+                WHEN excluded.red_team IS NOT NULL AND (
+                    vod_matches.red_team IS NULL
+                    OR COALESCE(excluded.red_team_confidence, -1.0) >= COALESCE(vod_matches.red_team_confidence, -1.0)
+                ) THEN excluded.red_team_confidence
+                ELSE vod_matches.red_team_confidence
+            END,
             fp_picks=COALESCE(excluded.fp_picks, vod_matches.fp_picks),
             fp_full=COALESCE(excluded.fp_full, vod_matches.fp_full),
             fp_unordered=COALESCE(excluded.fp_unordered, vod_matches.fp_unordered)
@@ -500,6 +559,8 @@ def save_draft_to_db(
             profile_name,
             draft.blue_team,
             draft.red_team,
+            draft.blue_team_confidence,
+            draft.red_team_confidence,
             draft.fp_picks,
             draft.fp_full,
             draft.fp_unordered,
@@ -512,10 +573,34 @@ def save_draft_to_db(
             INSERT INTO vod_players (match_id, side, slot, ign, hero, hero_confidence, ign_confidence)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(match_id, side, slot) DO UPDATE SET
-                ign=COALESCE(excluded.ign, vod_players.ign),
-                ign_confidence=CASE WHEN excluded.ign IS NOT NULL THEN excluded.ign_confidence ELSE vod_players.ign_confidence END,
-                hero=COALESCE(excluded.hero, vod_players.hero),
-                hero_confidence=CASE WHEN excluded.hero IS NOT NULL THEN excluded.hero_confidence ELSE vod_players.hero_confidence END
+                ign=CASE
+                    WHEN excluded.ign IS NOT NULL AND (
+                        vod_players.ign IS NULL
+                        OR COALESCE(excluded.ign_confidence, -1.0) >= COALESCE(vod_players.ign_confidence, -1.0)
+                    ) THEN excluded.ign
+                    ELSE vod_players.ign
+                END,
+                ign_confidence=CASE
+                    WHEN excluded.ign IS NOT NULL AND (
+                        vod_players.ign IS NULL
+                        OR COALESCE(excluded.ign_confidence, -1.0) >= COALESCE(vod_players.ign_confidence, -1.0)
+                    ) THEN excluded.ign_confidence
+                    ELSE vod_players.ign_confidence
+                END,
+                hero=CASE
+                    WHEN excluded.hero IS NOT NULL AND (
+                        vod_players.hero IS NULL
+                        OR COALESCE(excluded.hero_confidence, -1.0) >= COALESCE(vod_players.hero_confidence, -1.0)
+                    ) THEN excluded.hero
+                    ELSE vod_players.hero
+                END,
+                hero_confidence=CASE
+                    WHEN excluded.hero IS NOT NULL AND (
+                        vod_players.hero IS NULL
+                        OR COALESCE(excluded.hero_confidence, -1.0) >= COALESCE(vod_players.hero_confidence, -1.0)
+                    ) THEN excluded.hero_confidence
+                    ELSE vod_players.hero_confidence
+                END
             """,
             (match_id, slot.side, slot.slot, slot.ign, slot.hero, slot.hero_confidence, slot.ign_confidence),
         )
@@ -527,9 +612,27 @@ def save_draft_to_db(
                     actor_hero, confidence, dedup_key, payload_json
                 ) VALUES (?, 'DRAFT_PICK', NULL, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(match_id, dedup_key) DO UPDATE SET
-                    actor_hero=COALESCE(excluded.actor_hero, vod_events.actor_hero),
-                    confidence=COALESCE(excluded.confidence, vod_events.confidence),
-                    payload_json=COALESCE(excluded.payload_json, vod_events.payload_json)
+                    actor_hero=CASE
+                        WHEN excluded.actor_hero IS NOT NULL AND (
+                            vod_events.actor_hero IS NULL
+                            OR COALESCE(excluded.confidence, -1.0) >= COALESCE(vod_events.confidence, -1.0)
+                        ) THEN excluded.actor_hero
+                        ELSE vod_events.actor_hero
+                    END,
+                    confidence=CASE
+                        WHEN excluded.actor_hero IS NOT NULL AND (
+                            vod_events.actor_hero IS NULL
+                            OR COALESCE(excluded.confidence, -1.0) >= COALESCE(vod_events.confidence, -1.0)
+                        ) THEN excluded.confidence
+                        ELSE vod_events.confidence
+                    END,
+                    payload_json=CASE
+                        WHEN excluded.actor_hero IS NOT NULL AND (
+                            vod_events.actor_hero IS NULL
+                            OR COALESCE(excluded.confidence, -1.0) >= COALESCE(vod_events.confidence, -1.0)
+                        ) THEN COALESCE(excluded.payload_json, vod_events.payload_json)
+                        ELSE vod_events.payload_json
+                    END
                 """,
                 (
                     match_id,
@@ -557,9 +660,91 @@ def save_draft_to_db(
                         actor_hero, confidence, dedup_key
                     ) VALUES (?, 'DRAFT_BAN', NULL, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(match_id, dedup_key) DO UPDATE SET
-                        actor_hero=COALESCE(excluded.actor_hero, vod_events.actor_hero),
-                        confidence=COALESCE(excluded.confidence, vod_events.confidence)
+                        actor_hero=CASE
+                            WHEN excluded.actor_hero IS NOT NULL AND (
+                                vod_events.actor_hero IS NULL
+                                OR COALESCE(excluded.confidence, -1.0) >= COALESCE(vod_events.confidence, -1.0)
+                            ) THEN excluded.actor_hero
+                            ELSE vod_events.actor_hero
+                        END,
+                        confidence=CASE
+                            WHEN excluded.actor_hero IS NOT NULL AND (
+                                vod_events.actor_hero IS NULL
+                                OR COALESCE(excluded.confidence, -1.0) >= COALESCE(vod_events.confidence, -1.0)
+                            ) THEN excluded.confidence
+                            ELSE vod_events.confidence
+                        END
                     """,
                     (match_id, vod_time_s, side, idx, hero, ban_conf, f"draft_ban:{side}:{idx}"),
                 )
+
+    # Cross-frame conflict guard (ADR-0007): null any hero picked in >1 slot, and drop any
+    # ban that duplicates another ban or collides with a picked hero across frames.
+    pick_rows = conn.execute(
+        "SELECT side, slot, hero FROM vod_players WHERE match_id = ? AND hero IS NOT NULL",
+        (match_id,),
+    ).fetchall()
+    pick_counts: Dict[str, int] = {}
+    for _, _, hero in pick_rows:
+        pick_counts[hero] = pick_counts.get(hero, 0) + 1
+    dup_picks = {h for h, c in pick_counts.items() if c > 1}
+    if dup_picks:
+        for dup_h in dup_picks:
+            conn.execute(
+                "UPDATE vod_players SET hero = NULL, hero_confidence = NULL WHERE match_id = ? AND hero = ?",
+                (match_id, dup_h),
+            )
+            conn.execute(
+                "DELETE FROM vod_events WHERE match_id = ? AND event_type = 'DRAFT_PICK' AND actor_hero = ?",
+                (match_id, dup_h),
+            )
+
+    final_pick_rows = conn.execute(
+        "SELECT side, slot, hero FROM vod_players WHERE match_id = ? ORDER BY side, slot",
+        (match_id,),
+    ).fetchall()
+    picked_set = {hero for _, _, hero in final_pick_rows if hero is not None}
+
+    ban_rows = conn.execute(
+        "SELECT dedup_key, side, actor_slot, actor_hero FROM vod_events WHERE match_id = ? AND event_type = 'DRAFT_BAN'",
+        (match_id,),
+    ).fetchall()
+    ban_counts: Dict[str, int] = {}
+    for _, _, _, hero in ban_rows:
+        if hero is not None:
+            ban_counts[hero] = ban_counts.get(hero, 0) + 1
+    for dedup_key, _, _, hero in ban_rows:
+        if hero is not None and (hero in picked_set or ban_counts.get(hero, 0) > 1):
+            conn.execute(
+                "DELETE FROM vod_events WHERE match_id = ? AND dedup_key = ?",
+                (match_id, dedup_key),
+            )
+
+    # Recompute canonical fingerprints from the resolved cross-frame state.
+    final_blue_picks: List[Optional[str]] = [None] * 5
+    final_red_picks: List[Optional[str]] = [None] * 5
+    for side, slot_idx, hero in final_pick_rows:
+        if side == "blue" and 0 <= slot_idx < 5:
+            final_blue_picks[slot_idx] = hero
+        elif side == "red" and 0 <= slot_idx < 5:
+            final_red_picks[slot_idx] = hero
+
+    final_ban_rows = conn.execute(
+        "SELECT side, actor_slot, actor_hero FROM vod_events WHERE match_id = ? AND event_type = 'DRAFT_BAN'",
+        (match_id,),
+    ).fetchall()
+    final_blue_bans: List[Optional[str]] = [None] * 5
+    final_red_bans: List[Optional[str]] = [None] * 5
+    for side, slot_idx, hero in final_ban_rows:
+        if slot_idx is not None and 0 <= slot_idx < 5:
+            if side == "blue":
+                final_blue_bans[slot_idx] = hero
+            elif side == "red":
+                final_red_bans[slot_idx] = hero
+
+    fps = draft_fingerprints(final_blue_picks, final_red_picks, final_blue_bans, final_red_bans)
+    conn.execute(
+        "UPDATE vod_matches SET fp_picks = ?, fp_full = ?, fp_unordered = ? WHERE match_id = ?",
+        (fps.fp_picks, fps.fp_full, fps.fp_unordered, match_id),
+    )
     conn.commit()

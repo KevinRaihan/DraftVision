@@ -1,0 +1,143 @@
+"""Tests for T-0117: mapping live HUD side-strip slots to canonical draft players via card IGN."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import pytest
+
+from draftvision.detectors.items import (
+    ItemCatalogIndex,
+    ItemTemplateMatcher,
+    MatchItemToastDetector,
+    save_item_purchases_to_db,
+)
+from draftvision.detectors.spells import (
+    MatchSpellTracker,
+    SpellSlotReading,
+    save_spell_events_to_db,
+)
+from draftvision.hud_slots import (
+    DraftPlayerRef,
+    draft_players_from_result,
+    match_side_hud_cards_to_draft,
+    resolve_hud_slot_mapping,
+)
+from draftvision.ocr.draft import HeroResolver, parse_draft_frame, save_draft_to_db
+from draftvision.profiles import load_profile
+from draftvision.schema import open_db
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+M6_DRAFT_FRAME = REPO_ROOT / "outputs" / "calibrate_m6_g5" / "frame_300s.png"
+M6_LIVE_FRAME = REPO_ROOT / "outputs" / "calibrate_m6_g5" / "frame_720s.png"
+M6_TOAST_FRAME = REPO_ROOT / "outputs" / "item_keyframes" / "m6_1020.jpg"
+CATALOG_PATH = REPO_ROOT / "data" / "catalog" / "catalog.json"
+ITEMS_DIR = REPO_ROOT / "data" / "assets" / "items"
+
+
+def test_match_side_hud_cards_returns_null_when_uncertain_or_ambiguous():
+    drafts = [
+        DraftPlayerRef("red", 0, "AlphaOne", "Fanny"),
+        DraftPlayerRef("red", 1, "AlphaTwo", "Ling"),
+        DraftPlayerRef("red", 2, "Brusko", "Chou"),
+    ]
+    # Unreadable card 0, exact match on card 2, ambiguous "Alpha" on card 1 -> card 0 and 1 must be NULL!
+    cands = {
+        0: [("???", 0.3)],
+        1: [("Alpha", 0.9)],
+        2: [("Brusko", 1.0)],
+        3: [],
+        4: [],
+    }
+    res = match_side_hud_cards_to_draft("red", cands, drafts)
+    assert res[("red", 0)].canonical_slot is None
+    assert res[("red", 1)].canonical_slot is None
+    assert res[("red", 2)].canonical_slot == 2
+    assert res[("red", 2)].hero == "Chou"
+
+
+def test_m6_draft_to_hud_slot_mapping_resolves_reversed_red_and_wires_spells_and_items():
+    """T-0117 real-frame proof: M6 Red HUD is reversed vs Draft; spells & items bind to canonical draft slot."""
+    assert M6_DRAFT_FRAME.exists() and M6_LIVE_FRAME.exists() and CATALOG_PATH.exists()
+    profile = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    resolver = HeroResolver.from_catalog(CATALOG_PATH)
+
+    draft_img = cv2.imread(str(M6_DRAFT_FRAME), cv2.IMREAD_COLOR)
+    live_img = cv2.imread(str(M6_LIVE_FRAME), cv2.IMREAD_COLOR)
+    draft = parse_draft_frame(draft_img, profile, resolver)
+    draft_players = draft_players_from_result(draft)
+
+    slot_map = resolve_hud_slot_mapping(live_img, profile, draft_players)
+    assert slot_map.resolved_count("blue") == 5
+    assert slot_map.resolved_count("red") == 5
+
+    # Blue HUD matches Draft order 0..4
+    for i in range(5):
+        assert slot_map.canonical_slot("blue", i) == i
+
+    # Red HUD is exact reverse of Draft (HUD 0 = Kelra -> Draft 4; HUD 4 = Kirk -> Draft 0)
+    assert slot_map.canonical_slot("red", 0) == 4
+    assert slot_map.canonical_slot("red", 1) == 3
+    assert slot_map.canonical_slot("red", 2) == 2
+    assert slot_map.canonical_slot("red", 3) == 1
+    assert slot_map.canonical_slot("red", 4) == 0
+    assert slot_map.bindings[("red", 0)].ign == "Kelra"
+    assert slot_map.bindings[("red", 4)].ign == "Kirk"
+
+    # Persist draft + hud_slot mapping to SQLite and verify spells & items bind to canonical draft slot 4 (Kelra)!
+    conn = open_db(":memory:")
+    save_draft_to_db(conn, "m6_g5", draft, vod_time_s=300.0, profile_name="m6_world")
+    assert slot_map.save_to_db(conn, "m6_g5") == 10
+    row_kelra = conn.execute(
+        "SELECT slot, hud_slot, ign FROM vod_players WHERE match_id='m6_g5' AND side='red' AND ign='Kelra'"
+    ).fetchone()
+    assert tuple(row_kelra) == (4, 0, "Kelra")
+
+    # Spell cast on Red HUD slot 0 (Kelra) must store canonical slot=4, hud_slot=0!
+    tracker = MatchSpellTracker(profile, seeded_spells={("red", 0): "Sprint"}, slot_map=slot_map)
+    p0 = tracker.players[("red", 0)]
+    events = []
+    for t, on_cd in ((100.0, False), (101.0, False), (102.0, True), (103.0, True)):
+        r = SpellSlotReading(
+            side="red",
+            slot=0,
+            spell_name="Sprint",
+            spell_variant=None,
+            spell_confidence=0.95,
+            is_on_cooldown=on_cd,
+            step_ratio=2.5 if on_cd else 1.0,
+            v_mean=100.0,
+            remaining_cd_s=99 if on_cd else None,
+            ocr_confidence=0.9 if on_cd else 0.0,
+            ult_ready=True,
+            ult_green_ratio=0.6,
+        )
+        events.extend(p0.update(r, scene="IN_GAME", vod_time_s=t, game_clock_s=t))
+    assert any(e.event_type == "SPELL_USED" and e.slot == 4 and e.hud_slot == 0 for e in events)
+    save_spell_events_to_db(conn, "m6_g5", events)
+    sp_row = conn.execute(
+        "SELECT slot, hud_slot, spell_name FROM vod_spell_events WHERE match_id='m6_g5' AND event_type='SPELL_USED'"
+    ).fetchone()
+    assert tuple(sp_row) == (4, 0, "Sprint")
+
+    # Real item toast on M6 1020s (Red HUD slot 0 = Kelra buying Windtalker) must store canonical slot=4, hud_slot=0!
+    if M6_TOAST_FRAME.exists() and ITEMS_DIR.exists():
+        cat = ItemCatalogIndex.from_catalog_json(CATALOG_PATH)
+        matcher = ItemTemplateMatcher(ITEMS_DIR, cat, size=32)
+        det = MatchItemToastDetector(profile, matcher, slot_map=slot_map)
+        toasts = det.scan_frame(
+            cv2.imread(str(M6_TOAST_FRAME), cv2.IMREAD_COLOR),
+            scene="IN_GAME",
+            is_valid=True,
+            vod_time_s=1020.0,
+            game_clock_s=672.0,
+        )
+        assert [(e.side, e.slot, e.hud_slot, e.item_name) for e in toasts] == [("red", 4, 0, "Windtalker")]
+        save_item_purchases_to_db(conn, "m6_g5", toasts)
+        it_row = conn.execute(
+            "SELECT slot, hud_slot, item_name FROM vod_item_purchases WHERE match_id='m6_g5'"
+        ).fetchone()
+        assert tuple(it_row) == (4, 0, "Windtalker")
+    conn.close()

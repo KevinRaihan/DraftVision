@@ -428,10 +428,20 @@ class MinimapHeroTracker:
         vod_time_s: float,
         game_clock_s: Optional[float],
         dead_slots: Optional[Set[Tuple[str, int]]] = None,
+        hud_dead_slots: Optional[Set[Tuple[str, int]]] = None,
+        slot_map=None,
     ) -> Tuple[List[MinimapTrackPoint], List[VodEvent]]:
         """Track all 10 heroes and watch all 18 turrets on one broadcast frame."""
         frame_key = vod_time_to_frame_key(vod_time_s)
-        dead_set = dead_slots or set()
+        dead_set: Set[Tuple[str, int]] = set(dead_slots or ())
+        if hud_dead_slots:
+            for side, hud_slot in hud_dead_slots:
+                if slot_map is not None:
+                    c_slot = slot_map.canonical_slot(side, hud_slot)
+                    if c_slot is not None:
+                        dead_set.add((side, c_slot))
+                else:
+                    dead_set.add((side, hud_slot))
 
         if not is_valid or scene not in GAMEPLAY_SCENES or game_clock_s is None:
             pts = [

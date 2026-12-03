@@ -127,7 +127,7 @@ class SlotMatch:
 @dataclass(frozen=True)
 class ItemPurchaseEvent:
     side: str
-    slot: int
+    slot: Optional[int]
     hero: Optional[str]
     equip_id: int
     item_name: str
@@ -140,6 +140,7 @@ class ItemPurchaseEvent:
     team_gold: Optional[int]
     confidence: float
     dedup_key: str
+    hud_slot: Optional[int] = None
 
     def as_dict(self) -> Dict:
         return asdict(self)
@@ -507,6 +508,7 @@ class PlayerInventoryTracker:
     ) -> None:
         self.side = side
         self.slot = slot
+        self.canonical_slot: Optional[int] = slot
         self.hero = hero
         self.catalog = catalog
         self.debounce_frames = max(1, debounce_frames)
@@ -556,7 +558,8 @@ class PlayerInventoryTracker:
     ) -> str:
         t_ref = clock_s if clock_s is not None else vod_time_s
         bucket = int(round((t_ref // 15.0) * 15.0))
-        return f"item:{self.side}:{self.slot}:{equip_id}:{action}:c{copy_num}:t{bucket}"
+        slot_key = str(self.canonical_slot) if self.canonical_slot is not None else f"h{self.slot}"
+        return f"item:{self.side}:{slot_key}:{equip_id}:{action}:c{copy_num}:t{bucket}"
 
     def observe_grid(
         self,
@@ -657,7 +660,8 @@ class PlayerInventoryTracker:
             entry = self.catalog.by_id[eid]
             ev = ItemPurchaseEvent(
                 side=self.side,
-                slot=self.slot,
+                slot=self.canonical_slot,
+                hud_slot=self.slot,
                 hero=self.hero,
                 equip_id=eid,
                 item_name=entry.name,
@@ -722,7 +726,8 @@ class PlayerInventoryTracker:
         entry = self.catalog.by_id[equip_id]
         ev = ItemPurchaseEvent(
             side=self.side,
-            slot=self.slot,
+            slot=self.canonical_slot,
+            hud_slot=self.slot,
             hero=self.hero,
             equip_id=equip_id,
             item_name=entry.name,
@@ -777,6 +782,7 @@ class MatchItemToastDetector:
         min_score: float = 0.68,
         min_margin: float = 0.04,
         offsets: Sequence[int] = (-2, 0, 2),
+        slot_map=None,
     ) -> None:
         self.profile = profile
         self.matcher = matcher
@@ -795,6 +801,18 @@ class MatchItemToastDetector:
             for side in ("blue", "red")
             for slot in range(5)
         }
+        if slot_map is not None:
+            self.apply_slot_map(slot_map)
+
+    def apply_slot_map(self, slot_map) -> None:
+        """Bind each HUD row `(side, hud_slot)` to its canonical draft slot & hero (NULL when unsure)."""
+        for (side, hud_slot), tracker in self.trackers.items():
+            c_slot, c_hero = slot_map.resolve(side, hud_slot)
+            tracker.canonical_slot = c_slot
+            if c_hero is not None:
+                tracker.hero = c_hero
+            elif c_slot is None:
+                tracker.hero = None
 
     def scan_frame(
         self,
@@ -847,10 +865,10 @@ def save_item_purchases_to_db(
         cur = conn.execute(
             """
             INSERT INTO vod_item_purchases (
-                match_id, side, slot, hero, equip_id, item_name, item_tier,
+                match_id, side, slot, hud_slot, hero, equip_id, item_name, item_tier,
                 action, source, replaced_equip_ids_json,
                 game_clock_s, vod_time_s, team_gold, confidence, dedup_key
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(match_id, dedup_key) DO UPDATE SET
                 source = CASE WHEN excluded.source = 'reconciled' THEN 'reconciled' ELSE vod_item_purchases.source END,
                 action = CASE WHEN excluded.action = 'upgraded' THEN 'upgraded' ELSE vod_item_purchases.action END,
@@ -875,6 +893,7 @@ def save_item_purchases_to_db(
                 match_id,
                 ev.side,
                 ev.slot,
+                ev.hud_slot if ev.hud_slot is not None else ev.slot,
                 ev.hero,
                 ev.equip_id,
                 ev.item_name,

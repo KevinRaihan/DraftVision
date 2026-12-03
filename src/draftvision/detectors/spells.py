@@ -78,7 +78,7 @@ class SpellSlotReading:
 @dataclass(frozen=True)
 class SpellEvent:
     side: str
-    slot: int
+    slot: Optional[int]
     hero: Optional[str]
     spell_name: Optional[str]
     event_type: str
@@ -92,13 +92,15 @@ class SpellEvent:
     cooldown_source: Optional[str]
     confidence: float
     dedup_key: Optional[str] = None
+    hud_slot: Optional[int] = None
 
     def resolved_dedup_key(self) -> str:
         if self.dedup_key and self.dedup_key.strip():
             return self.dedup_key.strip()
         anchor_t = int(round(self.game_clock_s if self.game_clock_s is not None else self.vod_time_s))
         tag = (self.spell_name or "ult").lower()
-        return f"{self.event_type.lower()}:{self.side}:{self.slot}:{tag}:{anchor_t}"
+        slot_key = str(self.slot) if self.slot is not None else f"h{self.hud_slot}"
+        return f"{self.event_type.lower()}:{self.side}:{slot_key}:{tag}:{anchor_t}"
 
     def as_dict(self) -> Dict[str, object]:
         d = asdict(self)
@@ -461,6 +463,7 @@ class PlayerSpellTracker:
             raise ValueError(f"Unknown canonical battle spell: {spell_name!r}")
         self.side = side
         self.slot = slot
+        self.canonical_slot: Optional[int] = slot
         self.hero = hero
         self.spell_name: Optional[str] = spell_name
         self.has_pyt = has_pyt
@@ -565,7 +568,8 @@ class PlayerSpellTracker:
                         events.append(
                             SpellEvent(
                                 side=self.side,
-                                slot=self.slot,
+                                slot=self.canonical_slot,
+                                hud_slot=self.slot,
                                 hero=self.hero,
                                 spell_name=self.spell_name,
                                 event_type="SPELL_READY",
@@ -618,7 +622,8 @@ class PlayerSpellTracker:
                     events.append(
                         SpellEvent(
                             side=self.side,
-                            slot=self.slot,
+                            slot=self.canonical_slot,
+                            hud_slot=self.slot,
                             hero=self.hero,
                             spell_name=self.spell_name,
                             event_type="SPELL_USED",
@@ -689,7 +694,8 @@ class PlayerSpellTracker:
                             events.append(
                                 SpellEvent(
                                     side=self.side,
-                                    slot=self.slot,
+                                    slot=self.canonical_slot,
+                                    hud_slot=self.slot,
                                     hero=self.hero,
                                     spell_name=self.spell_name,
                                     event_type="SPELL_USED",
@@ -738,7 +744,8 @@ class PlayerSpellTracker:
                 return [
                     SpellEvent(
                         side=self.side,
-                        slot=self.slot,
+                        slot=self.canonical_slot,
+                        hud_slot=self.slot,
                         hero=self.hero,
                         spell_name=None,
                         event_type="ULT_USED",
@@ -772,6 +779,7 @@ class MatchSpellTracker:
         seeded_spells: Optional[Dict[Tuple[str, int], str]] = None,
         has_pyt: Optional[Dict[Tuple[str, int], Optional[bool]]] = None,
         pyt_mode: str = "unknown",
+        slot_map=None,
     ) -> None:
         self.profile = profile
         self.matcher = matcher
@@ -791,6 +799,18 @@ class MatchSpellTracker:
                     has_pyt=pyt_map.get(key),
                     pyt_mode=pyt_mode,
                 )
+        if slot_map is not None:
+            self.apply_slot_map(slot_map)
+
+    def apply_slot_map(self, slot_map) -> None:
+        """Bind each HUD row `(side, hud_slot)` to its canonical draft slot & hero (NULL when unsure)."""
+        for (side, hud_slot), tracker in self.players.items():
+            c_slot, c_hero = slot_map.resolve(side, hud_slot)
+            tracker.canonical_slot = c_slot
+            if c_hero is not None:
+                tracker.hero = c_hero
+            elif c_slot is None:
+                tracker.hero = None
 
     def read_frame_slots(self, frame_bgr: np.ndarray) -> List[SpellSlotReading]:
         """Inspect all 10 player ult pips and battle spell icons in one BGR frame."""
@@ -923,16 +943,17 @@ def save_spell_events_to_db(
         cur = conn.execute(
             """
             INSERT INTO vod_spell_events (
-                match_id, side, slot, hero, spell_name, event_type,
+                match_id, side, slot, hud_slot, hero, spell_name, event_type,
                 vod_time_s, game_clock_s, t_cast_s, t_cast_min_s, t_cast_max_s,
                 observed_cd_s, estimated_ready_s, cooldown_source, confidence, dedup_key
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(match_id, dedup_key) DO NOTHING
             """,
             (
                 match_id,
                 e.side,
                 e.slot,
+                e.hud_slot if e.hud_slot is not None else e.slot,
                 e.hero,
                 e.spell_name,
                 e.event_type,
