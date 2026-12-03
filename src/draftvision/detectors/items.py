@@ -1,0 +1,648 @@
+"""Live ITEM_BOUGHT / ITEM_UPGRADED / ITEM_SOLD detector with 2-stage boot disambiguation and build-path diffing."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from collections import Counter, deque
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+import cv2
+import numpy as np
+
+from draftvision.catalog.sync import EquipmentEntry
+from draftvision.events import VodEvent
+
+
+def _norm_name(name: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", name.lower()).split())
+
+
+class ItemCatalogIndex:
+    """In-memory index over the 152 active MLBB items with transitive build-path reachability."""
+
+    def __init__(self, items: Sequence[EquipmentEntry]) -> None:
+        self.by_id: Dict[int, EquipmentEntry] = {item.equip_id: item for item in items}
+        self.by_name_norm: Dict[str, EquipmentEntry] = {
+            _norm_name(item.name): item for item in items
+        }
+        self._ancestors_cache: Dict[int, Set[int]] = {}
+        self.boot_ids: Set[int] = {
+            item.equip_id
+            for item in items
+            if item.equip_type_name in ("Movement", "Roam", "Jungle")
+        }
+        self.plain_boot_ids: Set[int] = {
+            item.equip_id
+            for item in items
+            if item.equip_type_name == "Movement"
+        }
+        self.base_boot_of: Dict[int, int] = {}
+        self.variants_of_base: Dict[int, List[int]] = {}
+        for base_id in sorted(self.plain_boot_ids):
+            base_item = self.by_id[base_id]
+            if _norm_name(base_item.name) == "boots":
+                # Tier-1 Boots (1301) variants are Tier-1 Roaming/Hunter's Speed Boots (tier == 1).
+                variants = [base_id] + [
+                    item.equip_id
+                    for item in items
+                    if item.tier == 1 and item.equip_type_name in ("Roam", "Jungle")
+                ]
+            else:
+                variants = [base_id] + [
+                    t for t in base_item.builds_into if t in self.by_id
+                ]
+            self.variants_of_base[base_id] = variants
+            for vid in variants:
+                self.base_boot_of[vid] = base_id
+
+    @classmethod
+    def from_catalog_json(cls, path: Path | str) -> "ItemCatalogIndex":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        entries = [
+            EquipmentEntry(
+                equip_id=int(e["equip_id"]),
+                name=str(e["name"]),
+                equip_type=str(e.get("equip_type", "")),
+                equip_type_name=str(e.get("equip_type_name", "")),
+                tier=int(e["tier"]),
+                category=str(e["category"]),
+                builds_into=tuple(int(x) for x in e.get("builds_into", ())),
+                components=tuple(int(x) for x in e.get("components", ())),
+                icon_url=str(e.get("icon_url", "")),
+            )
+            for e in raw.get("equipment", [])
+        ]
+        return cls(entries)
+
+    def ancestors(self, equip_id: int) -> Set[int]:
+        """All transitive component `equip_id`s that can upgrade into `equip_id`."""
+        if equip_id in self._ancestors_cache:
+            return self._ancestors_cache[equip_id]
+        visited: Set[int] = set()
+        queue = deque(self.by_id[equip_id].components if equip_id in self.by_id else ())
+        while queue:
+            cid = queue.popleft()
+            if cid in visited or cid not in self.by_id:
+                continue
+            visited.add(cid)
+            for parent_comp in self.by_id[cid].components:
+                if parent_comp not in visited:
+                    queue.append(parent_comp)
+        self._ancestors_cache[equip_id] = visited
+        return visited
+
+    def is_ancestor(self, component_id: int, target_id: int) -> bool:
+        return component_id in self.ancestors(target_id)
+
+    def match_name(self, ocr_text: str) -> Optional[EquipmentEntry]:
+        key = _norm_name(ocr_text)
+        if not key:
+            return None
+        if key in self.by_name_norm:
+            return self.by_name_norm[key]
+        # Substring match only when unique and at least 6 characters.
+        if len(key) >= 6:
+            hits = [item for n, item in self.by_name_norm.items() if key in n or n in key]
+            if len(hits) == 1:
+                return hits[0]
+        return None
+
+
+@dataclass(frozen=True)
+class SlotMatch:
+    slot_idx: int
+    equip_id: Optional[int]
+    item_name: Optional[str]
+    item_tier: Optional[int]
+    confidence: float
+    is_empty: bool
+
+
+@dataclass(frozen=True)
+class ItemPurchaseEvent:
+    side: str
+    slot: int
+    hero: Optional[str]
+    equip_id: int
+    item_name: str
+    item_tier: Optional[int]
+    action: str  # 'bought' | 'upgraded' | 'sold'
+    source: str  # 'inventory_grid' | 'toast' | 'reconciled'
+    replaced_equip_ids: Tuple[int, ...]
+    game_clock_s: Optional[float]
+    vod_time_s: float
+    team_gold: Optional[int]
+    confidence: float
+    dedup_key: str
+
+    def as_dict(self) -> Dict:
+        return asdict(self)
+
+    def to_vod_event(self) -> VodEvent:
+        ev_map = {"bought": "ITEM_BOUGHT", "upgraded": "ITEM_UPGRADED", "sold": "ITEM_SOLD"}
+        return VodEvent(
+            event_type=ev_map[self.action],
+            game_clock_s=self.game_clock_s,
+            vod_time_s=self.vod_time_s,
+            side=self.side,
+            actor_slot=self.slot,
+            actor_hero=self.hero,
+            confidence=self.confidence,
+            dedup_key=self.dedup_key,
+            payload={
+                "equip_id": self.equip_id,
+                "item_name": self.item_name,
+                "item_tier": self.item_tier,
+                "action": self.action,
+                "source": self.source,
+                "replaced_equip_ids": list(self.replaced_equip_ids),
+                "team_gold": self.team_gold,
+            },
+        )
+
+
+def is_empty_item_slot(crop_bgr: np.ndarray) -> bool:
+    """Fast (<0.01 ms) variance + saturation gate skipping unoccupied inventory slots."""
+    if crop_bgr is None or crop_bgr.size == 0:
+        return True
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    if float(gray.std()) < 12.0:
+        hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+        if float(hsv[:, :, 1].mean()) < 22.0:
+            return True
+    return False
+
+
+class ItemTemplateMatcher:
+    """
+    152-item NCC + HSV matcher with 2-stage boot/blessing disambiguation.
+
+    Stage 1 ranks candidates by interior circular NCC + HSV histogram similarity.
+    When the leading candidate is a boot variant, Stage 2 locks onto the base boot
+    silhouette first, filters Jungle boots by Retribution ownership, and scores the
+    blessing corner/aura ring to separate Roam/Jungle/plain boots cleanly.
+    """
+
+    def __init__(
+        self,
+        items_dir: Path | str,
+        catalog: ItemCatalogIndex,
+        *,
+        size: int = 32,
+    ) -> None:
+        self.catalog = catalog
+        self.size = size
+        self._full_mask = self._circle_mask(size, 0.44)
+        self._center_mask = self._circle_mask(size, 0.32)
+        # Roam/Jungle boot blessing badge sits in the top-right quadrant (verified on live icons).
+        self._badge_mask = self._rect_mask(size, x1_f=0.47, y1_f=0.06, x2_f=0.94, y2_f=0.66)
+
+        self._full_templates: Dict[int, np.ndarray] = {}
+        self._center_templates: Dict[int, np.ndarray] = {}
+        self._badge_templates: Dict[int, np.ndarray] = {}
+        self._badge_rgb_vecs: Dict[int, np.ndarray] = {}
+        self._hists: Dict[int, np.ndarray] = {}
+        self._badge_hists: Dict[int, np.ndarray] = {}
+
+        root = Path(items_dir)
+        if not root.exists():
+            return
+        for png in sorted(root.glob("*.png")):
+            if not png.stem.isdigit():
+                continue
+            eid = int(png.stem)
+            if eid not in catalog.by_id:
+                continue
+            img = cv2.imread(str(png), cv2.IMREAD_COLOR)
+            if img is None:
+                continue
+            resized = cv2.resize(img, (size, size), interpolation=cv2.INTER_AREA)
+            self._full_templates[eid] = self._norm_bgr(resized, self._full_mask)
+            self._center_templates[eid] = self._norm_bgr(resized, self._center_mask)
+            self._badge_templates[eid] = self._norm_bgr(resized, self._badge_mask)
+            self._badge_rgb_vecs[eid] = self._unit_rgb(resized, self._badge_mask)
+            self._hists[eid] = self._hsv_hist(resized, self._full_mask)
+            self._badge_hists[eid] = self._hsv_hist(resized, self._badge_mask)
+
+    @staticmethod
+    def _circle_mask(size: int, radius_frac: float) -> np.ndarray:
+        yy, xx = np.ogrid[:size, :size]
+        c = (size - 1) / 2.0
+        return ((xx - c) ** 2 + (yy - c) ** 2) <= (size * radius_frac) ** 2
+
+    @staticmethod
+    def _rect_mask(size: int, x1_f: float, y1_f: float, x2_f: float, y2_f: float) -> np.ndarray:
+        mask = np.zeros((size, size), dtype=bool)
+        x1, x2 = int(round(size * x1_f)), int(round(size * x2_f))
+        y1, y2 = int(round(size * y1_f)), int(round(size * y2_f))
+        mask[y1:y2, x1:x2] = True
+        return mask
+
+    @staticmethod
+    def _norm_bgr(img_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        arr = img_bgr.astype(np.float32)
+        vals = arr[mask]
+        mean = vals.mean(axis=0)
+        std = vals.std(axis=0) + 1e-6
+        out = np.zeros_like(arr, dtype=np.float32)
+        out[mask] = (vals - mean) / std
+        return out
+
+    @staticmethod
+    def _unit_rgb(img_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        vec = img_bgr[mask].astype(np.float32).flatten()
+        norm = float(np.linalg.norm(vec)) + 1e-6
+        return vec / norm
+
+    @staticmethod
+    def _hsv_hist(img_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+        mask_u8 = (mask.astype(np.uint8) * 255)
+        hist = cv2.calcHist([hsv], [0, 1], mask_u8, [16, 8], [0, 180, 0, 256])
+        cv2.normalize(hist, hist, norm_type=cv2.NORM_L2)
+        return hist.flatten()
+
+    def _score_candidate(
+        self,
+        q_full: np.ndarray,
+        q_hist: np.ndarray,
+        eid: int,
+    ) -> float:
+        n_pix = float(self._full_mask.sum()) * 3.0
+        ncc = float((q_full * self._full_templates[eid]).sum() / n_pix)
+        hcorr = float(np.dot(q_hist, self._hists[eid]))
+        return 0.65 * ncc + 0.35 * hcorr
+
+    def _disambiguate_boot(
+        self,
+        resized: np.ndarray,
+        *,
+        player_spell: Optional[str] = None,
+    ) -> Tuple[Optional[int], float, float]:
+        q_center = self._norm_bgr(resized, self._center_mask)
+        q_badge = self._norm_bgr(resized, self._badge_mask)
+        q_badge_hist = self._hsv_hist(resized, self._badge_mask)
+        n_center = float(self._center_mask.sum()) * 3.0
+        n_badge = float(self._badge_mask.sum()) * 3.0
+
+        # Stage 2a: find best plain base boot silhouette from center pixels.
+        best_base: Optional[int] = None
+        best_base_s = -1.0
+        for base_id in sorted(self.catalog.plain_boot_ids):
+            if base_id not in self._center_templates:
+                continue
+            s = float((q_center * self._center_templates[base_id]).sum() / n_center)
+            if s > best_base_s:
+                best_base_s = s
+                best_base = base_id
+
+        if best_base is None:
+            return (None, 0.0, 0.0)
+
+        # Stage 2b: score variants of `best_base` on the top-right blessing badge + full appearance.
+        variants = self.catalog.variants_of_base.get(best_base, [best_base])
+        filtered: List[int] = []
+        for vid in variants:
+            if vid not in self._full_templates:
+                continue
+            cat = self.catalog.by_id[vid].category
+            if player_spell == "Retribution" and cat == "roam_boot":
+                continue
+            if player_spell is not None and player_spell != "Retribution" and cat == "jungle_boot":
+                continue
+            filtered.append(vid)
+        if not filtered:
+            filtered = [v for v in variants if v in self._full_templates]
+
+        q_full = self._norm_bgr(resized, self._full_mask)
+        q_hist = self._hsv_hist(resized, self._full_mask)
+        q_badge_rgb = self._unit_rgb(resized, self._badge_mask)
+        scored: List[Tuple[float, int]] = []
+        for vid in filtered:
+            full_s = self._score_candidate(q_full, q_hist, vid)
+            badge_ncc = float((q_badge * self._badge_templates[vid]).sum() / n_badge)
+            badge_hist = float(np.dot(q_badge_hist, self._badge_hists[vid]))
+            badge_rgb = float(np.dot(q_badge_rgb, self._badge_rgb_vecs[vid]))
+            combined = 0.20 * full_s + 0.25 * badge_ncc + 0.30 * badge_hist + 0.25 * badge_rgb
+            scored.append((combined, vid))
+        scored.sort(reverse=True)
+        top_s, top_id = scored[0]
+        margin = (top_s - scored[1][0]) if len(scored) >= 2 else top_s
+        return (top_id, top_s, margin)
+
+    def match_slot(
+        self,
+        crop_bgr: np.ndarray,
+        slot_idx: int = 0,
+        *,
+        min_score: float = 0.78,
+        min_margin: float = 0.08,
+        player_spell: Optional[str] = None,
+        prior_inventory: Optional[Counter] = None,
+    ) -> SlotMatch:
+        if is_empty_item_slot(crop_bgr):
+            return SlotMatch(slot_idx, None, None, None, 0.0, True)
+        if not self._full_templates:
+            return SlotMatch(slot_idx, None, None, None, 0.0, False)
+
+        resized = cv2.resize(crop_bgr, (self.size, self.size), interpolation=cv2.INTER_AREA)
+        q_full = self._norm_bgr(resized, self._full_mask)
+        q_hist = self._hsv_hist(resized, self._full_mask)
+
+        scored: List[Tuple[float, int]] = []
+        for eid in self._full_templates:
+            s = self._score_candidate(q_full, q_hist, eid)
+            scored.append((s, eid))
+        scored.sort(reverse=True)
+
+        top_s, top_id = scored[0]
+        second_s = scored[1][0] if len(scored) >= 2 else 0.0
+        margin = top_s - second_s
+
+        # 2-stage boot/blessing disambiguation when top candidate is in the 64-boot family.
+        effective_margin = min_margin
+        if top_id in self.catalog.boot_ids:
+            boot_id, boot_s, boot_margin = self._disambiguate_boot(
+                resized, player_spell=player_spell
+            )
+            if boot_id is not None:
+                top_id, top_s, margin = boot_id, boot_s, boot_margin
+                effective_margin = min(min_margin, 0.03)
+
+        # Build-path tie-breaker for confusable T2 -> T3 pairs when prior_inventory holds a component.
+        if prior_inventory and margin < effective_margin and len(scored) >= 2:
+            c1, c2 = scored[0][1], scored[1][1]
+            c1_valid = any(self.catalog.is_ancestor(old_id, c1) for old_id in prior_inventory)
+            c2_valid = any(self.catalog.is_ancestor(old_id, c2) for old_id in prior_inventory)
+            if c1_valid and not c2_valid and top_s >= min_score:
+                margin = effective_margin
+            elif c2_valid and not c1_valid and second_s >= min_score:
+                top_id, top_s, margin = c2, second_s, effective_margin
+
+        if top_s < min_score or margin < effective_margin:
+            return SlotMatch(slot_idx, None, None, None, max(0.0, round(top_s, 4)), False)
+
+        entry = self.catalog.by_id[top_id]
+        return SlotMatch(
+            slot_idx=slot_idx,
+            equip_id=entry.equip_id,
+            item_name=entry.name,
+            item_tier=entry.tier,
+            confidence=min(1.0, round(top_s, 4)),
+            is_empty=False,
+        )
+
+
+def diff_inventory(
+    prev: Counter,
+    curr: Counter,
+    catalog: ItemCatalogIndex,
+) -> List[Tuple[str, int, Tuple[int, ...]]]:
+    """
+    Diff two inventory multisets using `targetequipid` ancestry.
+
+    Returns a list of `(action, equip_id, replaced_equip_ids)` tuples where
+    `action` is `'bought'`, `'upgraded'`, or `'sold'`. When component `c` disappears
+    and an item `P` with `c in ancestors(P)` appears in the same diff window, emits
+    one `('upgraded', P, (c, ...))` instead of spurious sell + buy events.
+    """
+    removed = Counter(prev - curr)
+    added = Counter(curr - prev)
+    ops: List[Tuple[str, int, Tuple[int, ...]]] = []
+
+    # Process highest-tier additions first so T3 completions claim their T2/T1 components cleanly.
+    added_ids: List[int] = []
+    for eid, cnt in added.items():
+        added_ids.extend([eid] * cnt)
+    added_ids.sort(key=lambda eid: (-(catalog.by_id[eid].tier if eid in catalog.by_id else 0), eid))
+
+    for new_id in added_ids:
+        anc = catalog.ancestors(new_id)
+        consumed: List[int] = []
+        for old_id in sorted(list(removed)):
+            if removed[old_id] > 0 and old_id in anc:
+                removed[old_id] -= 1
+                if removed[old_id] <= 0:
+                    del removed[old_id]
+                consumed.append(old_id)
+        if consumed:
+            ops.append(("upgraded", new_id, tuple(consumed)))
+        else:
+            ops.append(("bought", new_id, ()))
+
+    for old_id, cnt in sorted(removed.items()):
+        for _ in range(cnt):
+            ops.append(("sold", old_id, ()))
+
+    return ops
+
+
+class PlayerInventoryTracker:
+    """Debounced 6-slot inventory state machine with toast reconciliation for one player."""
+
+    def __init__(
+        self,
+        side: str,
+        slot: int,
+        catalog: ItemCatalogIndex,
+        *,
+        hero: Optional[str] = None,
+        debounce_frames: int = 2,
+        toast_dedup_window_s: float = 8.0,
+    ) -> None:
+        self.side = side
+        self.slot = slot
+        self.hero = hero
+        self.catalog = catalog
+        self.debounce_frames = max(1, debounce_frames)
+        self.toast_dedup_window_s = toast_dedup_window_s
+
+        self.confirmed: Counter = Counter()
+        self._pending_key: Optional[Tuple[Tuple[int, int], ...]] = None
+        self._pending_streak: int = 0
+        self.events: List[ItemPurchaseEvent] = []
+        self._seq: int = 0
+
+    def _find_recent_match(self, equip_id: int, clock_s: Optional[float], vod_time_s: float) -> Optional[int]:
+        for idx in range(len(self.events) - 1, -1, -1):
+            ev = self.events[idx]
+            if ev.equip_id != equip_id or ev.action == "sold":
+                continue
+            ref_t = clock_s if (clock_s is not None and ev.game_clock_s is not None) else vod_time_s
+            ev_t = ev.game_clock_s if (clock_s is not None and ev.game_clock_s is not None) else ev.vod_time_s
+            if abs(ref_t - ev_t) <= self.toast_dedup_window_s:
+                return idx
+        return None
+
+    def observe_grid(
+        self,
+        slot_matches: Sequence[SlotMatch],
+        *,
+        game_clock_s: Optional[float],
+        vod_time_s: float,
+        team_gold: Optional[int] = None,
+    ) -> List[ItemPurchaseEvent]:
+        """Update player inventory from a 6-slot frame observation (ignoring occluded/unmatched slots)."""
+        # If any occupied slot failed matching (unknown/occluded), hold state rather than emitting false sells.
+        if any((not m.is_empty and m.equip_id is None) for m in slot_matches):
+            return []
+
+        observed = Counter(m.equip_id for m in slot_matches if m.equip_id is not None)
+        if observed == self.confirmed:
+            self._pending_key = None
+            self._pending_streak = 0
+            return []
+
+        key = tuple(sorted(observed.items()))
+        if key == self._pending_key:
+            self._pending_streak += 1
+        else:
+            self._pending_key = key
+            self._pending_streak = 1
+
+        if self._pending_streak < self.debounce_frames:
+            return []
+
+        ops = diff_inventory(self.confirmed, observed, self.catalog)
+        self.confirmed = observed
+        self._pending_key = None
+        self._pending_streak = 0
+
+        confs = [m.confidence for m in slot_matches if m.equip_id is not None]
+        mean_conf = round(sum(confs) / len(confs), 4) if confs else 0.8
+
+        emitted: List[ItemPurchaseEvent] = []
+        for action, eid, replaced in ops:
+            if action != "sold":
+                existing_idx = self._find_recent_match(eid, game_clock_s, vod_time_s)
+                if existing_idx is not None:
+                    prev_ev = self.events[existing_idx]
+                    earliest_clock = (
+                        min(prev_ev.game_clock_s, game_clock_s)
+                        if (prev_ev.game_clock_s is not None and game_clock_s is not None)
+                        else (prev_ev.game_clock_s or game_clock_s)
+                    )
+                    reconciled = replace(
+                        prev_ev,
+                        action="upgraded" if replaced else prev_ev.action,
+                        source="reconciled",
+                        replaced_equip_ids=replaced or prev_ev.replaced_equip_ids,
+                        game_clock_s=earliest_clock,
+                        confidence=max(prev_ev.confidence, mean_conf),
+                    )
+                    self.events[existing_idx] = reconciled
+                    continue
+
+            self._seq += 1
+            entry = self.catalog.by_id[eid]
+            ev = ItemPurchaseEvent(
+                side=self.side,
+                slot=self.slot,
+                hero=self.hero,
+                equip_id=eid,
+                item_name=entry.name,
+                item_tier=entry.tier,
+                action=action,
+                source="inventory_grid",
+                replaced_equip_ids=replaced,
+                game_clock_s=game_clock_s,
+                vod_time_s=vod_time_s,
+                team_gold=team_gold,
+                confidence=mean_conf,
+                dedup_key=f"item:{self.side}:{self.slot}:{eid}:{action}:{self._seq}",
+            )
+            self.events.append(ev)
+            emitted.append(ev)
+        return emitted
+
+    def observe_toast(
+        self,
+        equip_id: int,
+        *,
+        game_clock_s: Optional[float],
+        vod_time_s: float,
+        confidence: float,
+        team_gold: Optional[int] = None,
+    ) -> Optional[ItemPurchaseEvent]:
+        """Ingest an MPL production item-purchase toast, deduplicating against grid within ±8s."""
+        if equip_id not in self.catalog.by_id:
+            return None
+        existing_idx = self._find_recent_match(equip_id, game_clock_s, vod_time_s)
+        if existing_idx is not None:
+            prev_ev = self.events[existing_idx]
+            earliest_clock = (
+                min(prev_ev.game_clock_s, game_clock_s)
+                if (prev_ev.game_clock_s is not None and game_clock_s is not None)
+                else (prev_ev.game_clock_s or game_clock_s)
+            )
+            self.events[existing_idx] = replace(
+                prev_ev,
+                source="reconciled",
+                game_clock_s=earliest_clock,
+                confidence=max(prev_ev.confidence, round(confidence, 4)),
+            )
+            return None
+
+        self._seq += 1
+        entry = self.catalog.by_id[equip_id]
+        ev = ItemPurchaseEvent(
+            side=self.side,
+            slot=self.slot,
+            hero=self.hero,
+            equip_id=equip_id,
+            item_name=entry.name,
+            item_tier=entry.tier,
+            action="bought",
+            source="toast",
+            replaced_equip_ids=(),
+            game_clock_s=game_clock_s,
+            vod_time_s=vod_time_s,
+            team_gold=team_gold,
+            confidence=min(1.0, round(confidence, 4)),
+            dedup_key=f"item:{self.side}:{self.slot}:{equip_id}:toast:{self._seq}",
+        )
+        self.events.append(ev)
+        return ev
+
+
+def save_item_purchases_to_db(
+    conn: sqlite3.Connection,
+    match_id: str,
+    events: Sequence[ItemPurchaseEvent],
+) -> int:
+    """Persist ItemPurchaseEvent rows idempotently into `vod_item_purchases`."""
+    inserted = 0
+    for ev in events:
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO vod_item_purchases (
+                match_id, side, slot, hero, equip_id, item_name, item_tier,
+                action, source, replaced_equip_ids_json,
+                game_clock_s, vod_time_s, team_gold, confidence, dedup_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                match_id,
+                ev.side,
+                ev.slot,
+                ev.hero,
+                ev.equip_id,
+                ev.item_name,
+                ev.item_tier,
+                ev.action,
+                ev.source,
+                json.dumps(list(ev.replaced_equip_ids)) if ev.replaced_equip_ids else None,
+                ev.game_clock_s,
+                ev.vod_time_s,
+                ev.team_gold,
+                ev.confidence,
+                ev.dedup_key,
+            ),
+        )
+        inserted += cur.rowcount
+    conn.commit()
+    return inserted
