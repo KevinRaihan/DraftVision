@@ -159,3 +159,112 @@ def test_analyze_match_single_pass_auto_profile_on_real_m6_clip(tmp_path, capsys
     assert conn.execute("SELECT COUNT(*) FROM vod_hud_frames WHERE match_id='m6_sp' AND is_valid=1").fetchone()[0] >= 6
     assert conn.execute("SELECT COUNT(*) FROM vod_minimap_tracks WHERE match_id='m6_sp'").fetchone()[0] > 0
     conn.close()
+
+
+def test_ocr_draft_and_postgame_attach_to_existing_match_without_source_url_conflict(tmp_path: Path, capsys) -> None:
+    """Attaching ocr-draft or ocr-postgame screenshots to an existing VOD match_id keeps original source_url."""
+    from draftvision.ocr.hud import ensure_match_row
+
+    mpl_pg = REPO_ROOT / "outputs" / "phase3_cal" / "mpl_11735s.png"
+    m6_draft = REPO_ROOT / "outputs" / "calibrate_m6_g5" / "frame_300s.png"
+    if not mpl_pg.exists() or not m6_draft.exists():
+        pytest.skip("local screenshot fixtures not present")
+
+    db_path = tmp_path / "attach.db"
+    conn = open_db(db_path)
+    ensure_match_row(conn, "m_attach", source_url="https://example.com/match.mp4", profile_name="mpl_id_s16_gf")
+    conn.commit()
+    conn.close()
+
+    rc = cli_main(
+        [
+            "ocr-postgame",
+            "--image",
+            str(mpl_pg),
+            "--profile",
+            str(REPO_ROOT / "profiles" / "mpl_id_s16_gf.yaml"),
+            "--catalog",
+            str(REPO_ROOT / "data" / "catalog" / "catalog.json"),
+            "--db",
+            str(db_path),
+            "--match-id",
+            "m_attach",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+
+    conn = open_db(db_path)
+    row = conn.execute("SELECT source_url, winner_side FROM vod_matches WHERE match_id='m_attach'").fetchone()
+    assert row["source_url"] == "https://example.com/match.mp4"
+    assert row["winner_side"] == "red"
+    assert conn.execute("SELECT COUNT(*) FROM vod_player_postgame WHERE match_id='m_attach'").fetchone()[0] == 10
+    conn.close()
+
+
+def test_aggregate_draft_sequence_dedups_same_side_postswap_move() -> None:
+    """When a hero moves from slot 4 (early) to slot 0 (late) on the same side, keep slot 0 and clear slot 4."""
+    from draftvision.ocr.draft import DraftResult, DraftSlot, aggregate_draft_sequence
+
+    def _slot(side: str, idx: int, ign: str, hero: str | None, conf: float | None = 1.0) -> DraftSlot:
+        return DraftSlot(
+            side=side,
+            slot=idx,
+            ign=ign,
+            hero=hero,
+            ign_confidence=1.0,
+            hero_confidence=conf if hero else None,
+            hero_match_kind="exact" if hero else None,
+        )
+
+    early = DraftResult(
+        blue_team="TLID",
+        red_team="FNOP",
+        blue_picks=[
+            _slot("blue", 0, "AeronnShikii", None),
+            _slot("blue", 1, "Widy", None),
+            _slot("blue", 2, "yehezkiel", None),
+            _slot("blue", 3, "Faviannn", "Carmilla"),
+            _slot("blue", 4, "Aran", "Granger"),
+        ],
+        red_picks=[
+            _slot("red", 0, "Kirk", None),
+            _slot("red", 1, "K1NGKONG", None),
+            _slot("red", 2, "Super Frince", None),
+            _slot("red", 3, "Brusko", "Alpha"),
+            _slot("red", 4, "Kelra", "Yve"),
+        ],
+        blue_bans=[None] * 5,
+        red_bans=[None] * 5,
+        fp_picks=None,
+        fp_full=None,
+    )
+    late = DraftResult(
+        blue_team="TLID",
+        red_team="FNOP",
+        blue_picks=[
+            _slot("blue", 0, "AeronnShikii", "Granger"),
+            _slot("blue", 1, "Widy", None),
+            _slot("blue", 2, "yehezkiel", None),
+            _slot("blue", 3, "Faviannn", None),
+            _slot("blue", 4, "Aran", None),
+        ],
+        red_picks=[
+            _slot("red", 0, "Kirk", "Irithel"),
+            _slot("red", 1, "K1NGKONG", "Alpha"),
+            _slot("red", 2, "Super Frince", None),
+            _slot("red", 3, "Brusko", "Khaleed"),
+            _slot("red", 4, "Kelra", None),
+        ],
+        blue_bans=[None] * 5,
+        red_bans=[None] * 5,
+        fp_picks=None,
+        fp_full=None,
+    )
+
+    agg = aggregate_draft_sequence([(300.0, early), (305.0, late)])
+    assert agg.blue_picks[0].hero == "Granger"
+    assert agg.blue_picks[3].hero == "Carmilla"
+    assert agg.blue_picks[4].hero is None
+    assert agg.red_picks[1].hero == "Alpha"
+    assert agg.red_picks[3].hero == "Khaleed"

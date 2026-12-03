@@ -522,10 +522,10 @@ def aggregate_draft_sequence(
     best_rt_c: Optional[float] = None
 
     ign_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float]]] = {}
-    hero_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float], Optional[str]]] = {}
+    hero_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float], Optional[str], float]] = {}
     ban_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float]]] = {}
 
-    for _, dr in ordered:
+    for ts, dr in ordered:
         if dr.blue_team is not None and (
             best_bt is None or (dr.blue_team_confidence or 0.0) >= (best_bt_c or -1.0)
         ):
@@ -542,17 +542,18 @@ def aggregate_draft_sequence(
                 if cur_ign is None or (slot.ign_confidence or 0.0) >= (cur_ic or -1.0):
                     ign_best[key] = (slot.ign, slot.ign_confidence)
             if slot.hero is not None:
-                cur_h, cur_hc, cur_mk = hero_best.get(key, (None, None, None))
+                cur_h, cur_hc, cur_mk, cur_ts = hero_best.get(key, (None, None, None, -1.0))
                 new_hc = slot.hero_confidence or 0.0
                 if cur_h is None:
-                    hero_best[key] = (slot.hero, slot.hero_confidence, slot.hero_match_kind)
+                    hero_best[key] = (slot.hero, slot.hero_confidence, slot.hero_match_kind, ts)
                 elif slot.hero == cur_h:
-                    if new_hc >= (cur_hc or -1.0):
-                        hero_best[key] = (slot.hero, slot.hero_confidence, slot.hero_match_kind)
+                    best_hc = slot.hero_confidence if new_hc >= (cur_hc or -1.0) else cur_hc
+                    best_mk = slot.hero_match_kind if new_hc >= (cur_hc or -1.0) else cur_mk
+                    hero_best[key] = (slot.hero, best_hc, best_mk, max(cur_ts, ts))
                 else:
                     # Hero changed across frames: allow a confident later post-swap frame to override!
                     if new_hc >= swap_override_conf or new_hc > (cur_hc or -1.0):
-                        hero_best[key] = (slot.hero, slot.hero_confidence, slot.hero_match_kind)
+                        hero_best[key] = (slot.hero, slot.hero_confidence, slot.hero_match_kind, ts)
 
         for side, bans, confs in (
             ("blue", dr.blue_bans, dr.blue_ban_confidences),
@@ -566,11 +567,29 @@ def aggregate_draft_sequence(
                 if cur_b is None or (b_conf or 0.0) >= (cur_bc or -1.0):
                     ban_best[(side, idx)] = (b_hero, b_conf)
 
+    # Same-side post-swap deduplication: if a hero moved from an earlier slot to a
+    # later slot on the same team, clear the stale earlier slot instead of nulling both.
+    for side in ("blue", "red"):
+        by_hero: Dict[str, List[Tuple[int, float]]] = {}
+        for idx in range(5):
+            h, _, _, h_ts = hero_best.get((side, idx), (None, None, None, -1.0))
+            if h is not None:
+                by_hero.setdefault(h, []).append((idx, h_ts))
+        for h, occ in by_hero.items():
+            if len(occ) <= 1:
+                continue
+            max_ts = max(t for _, t in occ)
+            newest = [idx for idx, t in occ if t == max_ts]
+            if len(newest) == 1:
+                for idx, t in occ:
+                    if t < max_ts:
+                        hero_best.pop((side, idx), None)
+
     picks_by_side: Dict[str, List[DraftSlot]] = {"blue": [], "red": []}
     for side in ("blue", "red"):
         for idx in range(5):
             ign, ic = ign_best.get((side, idx), (None, None))
-            hero, hc, mk = hero_best.get((side, idx), (None, None, None))
+            hero, hc, mk, _ = hero_best.get((side, idx), (None, None, None, -1.0))
             picks_by_side[side].append(
                 DraftSlot(
                     side=side,

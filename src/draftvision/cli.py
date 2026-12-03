@@ -277,13 +277,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         result = parse_draft_frame(img, profile, resolver, matcher=matcher)
         if args.db and args.match_id:
             conn = open_db(args.db)
+            existing_match = conn.execute(
+                "SELECT 1 FROM vod_matches WHERE match_id = ?",
+                (args.match_id,),
+            ).fetchone()
             save_draft_to_db(
                 conn,
                 args.match_id,
                 result,
                 vod_time_s=args.vod_time,
                 profile_name=profile.name,
-                source_url=args.image,
+                source_url=None if existing_match else args.image,
             )
             conn.close()
         print(json.dumps(result.as_dict(), indent=2))
@@ -326,7 +330,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         if args.db and args.match_id:
             conn = open_db(args.db)
-            ensure_match_row(conn, args.match_id, source_url=args.image, profile_name=profile.name)
+            existing_match = conn.execute(
+                "SELECT 1 FROM vod_matches WHERE match_id = ?",
+                (args.match_id,),
+            ).fetchone()
+            ensure_match_row(
+                conn,
+                args.match_id,
+                source_url=None if existing_match else args.image,
+                profile_name=profile.name,
+            )
             save_postgame_to_db(conn, args.match_id, result)
             conn.close()
         print(json.dumps(result.as_dict(), indent=2))
