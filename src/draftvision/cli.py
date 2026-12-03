@@ -5,12 +5,21 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import List, Optional
 
+import cv2
+
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
+from draftvision.ocr.draft import HeroResolver, PortraitTemplateMatcher, parse_draft_frame
+from draftvision.ocr.engines import RapidOCREngine, parse_game_clock
+from draftvision.ocr.postgame import parse_postgame_frame
+from draftvision.profiles import load_profile
+from draftvision.scene import SceneStateMachine, observe_frame
 from draftvision.schema import TABLE_NAMES, open_db
+from draftvision.video import stream_frames
 
 
 def _parse_timestamps(raw: str) -> List[float]:
@@ -56,6 +65,24 @@ def build_parser() -> argparse.ArgumentParser:
         default="300",
         help="Comma-separated seconds or MM:SS / HH:MM:SS timestamps (e.g. 180,05:00,12:30)",
     )
+
+    p_scan = sub.add_parser("scan-scenes", help="Stream frames via VideoToolbox and classify broadcast scenes")
+    p_scan.add_argument("--vod", required=True, help="Local MP4 path or YouTube VOD URL")
+    p_scan.add_argument("--profile", required=True, help="YAML layout profile path")
+    p_scan.add_argument("--fps", type=float, default=2.0, help="Frame sampling rate in Hz")
+    p_scan.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
+    p_scan.add_argument("--duration", type=float, default=10.0, help="Window duration in seconds")
+
+    p_draft = sub.add_parser("ocr-draft", help="Extract Draft teams, 10 IGNs, 10 picks, and 10 bans from a 1080p frame")
+    p_draft.add_argument("--image", required=True, help="Path to 1080p draft PNG/JPG")
+    p_draft.add_argument("--profile", required=True, help="YAML layout profile path")
+    p_draft.add_argument("--catalog", default="data/catalog/catalog.json", help="Synced catalog.json path")
+    p_draft.add_argument("--heroes-dir", default="data/assets/heroes", help="Synced hero portrait directory")
+
+    p_pg = sub.add_parser("ocr-postgame", help="Extract Post-Game 5v5 stats from a 1080p frame")
+    p_pg.add_argument("--image", required=True, help="Path to 1080p post-game PNG/JPG")
+    p_pg.add_argument("--profile", required=True, help="YAML layout profile path")
+    p_pg.add_argument("--catalog", default="data/catalog/catalog.json", help="Synced catalog.json path")
     return parser
 
 
@@ -83,6 +110,43 @@ def main(argv: Optional[List[str]] = None) -> int:
         timestamps = _parse_timestamps(args.timestamps)
         summary = calibrate_vod(args.vod, args.profile, args.out, timestamps=timestamps)
         print(json.dumps(summary, indent=2))
+        return 0
+
+    if args.command == "scan-scenes":
+        profile = load_profile(args.profile)
+        rapid = RapidOCREngine()
+        fsm = SceneStateMachine()
+        decisions = []
+
+        def _read_clock(crop):
+            text, conf = rapid.read_line(crop)
+            return (parse_game_clock(text), conf)
+
+        for frame in stream_frames(args.vod, fps=args.fps, start_s=args.start, duration_s=args.duration):
+            obs = observe_frame(frame.image_bgr, profile, _read_clock, frame_idx=frame.index, vod_time_s=frame.vod_time_s)
+            decisions.append(asdict(fsm.step(obs)))
+        print(json.dumps({"frames": len(decisions), "decisions": decisions}, indent=2))
+        return 0
+
+    if args.command == "ocr-draft":
+        profile = load_profile(args.profile)
+        resolver = HeroResolver.from_catalog(args.catalog)
+        matcher = PortraitTemplateMatcher(args.heroes_dir, resolver) if Path(args.heroes_dir).exists() else None
+        img = cv2.imread(args.image, cv2.IMREAD_COLOR)
+        if img is None:
+            raise RuntimeError(f"Could not read image {args.image}")
+        result = parse_draft_frame(img, profile, resolver, matcher=matcher)
+        print(json.dumps(result.as_dict(), indent=2))
+        return 0
+
+    if args.command == "ocr-postgame":
+        profile = load_profile(args.profile)
+        resolver = HeroResolver.from_catalog(args.catalog) if Path(args.catalog).exists() else None
+        img = cv2.imread(args.image, cv2.IMREAD_COLOR)
+        if img is None:
+            raise RuntimeError(f"Could not read image {args.image}")
+        result = parse_postgame_frame(img, profile, resolver=resolver)
+        print(json.dumps(result.as_dict(), indent=2))
         return 0
 
     return 2

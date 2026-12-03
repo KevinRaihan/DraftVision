@@ -1,0 +1,284 @@
+"""Explicit broadcast Scene State Machine with replay cutaway and monotonic clock guard."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from draftvision.profiles import LayoutProfile
+
+
+@dataclass(frozen=True)
+class SceneObservation:
+    frame_idx: int
+    vod_time_s: float
+    clock_s: Optional[float] = None
+    clock_confidence: float = 0.0
+    has_minimap: bool = False
+    has_replay_badge: bool = False
+    has_draft_ui: bool = False
+    has_postgame_ui: bool = False
+    has_scoreboard: bool = False
+    has_pause_ui: bool = False
+
+
+@dataclass(frozen=True)
+class SceneDecision:
+    frame_idx: int
+    vod_time_s: float
+    scene: str
+    is_valid: bool
+    game_clock_s: Optional[float]
+    clock_confidence: float
+    high_water_clock_s: Optional[float]
+    reason: str
+
+
+class SceneStateMachine:
+    """
+    Deterministic broadcast scene classifier guarding live telemetry against replays and cutaways.
+
+    Live HUD telemetry is only marked `is_valid=True` in `IN_GAME` and `SCOREBOARD`
+    when the clock is monotonic (no backward jump > `backward_jump_s`) and no replay
+    overlay is active.
+    """
+
+    def __init__(
+        self,
+        *,
+        backward_jump_s: float = 5.0,
+        replay_resume_tolerance_s: float = 2.0,
+        max_forward_jump_s: float = 90.0,
+        pause_hold_s: float = 6.0,
+        min_clock_confidence: float = 0.5,
+    ) -> None:
+        self.backward_jump_s = backward_jump_s
+        self.replay_resume_tolerance_s = replay_resume_tolerance_s
+        self.max_forward_jump_s = max_forward_jump_s
+        self.pause_hold_s = pause_hold_s
+        self.min_clock_confidence = min_clock_confidence
+
+        self.high_water_clock_s: Optional[float] = None
+        self.last_valid_vod_time_s: Optional[float] = None
+        self.last_clock_change_vod_s: Optional[float] = None
+        self.last_seen_clock_s: Optional[float] = None
+        self.replay_active: bool = False
+        self.last_scene: str = "UNKNOWN"
+
+    def step(self, obs: SceneObservation) -> SceneDecision:
+        clock = obs.clock_s if obs.clock_confidence >= self.min_clock_confidence else None
+        conf = obs.clock_confidence if clock is not None else 0.0
+
+        # Non-live full-screen broadcasts take precedence when no valid live HUD is active.
+        if obs.has_postgame_ui and not obs.has_minimap:
+            self.replay_active = False
+            self.last_scene = "POST_GAME"
+            return SceneDecision(
+                obs.frame_idx, obs.vod_time_s, "POST_GAME", False, None, 0.0, self.high_water_clock_s, "postgame_ui"
+            )
+
+        if obs.has_draft_ui and not obs.has_minimap:
+            self.replay_active = False
+            self.last_scene = "DRAFT"
+            return SceneDecision(
+                obs.frame_idx, obs.vod_time_s, "DRAFT", False, None, 0.0, self.high_water_clock_s, "draft_ui"
+            )
+
+        # Explicit replay badge freezes all live counters immediately.
+        if obs.has_replay_badge:
+            self.replay_active = True
+            self.last_scene = "REPLAY"
+            return SceneDecision(
+                obs.frame_idx, obs.vod_time_s, "REPLAY", False, None, 0.0, self.high_water_clock_s, "replay_badge"
+            )
+
+        # Explicit pause overlay.
+        if obs.has_pause_ui:
+            self.last_scene = "PAUSE"
+            return SceneDecision(
+                obs.frame_idx, obs.vod_time_s, "PAUSE", False, clock, conf, self.high_water_clock_s, "pause_ui"
+            )
+
+        # Monotonic game_clock_s guard.
+        if clock is not None and self.high_water_clock_s is not None:
+            if clock < self.high_water_clock_s - self.backward_jump_s:
+                self.replay_active = True
+                self.last_scene = "REPLAY"
+                return SceneDecision(
+                    obs.frame_idx,
+                    obs.vod_time_s,
+                    "REPLAY",
+                    False,
+                    None,
+                    0.0,
+                    self.high_water_clock_s,
+                    f"clock_backward_jump:{clock:.1f}<{self.high_water_clock_s:.1f}",
+                )
+
+            # Reject single-frame absurd forward OCR spikes without poisoning high_water_clock_s.
+            dt_vod = (
+                max(1.0, obs.vod_time_s - self.last_valid_vod_time_s)
+                if self.last_valid_vod_time_s is not None
+                else 1.0
+            )
+            allowed_forward = max(self.max_forward_jump_s, dt_vod * 1.5 + 15.0)
+            if clock > self.high_water_clock_s + allowed_forward:
+                self.last_scene = "UNKNOWN"
+                return SceneDecision(
+                    obs.frame_idx,
+                    obs.vod_time_s,
+                    "UNKNOWN",
+                    False,
+                    None,
+                    0.0,
+                    self.high_water_clock_s,
+                    f"clock_spike_rejected:{clock:.1f}>{self.high_water_clock_s:.1f}",
+                )
+
+        # Stay in REPLAY until the live clock catches back up to high_water_clock_s.
+        if self.replay_active:
+            if (
+                clock is not None
+                and obs.has_minimap
+                and (
+                    self.high_water_clock_s is None
+                    or clock >= self.high_water_clock_s - self.replay_resume_tolerance_s
+                )
+            ):
+                self.replay_active = False
+            else:
+                self.last_scene = "REPLAY"
+                return SceneDecision(
+                    obs.frame_idx, obs.vod_time_s, "REPLAY", False, None, 0.0, self.high_water_clock_s, "replay_hold"
+                )
+
+        # Live gameplay (or live scoreboard overlay).
+        if clock is not None and obs.has_minimap:
+            if self.last_seen_clock_s is None or abs(clock - self.last_seen_clock_s) >= 0.5:
+                self.last_seen_clock_s = clock
+                self.last_clock_change_vod_s = obs.vod_time_s
+            elif (
+                self.last_clock_change_vod_s is not None
+                and (obs.vod_time_s - self.last_clock_change_vod_s) >= self.pause_hold_s
+            ):
+                self.last_scene = "PAUSE"
+                return SceneDecision(
+                    obs.frame_idx, obs.vod_time_s, "PAUSE", False, clock, conf, self.high_water_clock_s, "clock_frozen"
+                )
+
+            if self.high_water_clock_s is None or clock > self.high_water_clock_s:
+                self.high_water_clock_s = clock
+            self.last_valid_vod_time_s = obs.vod_time_s
+
+            scene = "SCOREBOARD" if obs.has_scoreboard else "IN_GAME"
+            self.last_scene = scene
+            return SceneDecision(
+                obs.frame_idx, obs.vod_time_s, scene, True, clock, conf, self.high_water_clock_s, "live_clock_and_minimap"
+            )
+
+        # No live minimap/clock -> cutaway or intermission.
+        scene = "INTERMISSION" if self.high_water_clock_s is not None or self.last_scene != "UNKNOWN" else "INTERMISSION"
+        self.last_scene = scene
+        return SceneDecision(
+            obs.frame_idx, obs.vod_time_s, scene, False, None, 0.0, self.high_water_clock_s, "no_live_hud"
+        )
+
+
+def detect_minimap_present(frame_bgr: np.ndarray, profile: LayoutProfile) -> bool:
+    """Detect whether the Land of Dawn minimap occupies the top-left minimap ROI."""
+    h, w = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = profile.get("spatial", "minimap").to_pixels(w, h)
+    crop = frame_bgr[y1:y2, x1:x2]
+    if crop.size == 0:
+        return False
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    # Land of Dawn minimap has dark teal-green terrain/river pixels (H 55..115, S 25..210, V 25..180)
+    # plus high local edge structure from lanes and turrets.
+    terrain_mask = (
+        (hsv[:, :, 0] >= 55)
+        & (hsv[:, :, 0] <= 115)
+        & (hsv[:, :, 1] >= 25)
+        & (hsv[:, :, 1] <= 220)
+        & (hsv[:, :, 2] >= 25)
+        & (hsv[:, :, 2] <= 185)
+    )
+    terrain_frac = float(terrain_mask.mean())
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 60, 150)
+    edge_frac = float((edges > 0).mean())
+    return terrain_frac >= 0.22 and edge_frac >= 0.04
+
+
+def detect_draft_banner_heuristic(frame_bgr: np.ndarray, profile: LayoutProfile) -> bool:
+    """Fast heuristic for bottom-docked/full-screen draft pick panels when no minimap is present."""
+    if "draft" not in profile.groups:
+        return False
+    h, w = frame_bgr.shape[:2]
+    bp = profile.get("draft", "blue_picks").to_pixels(w, h)
+    rp = profile.get("draft", "red_picks").to_pixels(w, h)
+    left = frame_bgr[bp[1]:bp[3], bp[0]:bp[2]]
+    right = frame_bgr[rp[1]:rp[3], rp[0]:rp[2]]
+    if left.size == 0 or right.size == 0:
+        return False
+    # Draft pick strips have crisp vertical card separators (4 evenly spaced columns per side)
+    # and darker bottom text footers for IGN + Hero name.
+    left_footer = left[int(left.shape[0] * 0.80):, :]
+    right_footer = right[int(right.shape[0] * 0.80):, :]
+    dark_footer = (
+        float((cv2.cvtColor(left_footer, cv2.COLOR_BGR2GRAY) < 85).mean()) > 0.65
+        and float((cv2.cvtColor(right_footer, cv2.COLOR_BGR2GRAY) < 85).mean()) > 0.65
+    )
+    # Check vertical edge energy near the 4 internal 1/5 card boundaries on both sides.
+    def _card_edge_score(panel: np.ndarray) -> float:
+        gray = cv2.cvtColor(panel, cv2.COLOR_BGR2GRAY)
+        sobel_x = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+        pw = panel.shape[1]
+        scores = []
+        for k in range(1, 5):
+            cx = int(round(pw * k / 5.0))
+            band = sobel_x[:, max(0, cx - 4):min(pw, cx + 5)]
+            scores.append(float(band.mean()))
+        return float(np.mean(scores)) / max(1.0, float(sobel_x.mean()))
+
+    return dark_footer and _card_edge_score(left) > 1.15 and _card_edge_score(right) > 1.15
+
+
+def observe_frame(
+    frame_bgr: np.ndarray,
+    profile: LayoutProfile,
+    clock_reader: Callable[[np.ndarray], Tuple[Optional[float], float]],
+    *,
+    frame_idx: int,
+    vod_time_s: float,
+    replay_reader: Optional[Callable[[np.ndarray], bool]] = None,
+) -> SceneObservation:
+    """Build a SceneObservation from a raw 1080p frame using profile ROIs."""
+    h, w = frame_bgr.shape[:2]
+    has_minimap = detect_minimap_present(frame_bgr, profile)
+
+    clock_s: Optional[float] = None
+    clock_conf = 0.0
+    if has_minimap:
+        cx1, cy1, cx2, cy2 = profile.get("top_bar", "game_clock").to_pixels(w, h)
+        clock_crop = frame_bgr[cy1:cy2, cx1:cx2]
+        clock_s, clock_conf = clock_reader(clock_crop)
+
+    has_replay = False
+    if replay_reader is not None and "replay_badge" in profile.groups.get("spatial", {}):
+        rx1, ry1, rx2, ry2 = profile.get("spatial", "replay_badge").to_pixels(w, h)
+        has_replay = bool(replay_reader(frame_bgr[ry1:ry2, rx1:rx2]))
+
+    has_draft = False if has_minimap else detect_draft_banner_heuristic(frame_bgr, profile)
+
+    return SceneObservation(
+        frame_idx=frame_idx,
+        vod_time_s=vod_time_s,
+        clock_s=clock_s,
+        clock_confidence=clock_conf,
+        has_minimap=has_minimap,
+        has_replay_badge=has_replay,
+        has_draft_ui=has_draft,
+    )
