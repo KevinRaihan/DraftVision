@@ -141,3 +141,77 @@ def test_m6_draft_to_hud_slot_mapping_resolves_reversed_red_and_wires_spells_and
         ).fetchone()
         assert tuple(it_row) == (4, 0, "Windtalker")
     conn.close()
+
+
+def test_t0133_preswap_hero_kept_apart_null_slot_without_draft_hud_key_dedup_and_retry(tmp_path: Path, capsys) -> None:
+    """T-0133: draft_hero != hero, slot=NULL without draft, hud_slot dedup key prevents duplicates, retry recovers covered cards."""
+    from draftvision import cli
+    from draftvision.hud_slots import HudSlotMap, merge_hud_slot_mapping
+    from draftvision.ocr.draft import PortraitTemplateMatcher
+
+    m6_760 = REPO_ROOT / "outputs" / "item_scan" / "m6_760s.png"
+    if not (M6_DRAFT_FRAME.exists() and M6_LIVE_FRAME.exists() and M6_TOAST_FRAME.exists() and m6_760.exists()):
+        pytest.skip("local M6 fixtures not present")
+
+    profile = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    resolver = HeroResolver.from_catalog(CATALOG_PATH)
+    matcher = PortraitTemplateMatcher(REPO_ROOT / "data" / "assets" / "heroes", resolver)
+
+    # 1. Pre-swap draft frame keeps draft_hero apart; vod_players.hero stays NULL (never Kelra=Yve!).
+    draft = parse_draft_frame(cv2.imread(str(M6_DRAFT_FRAME), cv2.IMREAD_COLOR), profile, resolver, matcher=matcher)
+    db_path = tmp_path / "t0133.db"
+
+    # Build tiny 6s clip of m6_1020 toast frame (Red HUD slot 0 = Kelra buying Windtalker).
+    import subprocess
+    clip_path = tmp_path / "toast.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y", "-loop", "1", "-t", "6", "-i", str(M6_TOAST_FRAME),
+            "-vf", "scale=1920:1080,setsar=1,format=yuv420p,fps=10",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", str(clip_path),
+        ],
+        check=True,
+    )
+
+    # 2. Run analyze-items WITHOUT draft: slot MUST be NULL, hud_slot=0, key uses h0.
+    rc1 = cli.main([
+        "analyze-items", "--vod", str(clip_path), "--profile", str(REPO_ROOT / "profiles" / "m6_world.yaml"),
+        "--catalog", str(CATALOG_PATH), "--items-dir", str(ITEMS_DIR),
+        "--fps", "1", "--duration", "6", "--db", str(db_path), "--match-id", "m133",
+    ])
+    assert rc1 == 0
+    capsys.readouterr()
+    conn = open_db(db_path)
+    rows1 = conn.execute("SELECT side, slot, hud_slot, hero, item_name, dedup_key FROM vod_item_purchases").fetchall()
+    assert len(rows1) == 1
+    assert rows1[0]["slot"] is None and rows1[0]["hud_slot"] == 0 and rows1[0]["hero"] is None
+    assert ":h0:" in rows1[0]["dedup_key"]
+
+    # 3. Save pre-swap draft (hero MUST stay NULL while draft_hero holds picks) and rerun analyze-items:
+    #    MUST update existing row in place (STILL 1 row, NOT 2 duplicate rows for Kirk and Kelra!).
+    save_draft_to_db(conn, "m133", draft, vod_time_s=300.0, profile_name="m6_world")
+    kelra_row = conn.execute("SELECT slot, draft_hero, hero FROM vod_players WHERE match_id='m133' AND ign='Kelra'").fetchone()
+    assert kelra_row["slot"] == 4 and kelra_row["draft_hero"] == "Yve" and kelra_row["hero"] is None
+    conn.close()
+
+    rc2 = cli.main([
+        "analyze-items", "--vod", str(clip_path), "--profile", str(REPO_ROOT / "profiles" / "m6_world.yaml"),
+        "--catalog", str(CATALOG_PATH), "--items-dir", str(ITEMS_DIR),
+        "--fps", "1", "--duration", "6", "--db", str(db_path), "--match-id", "m133",
+    ])
+    assert rc2 == 0
+    capsys.readouterr()
+    conn = open_db(db_path)
+    rows2 = conn.execute("SELECT side, slot, hud_slot, hero, item_name, dedup_key FROM vod_item_purchases").fetchall()
+    assert len(rows2) == 1
+    assert rows2[0]["slot"] == 4 and rows2[0]["hud_slot"] == 0 and rows2[0]["hero"] is None
+    conn.close()
+
+    # 4. Covered cards on m6_760s (only 6/10 resolved, Kelra=None) recover cleanly to 10/10 on frame_720s via merge!
+    draft_players = draft_players_from_result(draft, heroes_are_final=False)
+    sm_partial = merge_hud_slot_mapping(HudSlotMap({}), cv2.imread(str(m6_760)), profile, draft_players)
+    assert sm_partial.resolved_count() < 10
+    assert sm_partial.canonical_slot("red", 0) is None
+    sm_full = merge_hud_slot_mapping(sm_partial, cv2.imread(str(M6_LIVE_FRAME)), profile, draft_players)
+    assert sm_full.resolved_count() == 10
+    assert sm_full.canonical_slot("red", 0) == 4  # Kelra recovered!

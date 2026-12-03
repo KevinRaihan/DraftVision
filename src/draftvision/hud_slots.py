@@ -32,6 +32,7 @@ class DraftPlayerRef:
     slot: int
     ign: Optional[str]
     hero: Optional[str] = None
+    draft_hero: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -337,16 +338,154 @@ def resolve_hud_slot_mapping(
     return HudSlotMap(bindings=bindings)
 
 
-def draft_players_from_result(draft: DraftResult) -> List[DraftPlayerRef]:
+def merge_hud_slot_mapping(
+    existing: Optional[HudSlotMap],
+    frame_bgr: np.ndarray,
+    profile: LayoutProfile,
+    draft_players: Sequence[DraftPlayerRef],
+    *,
+    vision_engine: Optional[AppleVisionEngine] = None,
+    min_similarity: float = 0.68,
+    min_margin: float = 0.08,
+) -> HudSlotMap:
+    """Retry unresolved HUD cards on a later frame and merge newly resolved bindings without losing prior ones."""
+    if existing is not None and existing.resolved_count() >= 10:
+        return existing
+    fresh = resolve_hud_slot_mapping(
+        frame_bgr,
+        profile,
+        draft_players,
+        vision_engine=vision_engine,
+        min_similarity=min_similarity,
+        min_margin=min_margin,
+    )
+    if existing is None or not existing.bindings:
+        return fresh
+
+    merged = dict(existing.bindings)
+    for side in ("blue", "red"):
+        used_canonical = {
+            b.canonical_slot
+            for (s, _), b in merged.items()
+            if s == side and b.canonical_slot is not None
+        }
+        for hud_slot in range(5):
+            cur = merged.get((side, hud_slot))
+            if cur is not None and cur.canonical_slot is not None:
+                continue
+            cand = fresh.bindings.get((side, hud_slot))
+            if cand is not None and cand.canonical_slot is not None and cand.canonical_slot not in used_canonical:
+                merged[(side, hud_slot)] = cand
+                used_canonical.add(cand.canonical_slot)
+            elif cur is None and cand is not None:
+                merged[(side, hud_slot)] = cand
+    return HudSlotMap(bindings=merged)
+
+
+def resolve_played_heroes_from_hud_portraits(
+    frame_bgr: np.ndarray,
+    profile: LayoutProfile,
+    slot_map: HudSlotMap,
+    *,
+    portrait_matcher,
+    blue_draft_pool: Sequence[str] = (),
+    red_draft_pool: Sequence[str] = (),
+    min_score: float = 0.48,
+    min_margin: float = 0.08,
+) -> Dict[Tuple[str, int], Tuple[str, float]]:
+    """Match live HUD circular portraits within each team's 5 drafted heroes (T-0133, NULL when unsure).
+
+    Returns `{(side, hud_slot): (hero, confidence)}` for confidently matched slots and updates
+    `slot_map.bindings` in place where `hero` was previously `None`.
+    """
+    from draftvision.detectors.minimap import get_hud_portrait_boxes
+
+    if portrait_matcher is None:
+        return {}
+    h, w = frame_bgr.shape[:2]
+    boxes = get_hud_portrait_boxes(profile, w, h)
+    resolved: Dict[Tuple[str, int], Tuple[str, float]] = {}
+
+    for side, pool in (("blue", blue_draft_pool), ("red", red_draft_pool)):
+        side_boxes = boxes.get(f"{side}_portraits") or []
+        clean_pool = list(dict.fromkeys(p for p in pool if p))
+        if len(side_boxes) != 5 or not clean_pool:
+            continue
+        # Score each HUD portrait against that team's drafted heroes only.
+        mat: List[Dict[str, float]] = []
+        for x1, y1, x2, y2 in side_boxes:
+            crop = frame_bgr[y1:y2, x1:x2]
+            mat.append(portrait_matcher.score_hud_portrait(crop, candidate_heroes=clean_pool))
+
+        # Exact optimal 1-to-1 assignment within the team's drafted pool.
+        best_total = -1.0
+        best_assign: Tuple[Optional[str], ...] = (None,) * 5
+
+        def _dfs(idx: int, used: set[str], acc: float, cur: List[Optional[str]]) -> None:
+            nonlocal best_total, best_assign
+            if idx == 5:
+                if acc > best_total:
+                    best_total = acc
+                    best_assign = tuple(cur)
+                return
+            cur.append(None)
+            _dfs(idx + 1, used, acc, cur)
+            cur.pop()
+            for hero, sc in mat[idx].items():
+                if hero in used or sc < min_score:
+                    continue
+                used.add(hero)
+                cur.append(hero)
+                _dfs(idx + 1, used, acc + sc, cur)
+                cur.pop()
+                used.remove(hero)
+
+        _dfs(0, set(), 0.0, [])
+        for hud_slot, hero in enumerate(best_assign):
+            if hero is None:
+                continue
+            sc = mat[hud_slot].get(hero, 0.0)
+            rivals = [v for k, v in mat[hud_slot].items() if k != hero]
+            second = max(rivals) if rivals else 0.0
+            if sc >= min_score and (sc - second) >= min_margin:
+                resolved[(side, hud_slot)] = (hero, round(sc, 4))
+                cur_b = slot_map.bindings.get((side, hud_slot))
+                if cur_b is not None and cur_b.hero is None:
+                    slot_map.bindings[(side, hud_slot)] = HudSlotBinding(
+                        side=cur_b.side,
+                        hud_slot=cur_b.hud_slot,
+                        canonical_slot=cur_b.canonical_slot,
+                        ign=cur_b.ign,
+                        hero=hero,
+                        hud_ign_raw=cur_b.hud_ign_raw,
+                        confidence=cur_b.confidence,
+                    )
+    return resolved
+
+
+def draft_players_from_result(
+    draft: DraftResult,
+    *,
+    heroes_are_final: bool = False,
+) -> List[DraftPlayerRef]:
     return [
-        DraftPlayerRef(side=s.side, slot=s.slot, ign=s.ign, hero=s.hero)
+        DraftPlayerRef(
+            side=s.side,
+            slot=s.slot,
+            ign=s.ign,
+            hero=s.hero if heroes_are_final else None,
+            draft_hero=s.hero,
+        )
         for s in (*draft.blue_picks, *draft.red_picks)
     ]
 
 
 def load_draft_players_from_db(conn: sqlite3.Connection, match_id: str) -> List[DraftPlayerRef]:
     rows = conn.execute(
-        "SELECT side, slot, ign, hero FROM vod_players WHERE match_id = ? ORDER BY side, slot",
+        "SELECT side, slot, ign, hero, draft_hero FROM vod_players WHERE match_id = ? ORDER BY side, slot",
         (match_id,),
     ).fetchall()
-    return [DraftPlayerRef(side=r[0], slot=int(r[1]), ign=r[2], hero=r[3]) for r in rows]
+    return [
+        DraftPlayerRef(side=r[0], slot=int(r[1]), ign=r[2], hero=r[3], draft_hero=r[4])
+        for r in rows
+    ]

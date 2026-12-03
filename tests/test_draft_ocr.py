@@ -137,8 +137,10 @@ def test_ban_collision_guard_and_idempotent_save_draft_to_db():
     save_draft_to_db(conn, "m6_g5", empty_draft, vod_time_s=305.0, profile_name="m6_world")
     m = conn.execute("SELECT blue_team, red_team, fp_picks FROM vod_matches WHERE match_id='m6_g5'").fetchone()
     assert m["blue_team"] == "TLID" and m["red_team"] == "FNOP" and m["fp_picks"] is not None and len(m["fp_picks"]) == 64
-    p0 = conn.execute("SELECT ign, hero FROM vod_players WHERE match_id='m6_g5' AND side='blue' AND slot=0").fetchone()
-    assert p0["ign"] == "B0" and p0["hero"] == "Zhuxin"
+    p0 = conn.execute(
+        "SELECT ign, draft_hero, hero FROM vod_players WHERE match_id='m6_g5' AND side='blue' AND slot=0"
+    ).fetchone()
+    assert p0["ign"] == "B0" and p0["draft_hero"] == "Zhuxin" and p0["hero"] is None
     conn.close()
 
 
@@ -242,11 +244,17 @@ def test_save_draft_keeps_higher_confidence_nulls_cross_frame_conflicts_and_pers
     assert (m["blue_team"], m["blue_team_confidence"]) == ("TLID", 0.96)
     assert (m["red_team"], m["red_team_confidence"]) == ("FNOP_BETTER", 0.99)
 
-    # Higher-confidence Fanny (0.98) and Aeronn (0.95) kept over Ling (0.60) / WrongIGN (0.50).
+    # Higher-confidence Fanny (0.98) and Aeronn (0.95) kept over Ling (0.60) / WrongIGN (0.50);
+    # T-0133: draft card hero lives in draft_hero while played hero stays NULL until post-swap confirmation.
     p_b0 = conn.execute(
-        "SELECT ign, hero, hero_confidence FROM vod_players WHERE match_id='m_conf' AND side='blue' AND slot=0"
+        "SELECT ign, draft_hero, draft_hero_confidence, hero FROM vod_players WHERE match_id='m_conf' AND side='blue' AND slot=0"
     ).fetchone()
-    assert (p_b0["ign"], p_b0["hero"], p_b0["hero_confidence"]) == ("Aeronn", "Fanny", 0.98)
+    assert (p_b0["ign"], p_b0["draft_hero"], p_b0["draft_hero_confidence"], p_b0["hero"]) == (
+        "Aeronn",
+        "Fanny",
+        0.98,
+        None,
+    )
 
     # Higher-confidence ban Hayabusa (0.89) kept over Joy (0.62).
     ban_b1 = conn.execute(
@@ -256,9 +264,9 @@ def test_save_draft_keeps_higher_confidence_nulls_cross_frame_conflicts_and_pers
 
     # Cross-frame duplicate pick Hylos (blue:1 and red:1) nulled on BOTH slots!
     hylos_rows = conn.execute(
-        "SELECT hero FROM vod_players WHERE match_id='m_conf' AND ((side='blue' AND slot=1) OR (side='red' AND slot=1))"
+        "SELECT draft_hero, hero FROM vod_players WHERE match_id='m_conf' AND ((side='blue' AND slot=1) OR (side='red' AND slot=1))"
     ).fetchall()
-    assert [r["hero"] for r in hylos_rows] == [None, None]
+    assert [(r["draft_hero"], r["hero"]) for r in hylos_rows] == [(None, None), (None, None)]
 
     # Cross-frame ban Chou collides with pick Chou (red:2) -> ban removed!
     chou_ban = conn.execute(

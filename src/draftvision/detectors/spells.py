@@ -98,7 +98,9 @@ class SpellEvent:
         if self.dedup_key and self.dedup_key.strip():
             return self.dedup_key.strip()
         tag = (self.spell_name or "ult").lower()
-        slot_key = str(self.slot) if self.slot is not None else f"h{self.hud_slot}"
+        # T-0133: Always key on physical HUD row (`h{hud_slot}`) so pre-draft & post-draft reruns converge!
+        eff_hud = self.hud_slot if self.hud_slot is not None else self.slot
+        slot_key = f"h{eff_hud}" if eff_hud is not None else "h?"
         # Key SPELL_USED on quantized estimated_ready_s when known so cutaways & overlapping reruns converge (T-0116).
         if self.event_type == "SPELL_USED" and self.estimated_ready_s is not None:
             ready_bucket = int(round(self.estimated_ready_s / 8.0) * 8)
@@ -1214,7 +1216,13 @@ def save_spell_events_to_db(
                 vod_time_s, game_clock_s, t_cast_s, t_cast_min_s, t_cast_max_s,
                 observed_cd_s, estimated_ready_s, cooldown_source, confidence, dedup_key
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(match_id, dedup_key) DO NOTHING
+            ON CONFLICT(match_id, dedup_key) DO UPDATE SET
+                slot = COALESCE(excluded.slot, vod_spell_events.slot),
+                hero = COALESCE(excluded.hero, vod_spell_events.hero)
+            WHERE (
+                (excluded.slot IS NOT NULL AND vod_spell_events.slot IS NULL)
+                OR (excluded.hero IS NOT NULL AND vod_spell_events.hero IS NULL)
+            )
             """,
             (
                 match_id,

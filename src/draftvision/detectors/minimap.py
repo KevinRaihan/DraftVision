@@ -412,8 +412,9 @@ class MinimapHeroTracker:
         slot_map=None,
     ) -> None:
         """Build skin-exact in-match minimap templates directly from alive HUD side-strip portraits."""
+        use_map = slot_map is not None and slot_map.resolved_count() > 0
         for (side, hud_slot), crop in alive_portraits.items():
-            if slot_map is not None:
+            if use_map:
                 c_slot = slot_map.canonical_slot(side, hud_slot)
                 if c_slot is None:
                     continue
@@ -586,8 +587,9 @@ class MinimapHeroTracker:
                 auto_hud_dead = det_dead
 
         combined_hud_dead = set(hud_dead_slots or ()) | auto_hud_dead
+        use_map = slot_map is not None and slot_map.resolved_count() > 0
         for side, hud_slot in combined_hud_dead:
-            if slot_map is not None:
+            if use_map:
                 c_slot = slot_map.canonical_slot(side, hud_slot)
                 if c_slot is not None:
                     dead_set.add((side, c_slot))

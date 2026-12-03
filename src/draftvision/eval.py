@@ -126,8 +126,11 @@ def evaluate_match_against_gt(
                 gt_picks.append((side, slot, str(hero).strip().lower()))
     if gt_picks:
         pred_players = {
-            (r["side"], int(r["slot"])): (r["hero"] or "").strip().lower()
-            for r in conn.execute("SELECT side, slot, hero FROM vod_players WHERE match_id = ?", (match_id,))
+            (r["side"], int(r["slot"])): (r["eff_hero"] or "").strip().lower()
+            for r in conn.execute(
+                "SELECT side, slot, COALESCE(hero, draft_hero) AS eff_hero FROM vod_players WHERE match_id = ?",
+                (match_id,),
+            )
         }
         hits = sum(1 for side, slot, h in gt_picks if pred_players.get((side, slot)) == h)
         draft_acc = round(hits / len(gt_picks), 4)

@@ -11,6 +11,7 @@ import numpy as np
 import yaml
 
 VALID_DRAFT_LAYOUTS = ("bottom_dock", "side_columns")
+VALID_DRAFT_CARD_STYLES = ("horizontal_footer", "vertical_hero")
 VALID_HUD_LAYOUTS = ("side_strips", "bottom_bar")
 VALID_POSTGAME_LAYOUTS = ("standard_table", "mirrored_cards")
 
@@ -53,6 +54,7 @@ class LayoutProfile:
     region: str = "GLOBAL"
     season: str = ""
     draft_layout: str = "side_columns"
+    draft_card_style: str = "horizontal_footer"
     hud_layout: str = "side_strips"
     postgame_layout: str = "standard_table"
     postgame_bands: Dict[str, Tuple[float, float]] = field(default_factory=dict)
@@ -143,6 +145,12 @@ def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> Layo
     if draft_layout not in VALID_DRAFT_LAYOUTS:
         raise ValueError(f"Invalid draft_layout {draft_layout!r} in {profile_path}")
 
+    draft_card_style = str(
+        raw.get("draft_card_style") or (parent.draft_card_style if parent else "horizontal_footer")
+    )
+    if draft_card_style not in VALID_DRAFT_CARD_STYLES:
+        raise ValueError(f"Invalid draft_card_style {draft_card_style!r} in {profile_path}")
+
     hud_layout = str(raw.get("hud_layout") or (parent.hud_layout if parent else "side_strips"))
     if hud_layout not in VALID_HUD_LAYOUTS:
         raise ValueError(f"Invalid hud_layout {hud_layout!r} in {profile_path}")
@@ -174,6 +182,7 @@ def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> Layo
         region=region,
         season=season,
         draft_layout=draft_layout,
+        draft_card_style=draft_card_style,
         hud_layout=hud_layout,
         postgame_layout=postgame_layout,
         postgame_bands=postgame_bands,

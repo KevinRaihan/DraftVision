@@ -558,8 +558,8 @@ class PlayerInventoryTracker:
     ) -> str:
         t_ref = clock_s if clock_s is not None else vod_time_s
         bucket = int(round((t_ref // 15.0) * 15.0))
-        slot_key = str(self.canonical_slot) if self.canonical_slot is not None else f"h{self.slot}"
-        return f"item:{self.side}:{slot_key}:{equip_id}:{action}:c{copy_num}:t{bucket}"
+        # T-0133: Always key on physical HUD row (`h{hud_slot}`) so pre-draft & post-draft reruns converge!
+        return f"item:{self.side}:h{self.slot}:{equip_id}:{action}:c{copy_num}:t{bucket}"
 
     def observe_grid(
         self,
@@ -870,6 +870,8 @@ def save_item_purchases_to_db(
                 game_clock_s, vod_time_s, team_gold, confidence, dedup_key
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(match_id, dedup_key) DO UPDATE SET
+                slot = COALESCE(excluded.slot, vod_item_purchases.slot),
+                hero = COALESCE(excluded.hero, vod_item_purchases.hero),
                 source = CASE WHEN excluded.source = 'reconciled' THEN 'reconciled' ELSE vod_item_purchases.source END,
                 action = CASE WHEN excluded.action = 'upgraded' THEN 'upgraded' ELSE vod_item_purchases.action END,
                 replaced_equip_ids_json = COALESCE(excluded.replaced_equip_ids_json, vod_item_purchases.replaced_equip_ids_json),
@@ -884,7 +886,9 @@ def save_item_purchases_to_db(
                     ELSE vod_item_purchases.confidence
                 END
             WHERE (
-                (excluded.source = 'reconciled' AND vod_item_purchases.source != 'reconciled')
+                (excluded.slot IS NOT NULL AND vod_item_purchases.slot IS NULL)
+                OR (excluded.hero IS NOT NULL AND vod_item_purchases.hero IS NULL)
+                OR (excluded.source = 'reconciled' AND vod_item_purchases.source != 'reconciled')
                 OR (excluded.action = 'upgraded' AND vod_item_purchases.action != 'upgraded')
                 OR (excluded.confidence IS NOT NULL AND (vod_item_purchases.confidence IS NULL OR excluded.confidence > vod_item_purchases.confidence))
             )

@@ -268,3 +268,117 @@ def test_aggregate_draft_sequence_dedups_same_side_postswap_move() -> None:
     assert agg.blue_picks[4].hero is None
     assert agg.red_picks[1].hero == "Alpha"
     assert agg.red_picks[3].hero == "Khaleed"
+
+
+def test_t0136_analyze_match_real_mpl_draft_results_and_m6_lineup_all_10_heroes(tmp_path: Path, capsys) -> None:
+    """T-0136 + T-0133 end-to-end CLI proof on real MPL GF and M6 draft + lineup + gameplay + results clips."""
+    import subprocess
+
+    mpl_files = [
+        REPO_ROOT / "outputs" / "phase3_cal" / "mpl_10040s.png",
+        REPO_ROOT / "outputs" / "phase3_cal" / "mpl_10080s.png",
+        REPO_ROOT / "outputs" / "mpl_s16_gf" / "gf_10200.png",
+        REPO_ROOT / "outputs" / "phase3_cal" / "mpl_11735s.png",
+    ]
+    m6_files = [
+        REPO_ROOT / "outputs" / "calibrate_m6_g5" / "frame_300s.png",
+        REPO_ROOT / "outputs" / "phase3_cal" / "m6_305s.png",
+        REPO_ROOT / "outputs" / "phase3_cal" / "m6_345s.png",
+        REPO_ROOT / "outputs" / "calibrate_m6_g5" / "frame_720s.png",
+    ]
+    if not all(p.exists() for p in (*mpl_files, *m6_files)):
+        pytest.skip("local real calibration frames missing")
+
+    def _build_clip(out_mp4: Path, segments: list[tuple[Path, int]]) -> None:
+        ins: list[str] = []
+        for p, dur in segments:
+            ins.extend(["-loop", "1", "-t", str(dur), "-i", str(p)])
+        n = len(segments)
+        filt = (
+            "".join(f"[{i}]scale=1920:1080,setsar=1,format=yuv420p[v{i}];" for i in range(n))
+            + "".join(f"[v{i}]" for i in range(n))
+            + f"concat=n={n}:v=1,fps=10"
+        )
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", *ins, "-filter_complex", filt, "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", str(out_mp4)],
+            check=True,
+        )
+
+    # 1. MPL ID S16 GF Game 1: draft (10040s+10080s) + gameplay (10200s) + results (11735s) via --profile auto!
+    mpl_mp4 = tmp_path / "mpl_gf_e2e.mp4"
+    mpl_db = tmp_path / "mpl_gf_e2e.db"
+    _build_clip(mpl_mp4, [(mpl_files[0], 4), (mpl_files[1], 4), (mpl_files[2], 6), (mpl_files[3], 4)])
+    rc_mpl = cli_main([
+        "analyze-match", "--vod", str(mpl_mp4), "--profile", "auto",
+        "--profiles-dir", str(REPO_ROOT / "profiles"),
+        "--catalog", str(REPO_ROOT / "data" / "catalog" / "catalog.json"),
+        "--heroes-dir", str(REPO_ROOT / "data" / "assets" / "heroes"),
+        "--spells-dir", str(REPO_ROOT / "data" / "assets" / "spells"),
+        "--items-dir", str(REPO_ROOT / "data" / "assets" / "items"),
+        "--fps", "1", "--db", str(mpl_db), "--match-id", "mpl_e2e",
+    ])
+    mpl_out = json.loads(capsys.readouterr().out)
+    assert rc_mpl == 0
+    assert mpl_out["profile"] == "mpl_id_s16_gf"
+    assert mpl_out["draft_frames_parsed"] >= 2
+    assert mpl_out["postgame_frames_parsed"] == 1
+    assert mpl_out["hud_slot_map_resolved"] == 10
+
+    conn = open_db(mpl_db)
+    m_row = conn.execute("SELECT blue_team, red_team, winner_side, fp_unordered FROM vod_matches WHERE match_id='mpl_e2e'").fetchone()
+    assert (m_row["blue_team"], m_row["red_team"], m_row["winner_side"]) == ("ONIC", "AE", "red")
+    assert m_row["fp_unordered"] is not None
+    assert conn.execute("SELECT COUNT(*) FROM vod_player_postgame WHERE match_id='mpl_e2e'").fetchone()[0] == 10
+    mpl_players = {
+        (r["side"], int(r["slot"])): (r["ign"], r["hero"])
+        for r in conn.execute("SELECT side, slot, ign, hero FROM vod_players WHERE match_id='mpl_e2e'")
+    }
+    assert {k: v[1] for k, v in mpl_players.items()} == {
+        ("blue", 0): "Pharsa",
+        ("blue", 1): "Uranus",
+        ("blue", 2): "Lancelot",
+        ("blue", 3): "Harith",
+        ("blue", 4): "Grock",
+        ("red", 0): "Khaleed",
+        ("red", 1): "Yu Zhong",
+        ("red", 2): "Granger",
+        ("red", 3): "Kimmy",
+        ("red", 4): "Hayabusa",
+    }
+    conn.close()
+
+    # 2. M6 World GF Game 5: draft (300s + 305s) + post-swap line-up (345s) + live HUD (720s) -> ALL 10 EXACT FINAL HEROES!
+    m6_mp4 = tmp_path / "m6_e2e.mp4"
+    m6_db = tmp_path / "m6_e2e.db"
+    _build_clip(m6_mp4, [(m6_files[0], 4), (m6_files[1], 4), (m6_files[2], 4), (m6_files[3], 6)])
+    rc_m6 = cli_main([
+        "analyze-match", "--vod", str(m6_mp4), "--profile", str(REPO_ROOT / "profiles" / "m6_world.yaml"),
+        "--catalog", str(REPO_ROOT / "data" / "catalog" / "catalog.json"),
+        "--heroes-dir", str(REPO_ROOT / "data" / "assets" / "heroes"),
+        "--spells-dir", str(REPO_ROOT / "data" / "assets" / "spells"),
+        "--items-dir", str(REPO_ROOT / "data" / "assets" / "items"),
+        "--fps", "1", "--db", str(m6_db), "--match-id", "m6_e2e",
+    ])
+    m6_out = json.loads(capsys.readouterr().out)
+    assert rc_m6 == 0
+    assert m6_out["hud_slot_map_resolved"] == 10
+
+    conn = open_db(m6_db)
+    m6_players = {
+        r["ign"]: (r["side"], r["slot"], r["hud_slot"], r["hero"])
+        for r in conn.execute("SELECT side, slot, hud_slot, ign, hero FROM vod_players WHERE match_id='m6_e2e'")
+    }
+    assert m6_players == {
+        "AeronnShikii": ("blue", 0, 0, "Granger"),
+        "Widy": ("blue", 1, 1, "Carmilla"),
+        "yehezkiel": ("blue", 2, 2, "Zhuxin"),
+        "Faviannn": ("blue", 3, 3, "Hayabusa"),
+        "Aran": ("blue", 4, 4, "Hilda"),
+        "Kirk": ("red", 0, 4, "Edith"),
+        "K1NGKONG": ("red", 1, 3, "Alpha"),
+        "Super Frince": ("red", 2, 2, "Yve"),
+        "Brusko": ("red", 3, 1, "Khaleed"),
+        "Kelra": ("red", 4, 0, "Irithel"),
+    }
+    assert conn.execute("SELECT fp_picks FROM vod_matches WHERE match_id='m6_e2e'").fetchone()[0] is not None
+    conn.close()

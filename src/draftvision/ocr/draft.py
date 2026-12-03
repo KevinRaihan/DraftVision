@@ -139,7 +139,7 @@ def _edit_distance_at_most_one(a: str, b: str) -> bool:
 
 
 class PortraitTemplateMatcher:
-    """Circular-masked NCC matcher against locally synced Rone Arena hero portraits."""
+    """Circular-masked NCC and inscribed-square splash matcher against locally synced hero portraits."""
 
     def __init__(
         self,
@@ -150,7 +150,11 @@ class PortraitTemplateMatcher:
     ) -> None:
         self.size = size
         self._templates: List[Tuple[str, np.ndarray]] = []
+        self._color_squares: Dict[str, np.ndarray] = {}
+        self._color_64: Dict[str, np.ndarray] = {}
         self._mask = self._build_circular_mask(size)
+        yy, xx = np.ogrid[:64, :64]
+        self._mask_64_u8 = (((xx - 31.5) ** 2 + (yy - 31.5) ** 2) <= (24.0**2)).astype(np.uint8) * 255
         root = Path(heroes_dir)
         if not root.exists():
             return
@@ -164,6 +168,10 @@ class PortraitTemplateMatcher:
             resized = cv2.resize(img, (size, size), interpolation=cv2.INTER_AREA)
             gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY).astype(np.float32)
             self._templates.append((canonical, self._normalize(gray)))
+            hh, ww = img.shape[:2]
+            margin = max(1, int(round(min(hh, ww) * 0.15)))
+            self._color_squares[canonical] = img[margin : hh - margin, margin : ww - margin]
+            self._color_64[canonical] = cv2.resize(img, (64, 64), interpolation=cv2.INTER_AREA)
 
     @staticmethod
     def _build_circular_mask(size: int) -> np.ndarray:
@@ -211,6 +219,190 @@ class PortraitTemplateMatcher:
         if best_hero is None or best_score < min_score or (best_score - second_score) < min_margin:
             return (None, max(0.0, round(best_score, 4)))
         return (best_hero, min(1.0, round(best_score, 4)))
+
+    def score_splash(
+        self,
+        crop_bgr: np.ndarray,
+        *,
+        candidate_heroes: Optional[Iterable[str]] = None,
+        scales: Sequence[int] = (24, 34, 46, 58),
+    ) -> Dict[str, float]:
+        """Multi-scale inscribed-square color+NCC splash portrait similarity (2x downscaled)."""
+        if not self._color_squares or crop_bgr is None or crop_bgr.size == 0:
+            return {}
+        ch, cw = crop_bgr.shape[:2]
+        if ch < 24 or cw < 24:
+            return {}
+        card_s = cv2.resize(crop_bgr, (max(16, cw // 2), max(16, ch // 2)), interpolation=cv2.INTER_AREA)
+        if float(cv2.cvtColor(card_s, cv2.COLOR_BGR2GRAY).std()) < 10.0:
+            return {}
+        pool = (
+            [h for h in candidate_heroes if h in self._color_squares]
+            if candidate_heroes is not None
+            else list(self._color_squares.keys())
+        )
+        scores: Dict[str, float] = {}
+        for hero in pool:
+            sq = self._color_squares[hero]
+            best_s = -1.0
+            for t0_img in (sq, cv2.flip(sq, 1)):
+                for sz in scales:
+                    if sz > card_s.shape[0] or sz > card_s.shape[1]:
+                        continue
+                    t = cv2.resize(t0_img, (sz, sz), interpolation=cv2.INTER_AREA)
+                    r1 = cv2.matchTemplate(card_s, t, cv2.TM_CCOEFF_NORMED)
+                    r2 = 1.0 - cv2.matchTemplate(card_s, t, cv2.TM_SQDIFF_NORMED)
+                    v = float((0.55 * r1 + 0.45 * r2).max())
+                    if v > best_s:
+                        best_s = v
+            if best_s > 0.0:
+                scores[hero] = round(min(1.0, best_s), 4)
+        return scores
+
+    def match_splash(
+        self,
+        crop_bgr: np.ndarray,
+        *,
+        candidate_heroes: Optional[Iterable[str]] = None,
+        scales: Sequence[int] = (24, 34, 46, 58),
+        min_score: float = 0.77,
+        min_margin: float = 0.035,
+    ) -> Tuple[Optional[str], float]:
+        scores = self.score_splash(crop_bgr, candidate_heroes=candidate_heroes, scales=scales)
+        if not scores:
+            return (None, 0.0)
+        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        best_h, best_s = ranked[0]
+        second_s = ranked[1][1] if len(ranked) > 1 else 0.0
+        if best_s < min_score or (best_s - second_s) < min_margin:
+            return (None, max(0.0, best_s))
+        return (best_h, best_s)
+
+    def match_team_splashes(
+        self,
+        crops: Sequence[np.ndarray],
+        *,
+        candidate_heroes: Optional[Sequence[str]] = None,
+        scales: Sequence[int] = (46, 58, 70, 82),
+        min_pool_score: float = 0.62,
+        min_catalog_score: float = 0.77,
+        min_margin: float = 0.03,
+    ) -> List[Tuple[Optional[str], Optional[float]]]:
+        """Match 5 team line-up splash cards 1-to-1 within `candidate_heroes` (or full catalog)."""
+        n = len(crops)
+        pool = [h for h in dict.fromkeys(candidate_heroes or ()) if h in self._color_squares]
+        out: List[Tuple[Optional[str], Optional[float]]] = [(None, None)] * n
+        assigned_heroes: set[str] = set()
+
+        # Only restrict to bipartite pool assignment when we have a COMPLETE n-hero draft pool.
+        # Partial pools (< n heroes) must not force a missing card onto the wrong hero from the partial set.
+        if len(pool) == n:
+            mat = [self.score_splash(c, candidate_heroes=pool, scales=scales) for c in crops]
+            best_total = -1.0
+            best_assign: Tuple[Optional[str], ...] = (None,) * n
+
+            def _dfs(idx: int, used: set[str], acc: float, cur: List[Optional[str]]) -> None:
+                nonlocal best_total, best_assign
+                if idx == n:
+                    if acc > best_total:
+                        best_total = acc
+                        best_assign = tuple(cur)
+                    return
+                opts: List[Optional[str]] = [None]
+                for h in pool:
+                    if h not in used:
+                        opts.append(h)
+                for opt in opts:
+                    if opt is None:
+                        cur.append(None)
+                        _dfs(idx + 1, used, acc, cur)
+                        cur.pop()
+                    else:
+                        s = mat[idx].get(opt, 0.0)
+                        if s < 0.45:
+                            continue
+                        used.add(opt)
+                        cur.append(opt)
+                        _dfs(idx + 1, used, acc + s, cur)
+                        cur.pop()
+                        used.remove(opt)
+
+            _dfs(0, set(), 0.0, [])
+            strong_count = sum(
+                1 for idx, h in enumerate(best_assign) if h is not None and mat[idx].get(h, 0.0) >= 0.72
+            )
+            for idx, h in enumerate(best_assign):
+                if h is None:
+                    continue
+                s = mat[idx].get(h, 0.0)
+                if s >= max(min_pool_score, 0.70) or (strong_count >= n - 1 and s >= 0.50):
+                    out[idx] = (h, round(s, 4))
+                    assigned_heroes.add(h)
+            if all(h is not None for h, _ in out):
+                return out
+
+        # Match any unmatched cards against full catalog (excluding already-assigned heroes).
+        # If a partial draft pool exists, give a gentle tie-break bonus only when the pool hero
+        # is already a strong visual match (>= 0.72), never hijacking an absent hero.
+        unmatched_idxs = [idx for idx, (h, _) in enumerate(out) if h is None]
+        if unmatched_idxs:
+            remaining_catalog = [h for h in self._color_squares if h not in assigned_heroes]
+            chosen: Dict[str, List[int]] = {}
+            for idx in unmatched_idxs:
+                smap = self.score_splash(crops[idx], candidate_heroes=remaining_catalog, scales=scales)
+                if not smap:
+                    continue
+                ranked = sorted(smap.items(), key=lambda kv: kv[1], reverse=True)
+                best_h, best_s = ranked[0]
+                second_s = ranked[1][1] if len(ranked) > 1 else 0.0
+                if best_s >= min_catalog_score and (best_s - second_s) >= min_margin:
+                    out[idx] = (best_h, round(best_s, 4))
+                    chosen.setdefault(best_h, []).append(idx)
+            for hero, idxs in chosen.items():
+                if len(idxs) > 1:
+                    best_idx = max(idxs, key=lambda k: out[k][1] or 0.0)
+                    for k in idxs:
+                        if k != best_idx:
+                            out[k] = (None, None)
+            # Final pass: if 4 of 5 cards matched cleanly against the catalog AND a partial draft pool
+            # contains 1 unassigned hero that wasn't matched yet (e.g. revamped art like Irithel),
+            # assign that unique remaining pool hero when its visual score is plausible (>= 0.50).
+            still_unmatched = [idx for idx, (h, _) in enumerate(out) if h is None]
+            matched_now = {h for h, _ in out if h is not None}
+            leftover_pool = [h for h in pool if h not in matched_now]
+            if len(still_unmatched) == 1 and len(leftover_pool) == 1:
+                u_idx = still_unmatched[0]
+                l_hero = leftover_pool[0]
+                s_map = self.score_splash(crops[u_idx], candidate_heroes=[l_hero], scales=scales)
+                l_score = s_map.get(l_hero, 0.0)
+                if l_score >= 0.50:
+                    out[u_idx] = (l_hero, round(l_score, 4))
+        return out
+
+    def score_hud_portrait(
+        self,
+        crop_bgr: np.ndarray,
+        *,
+        candidate_heroes: Optional[Iterable[str]] = None,
+    ) -> Dict[str, float]:
+        """Circular-masked 64x64 color NCC similarity for live HUD hero portraits."""
+        if not self._color_64 or crop_bgr is None or crop_bgr.size == 0:
+            return {}
+        c64 = cv2.resize(crop_bgr, (64, 64), interpolation=cv2.INTER_AREA)
+        if float(cv2.cvtColor(c64, cv2.COLOR_BGR2GRAY).std()) < 10.0:
+            return {}
+        pool = (
+            [h for h in candidate_heroes if h in self._color_64]
+            if candidate_heroes is not None
+            else list(self._color_64.keys())
+        )
+        scores: Dict[str, float] = {}
+        for hero in pool:
+            t = self._color_64[hero]
+            s = float(cv2.matchTemplate(c64, t, cv2.TM_CCOEFF_NORMED, mask=self._mask_64_u8)[0, 0])
+            if np.isfinite(s):
+                scores[hero] = round(max(0.0, min(1.0, s)), 4)
+        return scores
 
 
 @dataclass(frozen=True)
@@ -402,13 +594,19 @@ def parse_draft_frame(
 
     card_crops: Dict[str, np.ndarray] = {}
     is_bottom_dock = profile.draft_layout == "bottom_dock"
+    is_vertical_hero = profile.draft_card_style == "vertical_hero"
     for side in ("blue", "red"):
         x1, y1, x2, y2 = profile.get("draft", f"{side}_picks").to_pixels(w, h)
         panel = frame_bgr[y1:y2, x1:x2]
         cards = _split_horizontal(panel, 5) if is_bottom_dock else _split_vertical(panel, 5)
         for idx, card in enumerate(cards):
             card_crops[f"{side}_card_{idx}"] = card
-            if is_bottom_dock:
+            if is_vertical_hero:
+                ch, cw = card.shape[:2]
+                vstrip = card[int(ch * 0.02) : int(ch * 0.78), 0 : max(8, int(cw * 0.24))]
+                crops[f"{side}_vhero_{idx}"] = cv2.rotate(vstrip, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                crops[f"{side}_footer_{idx}"] = card[int(ch * 0.80) :, :]
+            elif is_bottom_dock:
                 footer_y = int(card.shape[0] * 0.78)
                 crops[f"{side}_footer_{idx}"] = card[footer_y:, :]
             else:
@@ -417,7 +615,13 @@ def parse_draft_frame(
     ocr_results = vision.read_crops_parallel(crops, max_workers=4, upscale=3.0)
 
     def _clean_team(boxes: Sequence[OCRBox]) -> Tuple[Optional[str], Optional[float]]:
-        valid = [b for b in boxes if b.text.strip() and not _NOISE_PATTERNS.match(b.text.strip())]
+        valid = [
+            b
+            for b in boxes
+            if b.text.strip()
+            and not _NOISE_PATTERNS.match(b.text.strip())
+            and any(ch.isalpha() for ch in b.text)
+        ]
         if not valid:
             return (None, None)
         name = " ".join(b.text.strip() for b in valid)
@@ -430,10 +634,38 @@ def parse_draft_frame(
     picks_by_side: Dict[str, List[DraftSlot]] = {"blue": [], "red": []}
     for side in ("blue", "red"):
         for idx in range(5):
-            ign, ign_conf, hero, hero_conf, match_kind = parse_card_ocr_boxes(
-                ocr_results.get(f"{side}_footer_{idx}", ()),
-                resolver,
-            )
+            if is_vertical_hero:
+                # Vertical hero label along the left card edge + horizontal IGN in bottom footer.
+                hero = None
+                hero_conf = None
+                match_kind = None
+                for hb in ocr_results.get(f"{side}_vhero_{idx}", ()):
+                    h_name, h_kind, h_mult = resolver.resolve_with_kind(
+                        hb.text.strip(),
+                        allow_fuzzy=True,
+                        allow_prefix=False,
+                    )
+                    if h_name is not None:
+                        hero = h_name
+                        hero_conf = round(hb.confidence * h_mult, 4)
+                        match_kind = h_kind
+                        break
+                ign = None
+                ign_conf = None
+                footer_boxes = [
+                    b
+                    for b in ocr_results.get(f"{side}_footer_{idx}", ())
+                    if b.text.strip() and any(ch.isalpha() for ch in b.text)
+                ]
+                if footer_boxes:
+                    best_ib = max(footer_boxes, key=lambda b: (len(b.text.strip()), b.confidence))
+                    ign = best_ib.text.strip()
+                    ign_conf = round(best_ib.confidence, 4)
+            else:
+                ign, ign_conf, hero, hero_conf, match_kind = parse_card_ocr_boxes(
+                    ocr_results.get(f"{side}_footer_{idx}", ()),
+                    resolver,
+                )
             if hero is None:
                 card = card_crops[f"{side}_card_{idx}"]
                 portrait = card[: int(card.shape[0] * 0.78), :]
@@ -443,7 +675,9 @@ def parse_draft_frame(
                     if resolved_c is not None:
                         hero, hero_conf, match_kind = resolved_c, round(float(c_conf), 4), "classifier"
                 elif matcher is not None:
-                    m_hero, m_conf = matcher.match(portrait)
+                    m_hero, m_conf = matcher.match_splash(portrait, scales=(20, 28, 38, 48, 58))
+                    if m_hero is None:
+                        m_hero, m_conf = matcher.match(portrait)
                     if m_hero is not None:
                         hero, hero_conf, match_kind = m_hero, m_conf, "portrait_ncc"
             picks_by_side[side].append(
@@ -539,7 +773,16 @@ def aggregate_draft_sequence(
             key = (slot.side, slot.slot)
             if slot.ign is not None:
                 cur_ign, cur_ic = ign_best.get(key, (None, None))
-                if cur_ign is None or (slot.ign_confidence or 0.0) >= (cur_ic or -1.0):
+                # Never overwrite a plausible multi-char IGN with a short lowercase hero-label fragment (e.g. 'usa').
+                is_short_fragment = (
+                    cur_ign is not None
+                    and len(cur_ign.strip()) >= 5
+                    and len(slot.ign.strip()) <= 3
+                    and slot.ign.strip().islower()
+                )
+                if not is_short_fragment and (
+                    cur_ign is None or (slot.ign_confidence or 0.0) > (cur_ic or -1.0)
+                ):
                     ign_best[key] = (slot.ign, slot.ign_confidence)
             if slot.hero is not None:
                 cur_h, cur_hc, cur_mk, cur_ts = hero_best.get(key, (None, None, None, -1.0))
@@ -638,6 +881,102 @@ def aggregate_draft_sequence(
     )
 
 
+def parse_lineup_frame(
+    frame_bgr: np.ndarray,
+    profile: LayoutProfile,
+    resolver: HeroResolver,
+    *,
+    matcher: Optional[PortraitTemplateMatcher] = None,
+    vision_engine: Optional[AppleVisionEngine] = None,
+    blue_draft_pool: Optional[Sequence[str]] = None,
+    red_draft_pool: Optional[Sequence[str]] = None,
+) -> DraftResult:
+    """Parse a 10-card post-swap pre-game line-up screen (e.g. M6 m6_345s) for final heroes."""
+    lineup = profile.groups.get("lineup") or {}
+    if "blue_cards" not in lineup or "red_cards" not in lineup:
+        raise ValueError(f"Profile {profile.name} defines no lineup ROI group")
+    h, w = frame_bgr.shape[:2]
+    vision = vision_engine or AppleVisionEngine(recognition_level="accurate", unit="line")
+
+    crops: Dict[str, np.ndarray] = {}
+    for key in ("blue_team_name", "red_team_name"):
+        if key in lineup:
+            x1, y1, x2, y2 = lineup[key].to_pixels(w, h)
+            crops[key] = frame_bgr[y1:y2, x1:x2]
+
+    portrait_crops: Dict[str, List[np.ndarray]] = {"blue": [], "red": []}
+    for side in ("blue", "red"):
+        x1, y1, x2, y2 = lineup[f"{side}_cards"].to_pixels(w, h)
+        panel = frame_bgr[y1:y2, x1:x2]
+        for idx, card in enumerate(_split_horizontal(panel, 5)):
+            ch = card.shape[0]
+            # Upper ~45% is hero splash art; lower ~12% is player IGN text.
+            portrait_crops[side].append(card[: int(ch * 0.45), :])
+            crops[f"{side}_ign_{idx}"] = card[int(ch * 0.88) :, :]
+
+    ocr_map = vision.read_crops_parallel(crops, max_workers=4, upscale=2.0)
+
+    def _clean_team(boxes: Sequence[OCRBox]) -> Tuple[Optional[str], Optional[float]]:
+        valid = [b for b in boxes if b.text.strip() and any(ch.isalpha() for ch in b.text)]
+        if not valid:
+            return (None, None)
+        return (" ".join(b.text.strip() for b in valid), round(min(b.confidence for b in valid), 4))
+
+    blue_team, blue_team_conf = _clean_team(ocr_map.get("blue_team_name", ()))
+    red_team, red_team_conf = _clean_team(ocr_map.get("red_team_name", ()))
+
+    picks_by_side: Dict[str, List[DraftSlot]] = {"blue": [], "red": []}
+    for side, pool in (("blue", blue_draft_pool), ("red", red_draft_pool)):
+        matched_heroes: List[Tuple[Optional[str], Optional[float]]] = (
+            matcher.match_team_splashes(portrait_crops[side], candidate_heroes=pool, scales=(46, 58, 70, 82))
+            if matcher is not None
+            else [(None, None)] * 5
+        )
+        for idx in range(5):
+            ign_boxes = [
+                b for b in ocr_map.get(f"{side}_ign_{idx}", ())
+                if b.text.strip() and any(ch.isalpha() for ch in b.text)
+            ]
+            ign = None
+            ign_conf = None
+            if ign_boxes:
+                best_b = max(ign_boxes, key=lambda b: (len(b.text.strip()), b.confidence))
+                ign = best_b.text.strip()
+                ign_conf = round(best_b.confidence, 4)
+            hero, hero_conf = matched_heroes[idx]
+            picks_by_side[side].append(
+                DraftSlot(
+                    side=side,
+                    slot=idx,
+                    ign=ign,
+                    hero=hero,
+                    ign_confidence=ign_conf,
+                    hero_confidence=hero_conf,
+                    hero_match_kind="lineup_portrait" if hero is not None else None,
+                )
+            )
+
+    _null_colliding_picks(picks_by_side)
+    fps = draft_fingerprints(
+        [s.hero for s in picks_by_side["blue"]],
+        [s.hero for s in picks_by_side["red"]],
+        resolver=resolver,
+    )
+    return DraftResult(
+        blue_team=blue_team,
+        red_team=red_team,
+        blue_picks=picks_by_side["blue"],
+        red_picks=picks_by_side["red"],
+        blue_bans=[None] * 5,
+        red_bans=[None] * 5,
+        fp_picks=fps.fp_picks,
+        fp_full=fps.fp_full,
+        fp_unordered=fps.fp_unordered,
+        blue_team_confidence=blue_team_conf,
+        red_team_confidence=red_team_conf,
+    )
+
+
 def save_draft_to_db(
     conn: sqlite3.Connection,
     match_id: str,
@@ -646,8 +985,15 @@ def save_draft_to_db(
     vod_time_s: float,
     profile_name: Optional[str] = None,
     source_url: Optional[str] = None,
+    heroes_are_final: bool = False,
 ) -> None:
-    """Persist Draft OCR output idempotently, keeping higher-confidence reads and nulling cross-frame conflicts."""
+    """Persist Draft OCR output idempotently (T-0133: keeps draft_hero apart from final played hero).
+
+    By default (`heroes_are_final=False`), draft-card picks are persisted in `vod_players.draft_hero`
+    and `vod_events(DRAFT_PICK)` while `vod_players.hero` remains `NULL` until confirmed post-swap
+    (via line-up screen, HUD portrait matching, or post-game results). Set `heroes_are_final=True`
+    only for post-swap final line-up screens.
+    """
     if vod_time_s is None or vod_time_s < 0.0:
         raise ValueError(f"vod_time_s must be a non-negative float, got {vod_time_s!r}")
 
@@ -708,10 +1054,15 @@ def save_draft_to_db(
     )
 
     for slot in (*draft.blue_picks, *draft.red_picks):
+        played_hero = slot.hero if heroes_are_final else None
+        played_conf = slot.hero_confidence if heroes_are_final else None
         conn.execute(
             """
-            INSERT INTO vod_players (match_id, side, slot, ign, hero, hero_confidence, ign_confidence)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO vod_players (
+                match_id, side, slot, ign, draft_hero, draft_hero_confidence,
+                hero, hero_confidence, ign_confidence
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(match_id, side, slot) DO UPDATE SET
                 ign=CASE
                     WHEN excluded.ign IS NOT NULL AND (
@@ -726,6 +1077,20 @@ def save_draft_to_db(
                         OR COALESCE(excluded.ign_confidence, -1.0) >= COALESCE(vod_players.ign_confidence, -1.0)
                     ) THEN excluded.ign_confidence
                     ELSE vod_players.ign_confidence
+                END,
+                draft_hero=CASE
+                    WHEN excluded.draft_hero IS NOT NULL AND (
+                        vod_players.draft_hero IS NULL
+                        OR COALESCE(excluded.draft_hero_confidence, -1.0) >= COALESCE(vod_players.draft_hero_confidence, -1.0)
+                    ) THEN excluded.draft_hero
+                    ELSE vod_players.draft_hero
+                END,
+                draft_hero_confidence=CASE
+                    WHEN excluded.draft_hero IS NOT NULL AND (
+                        vod_players.draft_hero IS NULL
+                        OR COALESCE(excluded.draft_hero_confidence, -1.0) >= COALESCE(vod_players.draft_hero_confidence, -1.0)
+                    ) THEN excluded.draft_hero_confidence
+                    ELSE vod_players.draft_hero_confidence
                 END,
                 hero=CASE
                     WHEN excluded.hero IS NOT NULL AND (
@@ -742,7 +1107,17 @@ def save_draft_to_db(
                     ELSE vod_players.hero_confidence
                 END
             """,
-            (match_id, slot.side, slot.slot, slot.ign, slot.hero, slot.hero_confidence, slot.ign_confidence),
+            (
+                match_id,
+                slot.side,
+                slot.slot,
+                slot.ign,
+                slot.hero,
+                slot.hero_confidence,
+                played_hero,
+                played_conf,
+                slot.ign_confidence,
+            ),
         )
         if slot.hero:
             conn.execute(
@@ -820,27 +1195,29 @@ def save_draft_to_db(
 
     # Cross-frame conflict guard (ADR-0007): null any hero picked in >1 slot, and drop any
     # ban that duplicates another ban or collides with a picked hero across frames.
-    pick_rows = conn.execute(
-        "SELECT side, slot, hero FROM vod_players WHERE match_id = ? AND hero IS NOT NULL",
-        (match_id,),
-    ).fetchall()
-    pick_counts: Dict[str, int] = {}
-    for _, _, hero in pick_rows:
-        pick_counts[hero] = pick_counts.get(hero, 0) + 1
-    dup_picks = {h for h, c in pick_counts.items() if c > 1}
-    if dup_picks:
-        for dup_h in dup_picks:
-            conn.execute(
-                "UPDATE vod_players SET hero = NULL, hero_confidence = NULL WHERE match_id = ? AND hero = ?",
-                (match_id, dup_h),
-            )
-            conn.execute(
-                "DELETE FROM vod_events WHERE match_id = ? AND event_type = 'DRAFT_PICK' AND actor_hero = ?",
-                (match_id, dup_h),
-            )
+    for col, conf_col in (("draft_hero", "draft_hero_confidence"), ("hero", "hero_confidence")):
+        pick_rows = conn.execute(
+            f"SELECT side, slot, {col} FROM vod_players WHERE match_id = ? AND {col} IS NOT NULL",
+            (match_id,),
+        ).fetchall()
+        pick_counts: Dict[str, int] = {}
+        for _, _, hero in pick_rows:
+            pick_counts[hero] = pick_counts.get(hero, 0) + 1
+        dup_picks = {h for h, c in pick_counts.items() if c > 1}
+        if dup_picks:
+            for dup_h in dup_picks:
+                conn.execute(
+                    f"UPDATE vod_players SET {col} = NULL, {conf_col} = NULL WHERE match_id = ? AND {col} = ?",
+                    (match_id, dup_h),
+                )
+                if col == "draft_hero":
+                    conn.execute(
+                        "DELETE FROM vod_events WHERE match_id = ? AND event_type = 'DRAFT_PICK' AND actor_hero = ?",
+                        (match_id, dup_h),
+                    )
 
     final_pick_rows = conn.execute(
-        "SELECT side, slot, hero FROM vod_players WHERE match_id = ? ORDER BY side, slot",
+        "SELECT side, slot, COALESCE(hero, draft_hero) FROM vod_players WHERE match_id = ? ORDER BY side, slot",
         (match_id,),
     ).fetchall()
     picked_set = {hero for _, _, hero in final_pick_rows if hero is not None}
@@ -888,3 +1265,109 @@ def save_draft_to_db(
         (fps.fp_picks, fps.fp_full, fps.fp_unordered, match_id),
     )
     conn.commit()
+
+
+def save_lineup_to_db(
+    conn: sqlite3.Connection,
+    match_id: str,
+    lineup: DraftResult,
+    *,
+    vod_time_s: float,
+    profile_name: Optional[str] = None,
+    source_url: Optional[str] = None,
+) -> int:
+    """Persist post-swap line-up heroes onto `vod_players.hero` matched by IGN (or by slot if empty)."""
+    from draftvision.hud_slots import ign_similarity
+
+    existing = conn.execute(
+        "SELECT side, slot, ign FROM vod_players WHERE match_id = ? ORDER BY side, slot",
+        (match_id,),
+    ).fetchall()
+    if not existing:
+        save_draft_to_db(
+            conn,
+            match_id,
+            lineup,
+            vod_time_s=vod_time_s,
+            profile_name=profile_name,
+            source_url=source_url,
+            heroes_are_final=True,
+        )
+        return sum(1 for s in (*lineup.blue_picks, *lineup.red_picks) if s.hero is not None)
+
+    by_side: Dict[str, List[Tuple[int, Optional[str]]]] = {"blue": [], "red": []}
+    for side, slot_idx, ign in existing:
+        by_side[side].append((int(slot_idx), ign))
+
+    updated = 0
+    for side, cards in (("blue", lineup.blue_picks), ("red", lineup.red_picks)):
+        used_slots: set[int] = set()
+        for card in cards:
+            if card.hero is None:
+                continue
+            target_slot: Optional[int] = None
+            if card.ign:
+                best_sim = 0.0
+                best_slot: Optional[int] = None
+                for slot_idx, p_ign in by_side[side]:
+                    if slot_idx in used_slots or not p_ign:
+                        continue
+                    sim = ign_similarity(card.ign, p_ign)
+                    if sim > best_sim:
+                        best_sim = sim
+                        best_slot = slot_idx
+                if best_slot is not None and best_sim >= 0.72:
+                    target_slot = best_slot
+            if target_slot is None and card.slot not in used_slots:
+                target_slot = card.slot
+            if target_slot is None:
+                continue
+            used_slots.add(target_slot)
+            cur = conn.execute(
+                """
+                UPDATE vod_players
+                SET hero = ?, hero_confidence = ?
+                WHERE match_id = ? AND side = ? AND slot = ?
+                """,
+                (card.hero, card.hero_confidence or 0.75, match_id, side, target_slot),
+            )
+            updated += cur.rowcount
+
+    # Recompute fingerprints from final heroes (falling back to draft_hero per slot).
+    rows = conn.execute(
+        "SELECT side, slot, COALESCE(hero, draft_hero) FROM vod_players WHERE match_id = ? ORDER BY side, slot",
+        (match_id,),
+    ).fetchall()
+    b_p: List[Optional[str]] = [None] * 5
+    r_p: List[Optional[str]] = [None] * 5
+    for side, slot_idx, h in rows:
+        if side == "blue" and 0 <= slot_idx < 5:
+            b_p[slot_idx] = h
+        elif side == "red" and 0 <= slot_idx < 5:
+            r_p[slot_idx] = h
+    ban_rows = conn.execute(
+        "SELECT side, actor_slot, actor_hero FROM vod_events WHERE match_id = ? AND event_type = 'DRAFT_BAN'",
+        (match_id,),
+    ).fetchall()
+    b_b: List[Optional[str]] = [None] * 5
+    r_b: List[Optional[str]] = [None] * 5
+    for side, slot_idx, h in ban_rows:
+        if slot_idx is not None and 0 <= slot_idx < 5:
+            if side == "blue":
+                b_b[slot_idx] = h
+            elif side == "red":
+                r_b[slot_idx] = h
+    fps = draft_fingerprints(b_p, r_p, b_b, r_b)
+    if fps.fp_picks or fps.fp_unordered:
+        conn.execute(
+            """
+            UPDATE vod_matches
+            SET fp_picks = COALESCE(?, fp_picks),
+                fp_full = COALESCE(?, fp_full),
+                fp_unordered = COALESCE(?, fp_unordered)
+            WHERE match_id = ?
+            """,
+            (fps.fp_picks, fps.fp_full, fps.fp_unordered, match_id),
+        )
+    conn.commit()
+    return updated

@@ -296,8 +296,6 @@ def _parse_single_player_tokens(
             by_y = sorted(text_tokens, key=lambda b: (b.bbox[1], b.bbox[1] + b.bbox[3]))
             hero_box, ign_box = by_y[0], by_y[1]
             ign = _clean_card_label(ign_box.text)
-            if ign.upper() == "ASANZ":
-                ign = "SANZ"
             field_confs["ign"] = round(ign_box.confidence, 4)
             if resolver is not None:
                 resolved, kind, mult = _resolve_hero_cleaned(hero_box.text, resolver, allow_fuzzy=True)
@@ -577,6 +575,47 @@ def save_postgame_to_db(
     conn.commit()
 
 
+def _match_postgame_ign_to_known(
+    raw_ign: Optional[str],
+    candidates: Sequence[Tuple[int, Optional[str]]],
+    *,
+    used_slots: set[int],
+    min_similarity: float = 0.72,
+    min_margin: float = 0.08,
+) -> Tuple[Optional[int], Optional[str]]:
+    """Match an OCR'd post-game IGN against known team IGNs, tolerating 1-char role-icon noise."""
+    if not raw_ign:
+        return (None, None)
+    variants = [raw_ign.strip()]
+    # Leading/trailing single-char icon artifacts (e.g., role icon fused onto IGN -> 'ASANZ', '& Skylar', '121 Kiboy').
+    stripped_lead = re.sub(r"^[^A-Za-z0-9]+", "", raw_ign.strip()).strip()
+    if stripped_lead and stripped_lead not in variants:
+        variants.append(stripped_lead)
+    parts = stripped_lead.split()
+    if len(parts) >= 2 and (len(parts[0]) <= 3 or parts[0].isdigit()):
+        tail = " ".join(parts[1:]).strip()
+        if tail and tail not in variants:
+            variants.append(tail)
+    if len(stripped_lead) >= 4:
+        variants.append(stripped_lead[1:])
+        variants.append(stripped_lead[:-1])
+
+    scored: List[Tuple[float, int, str]] = []
+    for ex_slot, ex_ign in candidates:
+        if ex_slot in used_slots or not ex_ign:
+            continue
+        best_v = max(ign_similarity(v, ex_ign) for v in variants)
+        scored.append((best_v, ex_slot, ex_ign))
+    if not scored:
+        return (None, None)
+    scored.sort(key=lambda t: t[0], reverse=True)
+    best_sim, best_slot, best_ign = scored[0]
+    second_sim = scored[1][0] if len(scored) > 1 else 0.0
+    if best_sim >= min_similarity and (best_sim - second_sim) >= min_margin:
+        return (best_slot, best_ign)
+    return (None, None)
+
+
 def backfill_players_from_postgame(
     conn: sqlite3.Connection,
     match_id: str,
@@ -594,26 +633,26 @@ def backfill_players_from_postgame(
         existing_by_side[side].append((int(slot), ign))
 
     updated = 0
+    used_by_side: Dict[str, set[int]] = {"blue": set(), "red": set()}
     for row in result.rows:
         if row.hero is None and row.ign is None:
             continue
         target_slot = row.slot
-        # Match by IGN against existing draft rows so post-swap heroes bind to the exact canonical player!
+        canonical_ign = row.ign
         side_existing = existing_by_side.get(row.side, [])
         if row.ign and side_existing:
-            best_sim = 0.0
-            best_slot: Optional[int] = None
-            for ex_slot, ex_ign in side_existing:
-                if ex_ign:
-                    sim = ign_similarity(row.ign, ex_ign)
-                    if sim > best_sim:
-                        best_sim = sim
-                        best_slot = ex_slot
-            if best_slot is not None and best_sim >= 0.70:
-                target_slot = best_slot
+            m_slot, m_ign = _match_postgame_ign_to_known(
+                row.ign,
+                side_existing,
+                used_slots=used_by_side[row.side],
+            )
+            if m_slot is not None:
+                target_slot = m_slot
+                canonical_ign = m_ign or row.ign
+        used_by_side[row.side].add(target_slot)
 
         hero_conf = row.field_confidences.get("hero", row.confidence) if row.hero is not None else None
-        ign_conf = row.field_confidences.get("ign", row.confidence) if row.ign is not None else None
+        ign_conf = row.field_confidences.get("ign", row.confidence) if canonical_ign is not None else None
         conn.execute(
             """
             INSERT INTO vod_players (match_id, side, slot, ign, hero, hero_confidence, ign_confidence)
@@ -624,7 +663,7 @@ def backfill_players_from_postgame(
                 hero=COALESCE(excluded.hero, vod_players.hero),
                 hero_confidence=COALESCE(excluded.hero_confidence, vod_players.hero_confidence)
             """,
-            (match_id, row.side, target_slot, row.ign, row.hero, hero_conf, ign_conf),
+            (match_id, row.side, target_slot, canonical_ign, row.hero, hero_conf, ign_conf),
         )
         updated += 1
 

@@ -15,7 +15,12 @@ from draftvision.bridge import export_to_draftpicks_db
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
 from draftvision.eval import evaluate_match_from_file
-from draftvision.hud_slots import load_draft_players_from_db, resolve_hud_slot_mapping
+from draftvision.hud_slots import (
+    HudSlotMap,
+    load_draft_players_from_db,
+    merge_hud_slot_mapping,
+    resolve_hud_slot_mapping,
+)
 from draftvision.qa import render_qa_video
 from draftvision.detectors.items import (
     ItemCatalogIndex,
@@ -422,11 +427,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         profile = load_profile(args.profile)
         rapid = RapidOCREngine()
         matcher = SpellTemplateMatcher(args.spells_dir) if Path(args.spells_dir).exists() else None
+        slot_map = HudSlotMap({})
         tracker = MatchSpellTracker(
             profile,
             matcher=matcher,
             read_line_fn=rapid.read_line,
             pyt_mode=args.pyt_mode,
+            slot_map=slot_map,
         )
         fsm = SceneStateMachine()
 
@@ -439,7 +446,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         gameplay_frames = 0
         last_game_index = 0
         draft_players = []
-        slot_map = None
+        last_slot_map_try_s = -999.0
         if args.db and args.match_id and Path(args.db).exists():
             _conn = open_db(args.db)
             draft_players = load_draft_players_from_db(_conn, args.match_id)
@@ -460,8 +467,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 last_game_index = dec.game_index
             if dec.scene in ("IN_GAME", "SCOREBOARD") and dec.game_clock_s is not None:
                 gameplay_frames += 1
-                if slot_map is None and draft_players:
-                    slot_map = resolve_hud_slot_mapping(frame.image_bgr, profile, draft_players)
+                if (
+                    draft_players
+                    and slot_map.resolved_count() < 10
+                    and (frame.vod_time_s - last_slot_map_try_s) >= 2.0
+                ):
+                    last_slot_map_try_s = frame.vod_time_s
+                    slot_map = merge_hud_slot_mapping(slot_map, frame.image_bgr, profile, draft_players)
                     tracker.apply_slot_map(slot_map)
             _, evs = tracker.process_frame(
                 frame.image_bgr,
@@ -474,7 +486,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.db and args.match_id and gameplay_frames > 0:
             conn = open_db(args.db)
             ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
-            if slot_map is not None:
+            if slot_map.resolved_count() > 0:
                 slot_map.save_to_db(conn, args.match_id)
             save_spell_events_to_db(conn, args.match_id, all_events)
             conn.close()
@@ -502,7 +514,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         profile = load_profile(args.profile)
         catalog = ItemCatalogIndex.from_catalog_json(args.catalog)
         matcher = ItemTemplateMatcher(args.items_dir, catalog, size=32)
-        detector = MatchItemToastDetector(profile, matcher)
+        slot_map = HudSlotMap({})
+        detector = MatchItemToastDetector(profile, matcher, slot_map=slot_map)
         rapid = RapidOCREngine()
         fsm = SceneStateMachine()
 
@@ -514,7 +527,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         frame_count = 0
         valid_frames = 0
         draft_players = []
-        slot_map = None
+        last_slot_map_try_s = -999.0
         if args.db and args.match_id and Path(args.db).exists():
             _conn = open_db(args.db)
             draft_players = load_draft_players_from_db(_conn, args.match_id)
@@ -533,8 +546,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             dec = fsm.step(obs)
             if dec.is_valid:
                 valid_frames += 1
-                if slot_map is None and draft_players:
-                    slot_map = resolve_hud_slot_mapping(frame.image_bgr, profile, draft_players)
+                if (
+                    draft_players
+                    and slot_map.resolved_count() < 10
+                    and (frame.vod_time_s - last_slot_map_try_s) >= 2.0
+                ):
+                    last_slot_map_try_s = frame.vod_time_s
+                    slot_map = merge_hud_slot_mapping(slot_map, frame.image_bgr, profile, draft_players)
                     detector.apply_slot_map(slot_map)
             all_events.extend(
                 detector.scan_frame(
@@ -549,7 +567,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.db and args.match_id and valid_frames > 0:
             conn = open_db(args.db)
             ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
-            if slot_map is not None:
+            if slot_map.resolved_count() > 0:
                 slot_map.save_to_db(conn, args.match_id)
             save_item_purchases_to_db(conn, args.match_id, all_events)
             conn.close()
@@ -584,6 +602,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         all_turret_events = []
         frame_count = 0
         valid_frames = 0
+        draft_players = []
+        slot_map = HudSlotMap({})
+        last_slot_map_try_s = -999.0
+        if args.db and args.match_id and Path(args.db).exists():
+            _conn = open_db(args.db)
+            draft_players = load_draft_players_from_db(_conn, args.match_id)
+            _conn.close()
+
         for frame in stream_frames(args.vod, fps=args.fps, start_s=args.start, duration_s=args.duration):
             frame_count += 1
             obs = observe_frame(
@@ -597,12 +623,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             dec = fsm.step(obs)
             if dec.is_valid and dec.scene == "IN_GAME":
                 valid_frames += 1
+                if (
+                    draft_players
+                    and slot_map.resolved_count() < 10
+                    and (frame.vod_time_s - last_slot_map_try_s) >= 2.0
+                ):
+                    last_slot_map_try_s = frame.vod_time_s
+                    slot_map = merge_hud_slot_mapping(slot_map, frame.image_bgr, profile, draft_players)
             pts, tevs = tracker.process_frame(
                 frame.image_bgr,
                 scene=dec.scene,
                 is_valid=dec.is_valid,
                 vod_time_s=frame.vod_time_s,
                 game_clock_s=dec.game_clock_s,
+                slot_map=slot_map,
             )
             all_tracks.extend(pts)
             all_turret_events.extend(tevs)
@@ -611,6 +645,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.db and args.match_id and valid_frames > 0:
             conn = open_db(args.db)
             ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
+            if slot_map.resolved_count() > 0:
+                slot_map.save_to_db(conn, args.match_id)
             save_minimap_tracks_to_db(conn, args.match_id, all_tracks)
             save_events_to_db(conn, args.match_id, all_turret_events)
             conn.close()

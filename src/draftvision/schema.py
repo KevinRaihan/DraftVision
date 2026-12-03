@@ -10,8 +10,8 @@ from typing import Callable, Iterable, Optional, Sequence, Set, Tuple
 
 from draftvision.catalog.spells import CANONICAL_SPELL_NAMES
 
-SCHEMA_VERSION = "0.5.0"
-SCHEMA_USER_VERSION = 5
+SCHEMA_VERSION = "0.6.0"
+SCHEMA_USER_VERSION = 6
 
 
 class SchemaVersionError(RuntimeError):
@@ -117,6 +117,8 @@ CREATE TABLE IF NOT EXISTS vod_players (
     slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 4),
     hud_slot INTEGER CHECK (hud_slot BETWEEN 0 AND 4 OR hud_slot IS NULL),
     ign TEXT,
+    draft_hero TEXT,
+    draft_hero_confidence REAL CHECK (draft_hero_confidence BETWEEN 0.0 AND 1.0 OR draft_hero_confidence IS NULL),
     hero TEXT,
     role TEXT,
     battle_spell TEXT CHECK (battle_spell IN ({_sql_in(CANONICAL_SPELL_NAMES)}) OR battle_spell IS NULL),
@@ -125,6 +127,7 @@ CREATE TABLE IF NOT EXISTS vod_players (
     ign_confidence REAL CHECK (ign_confidence BETWEEN 0.0 AND 1.0 OR ign_confidence IS NULL),
     spell_confidence REAL CHECK (spell_confidence BETWEEN 0.0 AND 1.0 OR spell_confidence IS NULL),
     PRIMARY KEY (match_id, side, slot),
+    CHECK (draft_hero IS NULL OR draft_hero_confidence IS NOT NULL),
     CHECK (hero IS NULL OR hero_confidence IS NOT NULL),
     CHECK (ign IS NULL OR ign_confidence IS NOT NULL),
     CHECK (battle_spell IS NULL OR spell_confidence IS NOT NULL)

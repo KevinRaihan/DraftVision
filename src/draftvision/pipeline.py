@@ -36,10 +36,12 @@ from draftvision.events import (
 )
 from draftvision.hud_slots import (
     DraftPlayerRef,
+    HudSlotBinding,
     HudSlotMap,
     draft_players_from_result,
     load_draft_players_from_db,
-    resolve_hud_slot_mapping,
+    merge_hud_slot_mapping,
+    resolve_played_heroes_from_hud_portraits,
 )
 from draftvision.ocr.draft import (
     DraftResult,
@@ -47,7 +49,9 @@ from draftvision.ocr.draft import (
     PortraitTemplateMatcher,
     aggregate_draft_sequence,
     parse_draft_frame,
+    parse_lineup_frame,
     save_draft_to_db,
+    save_lineup_to_db,
 )
 from draftvision.ocr.engines import AppleVisionEngine, RapidOCREngine
 from draftvision.ocr.hud import (
@@ -200,7 +204,8 @@ def analyze_match(
     spell_tracker: Optional[MatchSpellTracker] = None
     item_detector: Optional[MatchItemToastDetector] = None
     minimap_tracker: Optional[MinimapHeroTracker] = None
-    slot_map: Optional[HudSlotMap] = None
+    # T-0133: Always pass an explicit HudSlotMap (empty when no draft) so unmapped events store slot=NULL.
+    slot_map: HudSlotMap = HudSlotMap({})
 
     def _init_trackers(prof: LayoutProfile) -> None:
         nonlocal hud_reader, spell_tracker, item_detector, minimap_tracker
@@ -240,12 +245,110 @@ def analyze_match(
     all_minimap_tracks: List[MinimapTrackPoint] = []
     all_turret_events: List[VodEvent] = []
     draft_results: List[Tuple[float, DraftResult]] = []
+    lineup_result: Optional[Tuple[float, DraftResult]] = None
     postgame_result: Optional[PostGameResult] = None
+    hud_portrait_heroes: Dict[Tuple[str, int], Tuple[str, float]] = {}
 
     frames_decoded = 0
     valid_gameplay_frames = 0
     last_game_index = 0
     last_draft_vod_s = -999.0
+    last_slot_map_try_s = -999.0
+    hud_portrait_checked = False
+    pre_profile_buffer: List[Tuple[int, float, object]] = []
+    last_buf_vod_s = -999.0
+
+    def _collect_draft_pools() -> Tuple[List[str], List[str]]:
+        b_pool: List[str] = []
+        r_pool: List[str] = []
+        for p in draft_players:
+            h_val = p.draft_hero or p.hero
+            if h_val:
+                if p.side == "blue" and h_val not in b_pool:
+                    b_pool.append(h_val)
+                elif p.side == "red" and h_val not in r_pool:
+                    r_pool.append(h_val)
+        for _, dr in draft_results:
+            for s in dr.blue_picks:
+                if s.hero and s.hero not in b_pool:
+                    b_pool.append(s.hero)
+            for s in dr.red_picks:
+                if s.hero and s.hero not in r_pool:
+                    r_pool.append(s.hero)
+        return b_pool, r_pool
+
+    def _merge_draft_players_from_lineup(lu: DraftResult) -> None:
+        nonlocal draft_players
+        from draftvision.hud_slots import ign_similarity
+
+        if not draft_players:
+            draft_players = draft_players_from_result(lu, heroes_are_final=True)
+            return
+        updated_refs: List[DraftPlayerRef] = []
+        for ref in draft_players:
+            lu_side = lu.blue_picks if ref.side == "blue" else lu.red_picks
+            matched_hero = ref.hero
+            if ref.ign:
+                best_sim = 0.0
+                best_h: Optional[str] = None
+                for card in lu_side:
+                    if card.ign and card.hero:
+                        sim = ign_similarity(ref.ign, card.ign)
+                        if sim > best_sim:
+                            best_sim = sim
+                            best_h = card.hero
+                if best_h is not None and best_sim >= 0.72:
+                    matched_hero = best_h
+            elif 0 <= ref.slot < len(lu_side) and lu_side[ref.slot].hero:
+                matched_hero = lu_side[ref.slot].hero
+            updated_refs.append(
+                DraftPlayerRef(
+                    side=ref.side,
+                    slot=ref.slot,
+                    ign=ref.ign,
+                    hero=matched_hero,
+                    draft_hero=ref.draft_hero,
+                )
+            )
+        draft_players = updated_refs
+
+    def _process_draft_or_lineup_frame(img_bgr, f_idx: int, v_time_s: float) -> None:
+        nonlocal last_draft_vod_s, draft_players, lineup_result
+        assert profile is not None and hud_reader is not None
+        obs_pre = observe_frame(
+            img_bgr,
+            profile,
+            hud_reader.read_clock,
+            frame_idx=f_idx,
+            vod_time_s=v_time_s,
+            text_reader=rapid.read_line,
+        )
+        if obs_pre.has_draft_ui and enable_draft and resolver is not None:
+            if (v_time_s - last_draft_vod_s) >= 2.5:
+                last_draft_vod_s = v_time_s
+                d_res = parse_draft_frame(
+                    img_bgr,
+                    profile,
+                    resolver,
+                    vision_engine=_get_vision(),
+                    matcher=portrait_matcher,
+                )
+                draft_results.append((v_time_s, d_res))
+                agg_cur = aggregate_draft_sequence(draft_results, resolver=resolver)
+                draft_players = draft_players_from_result(agg_cur, heroes_are_final=False)
+        elif obs_pre.has_lineup_ui and enable_draft and resolver is not None and lineup_result is None:
+            b_pool, r_pool = _collect_draft_pools()
+            lu_res = parse_lineup_frame(
+                img_bgr,
+                profile,
+                resolver,
+                matcher=portrait_matcher,
+                vision_engine=_get_vision(),
+                blue_draft_pool=b_pool,
+                red_draft_pool=r_pool,
+            )
+            lineup_result = (v_time_s, lu_res)
+            _merge_draft_players_from_lineup(lu_res)
 
     for frame in stream_frames(vod, fps=fps, start_s=start_s, duration_s=duration_s):
         frames_decoded += 1
@@ -260,9 +363,15 @@ def analyze_match(
                 title=title,
             )
             if matched is None:
+                if (frame.vod_time_s - last_buf_vod_s) >= 2.0 and len(pre_profile_buffer) < 16:
+                    last_buf_vod_s = frame.vod_time_s
+                    pre_profile_buffer.append((frame.index, frame.vod_time_s, frame.image_bgr.copy()))
                 continue
             profile = matched
             _init_trackers(profile)
+            for b_idx, b_vod_s, b_img in pre_profile_buffer:
+                _process_draft_or_lineup_frame(b_img, b_idx, b_vod_s)
+            pre_profile_buffer.clear()
 
         assert profile is not None and hud_reader is not None
         obs = observe_frame(
@@ -293,7 +402,28 @@ def analyze_match(
                     matcher=portrait_matcher,
                 )
                 draft_results.append((frame.vod_time_s, d_res))
-                draft_players = draft_players_from_result(d_res)
+                agg_cur = aggregate_draft_sequence(draft_results, resolver=resolver)
+                draft_players = draft_players_from_result(agg_cur, heroes_are_final=False)
+
+        if (
+            dec.scene == "LOADING"
+            and dec.reason == "lineup_ui"
+            and enable_draft
+            and resolver is not None
+            and lineup_result is None
+        ):
+            b_pool, r_pool = _collect_draft_pools()
+            lu_res = parse_lineup_frame(
+                frame.image_bgr,
+                profile,
+                resolver,
+                matcher=portrait_matcher,
+                vision_engine=_get_vision(),
+                blue_draft_pool=b_pool,
+                red_draft_pool=r_pool,
+            )
+            lineup_result = (frame.vod_time_s, lu_res)
+            _merge_draft_players_from_lineup(lu_res)
 
         if dec.scene == "POST_GAME" and enable_postgame and postgame_result is None:
             if "postgame" in profile.groups and "stats_table" in profile.groups["postgame"]:
@@ -306,8 +436,15 @@ def analyze_match(
 
         if dec.is_valid and dec.scene in ("IN_GAME", "SCOREBOARD"):
             valid_gameplay_frames += 1
-            if slot_map is None and draft_players:
-                slot_map = resolve_hud_slot_mapping(
+            # T-0133: Retry any unresolved/covered HUD cards on subsequent valid frames until 10/10 resolved.
+            if (
+                draft_players
+                and slot_map.resolved_count() < 10
+                and (frame.vod_time_s - last_slot_map_try_s) >= 2.0
+            ):
+                last_slot_map_try_s = frame.vod_time_s
+                slot_map = merge_hud_slot_mapping(
+                    slot_map,
                     frame.image_bgr,
                     profile,
                     draft_players,
@@ -317,6 +454,29 @@ def analyze_match(
                     spell_tracker.apply_slot_map(slot_map)
                 if item_detector is not None:
                     item_detector.apply_slot_map(slot_map)
+
+            if (
+                not hud_portrait_checked
+                and lineup_result is None
+                and portrait_matcher is not None
+                and slot_map.resolved_count() > 0
+            ):
+                b_pool, r_pool = _collect_draft_pools()
+                if b_pool or r_pool:
+                    hud_portrait_checked = True
+                    hud_portrait_heroes = resolve_played_heroes_from_hud_portraits(
+                        frame.image_bgr,
+                        profile,
+                        slot_map,
+                        portrait_matcher=portrait_matcher,
+                        blue_draft_pool=b_pool,
+                        red_draft_pool=r_pool,
+                    )
+                    if hud_portrait_heroes:
+                        if spell_tracker is not None:
+                            spell_tracker.apply_slot_map(slot_map)
+                        if item_detector is not None:
+                            item_detector.apply_slot_map(slot_map)
 
         if spell_tracker is not None:
             _, sp_evs = spell_tracker.process_frame(
@@ -349,15 +509,17 @@ def analyze_match(
             all_minimap_tracks.extend(pts)
             all_turret_events.extend(t_evs)
 
-    if profile is None or (valid_gameplay_frames == 0 and not draft_results and postgame_result is None):
+    if profile is None or (
+        valid_gameplay_frames == 0 and not draft_results and lineup_result is None and postgame_result is None
+    ):
         return MatchAnalysisSummary(
             match_id=match_id,
             profile=profile.name if profile else None,
             frames_decoded=frames_decoded,
             valid_gameplay_frames=valid_gameplay_frames,
-            draft_frames_parsed=len(draft_results),
+            draft_frames_parsed=len(draft_results) + (1 if lineup_result is not None else 0),
             postgame_frames_parsed=1 if postgame_result is not None else 0,
-            hud_slot_map_resolved=slot_map.resolved_count() if slot_map else 0,
+            hud_slot_map_resolved=slot_map.resolved_count(),
             core_events=0,
             spell_events=0,
             item_purchases=0,
@@ -402,11 +564,36 @@ def analyze_match(
                     vod_time_s=draft_results[-1][0],
                     profile_name=profile.name,
                     source_url=vod,
+                    heroes_are_final=False,
                 )
+            if lineup_result is not None:
+                lu_t, lu_res = lineup_result
+                save_lineup_to_db(
+                    conn,
+                    match_id,
+                    lu_res,
+                    vod_time_s=lu_t,
+                    profile_name=profile.name,
+                    source_url=vod,
+                )
+            if hud_portrait_heroes:
+                for (side, hud_slot), (hero_name, hero_conf) in hud_portrait_heroes.items():
+                    c_slot = slot_map.canonical_slot(side, hud_slot)
+                    if c_slot is not None:
+                        conn.execute(
+                            """
+                            UPDATE vod_players
+                            SET hero = COALESCE(hero, ?),
+                                hero_confidence = COALESCE(hero_confidence, ?)
+                            WHERE match_id = ? AND side = ? AND slot = ?
+                            """,
+                            (hero_name, hero_conf, match_id, side, c_slot),
+                        )
+                conn.commit()
             with conn:
                 save_hud_frames_to_db(conn, match_id, raw_hud_frames, commit=False)
             core_events = rebuild_derived_events(conn, match_id)
-            if slot_map is not None:
+            if slot_map.resolved_count() > 0:
                 slot_map.save_to_db(conn, match_id)
             if all_spell_events:
                 save_spell_events_to_db(conn, match_id, all_spell_events)
@@ -418,6 +605,23 @@ def analyze_match(
                 save_events_to_db(conn, match_id, all_turret_events)
             if postgame_result is not None:
                 save_postgame_to_db(conn, match_id, postgame_result)
+
+            # Backfill confirmed played heroes from vod_players onto spell/item/minimap rows that still have hero IS NULL.
+            for tbl in ("vod_spell_events", "vod_item_purchases", "vod_minimap_tracks"):
+                conn.execute(
+                    f"""
+                    UPDATE {tbl}
+                    SET hero = (
+                        SELECT p.hero FROM vod_players p
+                        WHERE p.match_id = {tbl}.match_id
+                          AND p.side = {tbl}.side
+                          AND p.slot = {tbl}.slot
+                    )
+                    WHERE match_id = ? AND hero IS NULL AND slot IS NOT NULL
+                    """,
+                    (match_id,),
+                )
+            conn.commit()
 
             # Optional strictly read-only DraftPicks mlbb.db lookup when explicitly passed.
             if draftpicks_db and Path(draftpicks_db).exists():
@@ -476,9 +680,9 @@ def analyze_match(
         profile=profile.name,
         frames_decoded=frames_decoded,
         valid_gameplay_frames=valid_gameplay_frames,
-        draft_frames_parsed=len(draft_results),
+        draft_frames_parsed=len(draft_results) + (1 if lineup_result is not None else 0),
         postgame_frames_parsed=1 if postgame_result is not None else 0,
-        hud_slot_map_resolved=slot_map.resolved_count() if slot_map else 0,
+        hud_slot_map_resolved=slot_map.resolved_count(),
         core_events=len(core_events),
         spell_events=len(all_spell_events),
         item_purchases=len(all_item_events),

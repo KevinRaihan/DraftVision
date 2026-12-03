@@ -20,6 +20,7 @@ class SceneObservation:
     has_minimap: bool = False
     has_replay_badge: bool = False
     has_draft_ui: bool = False
+    has_lineup_ui: bool = False
     has_postgame_ui: bool = False
     has_scoreboard: bool = False
     has_pause_ui: bool = False
@@ -160,6 +161,24 @@ class SceneStateMachine:
                 0.0,
                 self.high_water_clock_s,
                 "draft_ui",
+                game_index=self.game_index,
+            )
+
+        if obs.has_lineup_ui and not obs.has_minimap:
+            self._draft_streak += 1
+            self._postgame_streak = 0
+            if self._draft_streak >= self.boundary_confirm_frames:
+                self.reset_game(increment_game_index=True)
+            self.last_scene = "LOADING"
+            return SceneDecision(
+                obs.frame_idx,
+                obs.vod_time_s,
+                "LOADING",
+                False,
+                None,
+                0.0,
+                self.high_water_clock_s,
+                "lineup_ui",
                 game_index=self.game_index,
             )
 
@@ -492,6 +511,18 @@ def detect_minimap_present(frame_bgr: np.ndarray, profile: LayoutProfile) -> boo
     return terrain_frac >= 0.22 and edge_frac >= 0.04
 
 
+def _vertical_five_card_edge_score(panel: np.ndarray) -> float:
+    gray = cv2.cvtColor(panel, cv2.COLOR_BGR2GRAY)
+    sobel_x = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    pw = panel.shape[1]
+    scores = []
+    for k in range(1, 5):
+        cx = int(round(pw * k / 5.0))
+        band = sobel_x[:, max(0, cx - 4) : min(pw, cx + 5)]
+        scores.append(float(band.mean()))
+    return float(np.mean(scores)) / max(1.0, float(sobel_x.mean()))
+
+
 def detect_draft_banner_heuristic(frame_bgr: np.ndarray, profile: LayoutProfile) -> bool:
     """Fast heuristic for bottom-docked/full-screen draft pick panels when no minimap/live HUD is present."""
     if "draft" not in profile.groups:
@@ -525,19 +556,64 @@ def detect_draft_banner_heuristic(frame_bgr: np.ndarray, profile: LayoutProfile)
         float((cv2.cvtColor(left_footer, cv2.COLOR_BGR2GRAY) < 85).mean()) > 0.65
         and float((cv2.cvtColor(right_footer, cv2.COLOR_BGR2GRAY) < 85).mean()) > 0.65
     )
+    if not dark_footer:
+        return False
 
-    def _card_edge_score(panel: np.ndarray) -> float:
-        gray = cv2.cvtColor(panel, cv2.COLOR_BGR2GRAY)
-        sobel_x = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
-        pw = panel.shape[1]
-        scores = []
-        for k in range(1, 5):
-            cx = int(round(pw * k / 5.0))
-            band = sobel_x[:, max(0, cx - 4):min(pw, cx + 5)]
-            scores.append(float(band.mean()))
-        return float(np.mean(scores)) / max(1.0, float(sobel_x.mean()))
+    if (
+        _vertical_five_card_edge_score(left) > 1.15
+        and _vertical_five_card_edge_score(right) > 1.15
+    ):
+        return True
 
-    return dark_footer and _card_edge_score(left) > 1.15 and _card_edge_score(right) > 1.15
+    # Bottom-dock vertical-hero draft layouts (e.g. MPL ID S16 GF): dark IGN footer +
+    # desaturated grayscale ban portraits above both pick rows + bright center draft panel.
+    if profile.draft_card_style == "vertical_hero":
+        draft_group = profile.groups.get("draft") or {}
+        if "blue_bans" in draft_group and "red_bans" in draft_group and rp[0] > bp[2]:
+            bb = draft_group["blue_bans"].to_pixels(w, h)
+            rb = draft_group["red_bans"].to_pixels(w, h)
+            ban_b = frame_bgr[bb[1]:bb[3], bb[0]:bb[2]]
+            ban_r = frame_bgr[rb[1]:rb[3], rb[0]:rb[2]]
+            mid = frame_bgr[bp[1] : int(bp[1] + (bp[3] - bp[1]) * 0.65), bp[2]:rp[0]]
+            if ban_b.size > 0 and ban_r.size > 0 and mid.size > 0:
+                hsv_bb = cv2.cvtColor(ban_b, cv2.COLOR_BGR2HSV)
+                hsv_rb = cv2.cvtColor(ban_r, cv2.COLOR_BGR2HSV)
+                ban_low_sat = (
+                    float((hsv_bb[:, :, 1] < 45).mean()) + float((hsv_rb[:, :, 1] < 45).mean())
+                ) * 0.5
+                mid_mean = float(cv2.cvtColor(mid, cv2.COLOR_BGR2GRAY).mean())
+                if ban_low_sat >= 0.78 and mid_mean >= 135.0:
+                    return True
+    return False
+
+
+def detect_lineup_ui(frame_bgr: np.ndarray, profile: LayoutProfile) -> bool:
+    """Detect 10-card pre-game line-up / loading screen (e.g. M6 m6_345s) when no minimap is present."""
+    lineup = profile.groups.get("lineup") or {}
+    if "blue_cards" not in lineup or "red_cards" not in lineup:
+        return False
+    if detect_minimap_present(frame_bgr, profile):
+        return False
+    h, w = frame_bgr.shape[:2]
+    bc = lineup["blue_cards"].to_pixels(w, h)
+    rc = lineup["red_cards"].to_pixels(w, h)
+    left = frame_bgr[bc[1]:bc[3], bc[0]:bc[2]]
+    right = frame_bgr[rc[1]:rc[3], rc[0]:rc[2]]
+    if left.size == 0 or right.size == 0:
+        return False
+    # Line-up cards have strong vertical dividers between all 5 cards on both sides,
+    # a dark top banner above the cards, and a non-black hero/player strip inside.
+    top_band = frame_bgr[0 : max(1, bc[1] - 10), :]
+    top_dark = float((cv2.cvtColor(top_band, cv2.COLOR_BGR2GRAY) < 80).mean()) > 0.65
+    left_var = float(cv2.cvtColor(left, cv2.COLOR_BGR2GRAY).std())
+    right_var = float(cv2.cvtColor(right, cv2.COLOR_BGR2GRAY).std())
+    return (
+        top_dark
+        and left_var > 35.0
+        and right_var > 35.0
+        and _vertical_five_card_edge_score(left) > 1.15
+        and _vertical_five_card_edge_score(right) > 1.15
+    )
 
 
 def detect_replay_badge_text(
@@ -580,19 +656,35 @@ def detect_postgame_ui(
     profile: LayoutProfile,
     text_reader: Optional[Callable[[np.ndarray], Tuple[Optional[str], float]]] = None,
 ) -> bool:
-    """Detect post-game stats screen when no minimap is present."""
+    """Detect post-game stats screen when no minimap is present (checks center, left, and right headers)."""
     if text_reader is None or "postgame" not in profile.groups:
         return False
     h, w = frame_bgr.shape[:2]
-    # Header banner above stats table typically reads VICTORY / DEFEAT / DATA / POST GAME.
-    header = frame_bgr[int(h * 0.04) : int(h * 0.16), int(w * 0.30) : int(w * 0.70)]
-    if header.size == 0:
-        return False
-    txt, conf = text_reader(header)
-    if not txt or conf < 0.60:
-        return False
-    upper = txt.upper()
-    return any(tok in upper for tok in ("VICTORY", "DEFEAT", "POST GAME", "POST-GAME", "MATCH RESULT"))
+    pg = profile.groups["postgame"]
+    # Scan center (standard tables) plus left/right header badges (MPL mirrored results: DEFEAT / VICTORY).
+    boxes: List[Tuple[int, int, int, int]] = [
+        (int(w * 0.30), int(h * 0.04), int(w * 0.70), int(h * 0.16)),
+        (int(w * 0.15), int(h * 0.07), int(w * 0.30), int(h * 0.125)),
+        (int(w * 0.70), int(h * 0.07), int(w * 0.88), int(h * 0.125)),
+    ]
+    if "header" in pg:
+        hx1, hy1, hx2, hy2 = pg["header"].to_pixels(w, h)
+        mid = (hx1 + hx2) // 2
+        boxes.append((hx1, hy1, mid, hy2))
+        boxes.append((mid, hy1, hx2, hy2))
+
+    tokens = ("VICTORY", "DEFEAT", "POST GAME", "POST-GAME", "MATCH RESULT")
+    for x1, y1, x2, y2 in boxes:
+        crop = frame_bgr[y1:y2, x1:x2]
+        if crop.size == 0:
+            continue
+        txt, conf = text_reader(crop)
+        if not txt or conf < 0.55:
+            continue
+        upper = txt.upper()
+        if any(tok in upper for tok in tokens):
+            return True
+    return False
 
 
 def observe_frame(
@@ -626,8 +718,9 @@ def observe_frame(
             has_replay = detect_replay_badge_text(replay_crop, text_reader)
 
     has_scoreboard = detect_scoreboard_overlay(frame_bgr, profile) if has_minimap else False
-    has_draft = False if has_minimap else detect_draft_banner_heuristic(frame_bgr, profile)
-    has_postgame = False if (has_minimap or has_draft) else detect_postgame_ui(frame_bgr, profile, text_reader)
+    has_postgame = False if has_minimap else detect_postgame_ui(frame_bgr, profile, text_reader)
+    has_draft = False if (has_minimap or has_postgame) else detect_draft_banner_heuristic(frame_bgr, profile)
+    has_lineup = False if (has_minimap or has_postgame or has_draft) else detect_lineup_ui(frame_bgr, profile)
 
     return SceneObservation(
         frame_idx=frame_idx,
@@ -637,6 +730,7 @@ def observe_frame(
         has_minimap=has_minimap,
         has_replay_badge=has_replay,
         has_draft_ui=has_draft,
+        has_lineup_ui=has_lineup,
         has_postgame_ui=has_postgame,
         has_scoreboard=has_scoreboard,
     )
