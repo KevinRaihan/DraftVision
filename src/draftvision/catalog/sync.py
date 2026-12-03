@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import requests
 
@@ -95,6 +96,10 @@ def parse_heroes_payload(records: Sequence[Dict]) -> List[HeroEntry]:
     return entries
 
 
+def _norm_item_name(name: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", name.lower()).split())
+
+
 def parse_equipment_payload(records: Sequence[Dict]) -> List[EquipmentEntry]:
     raw_items: Dict[int, Dict] = {}
     for rec in records:
@@ -108,38 +113,70 @@ def parse_equipment_payload(records: Sequence[Dict]) -> List[EquipmentEntry]:
             "name": name,
             "equip_type": str(d.get("equiptype") or ""),
             "equip_type_name": str(d.get("equiptypename") or ""),
-            "builds_into": _parse_target_ids(d.get("targetequipid")),
+            "builds_into": set(_parse_target_ids(d.get("targetequipid"))),
             "icon_url": str(d.get("equipicon") or ""),
         }
 
-    # Invert targetequipid edges to compute each item's direct components.
-    components_map: Dict[int, List[int]] = {eid: [] for eid in raw_items}
+    # Filter edges to active items in catalog.
+    for item in raw_items.values():
+        item["builds_into"] = {t for t in item["builds_into"] if t in raw_items}
+
+    # Synthesize plain T2 boot -> Roam/Jungle blessed boot edges by boot family so
+    # applying a free blessing to completed boots diffs as an upgrade, not sell+buy.
+    plain_boots = [
+        item for item in raw_items.values()
+        if item["equip_type_name"] == "Movement" and _norm_item_name(item["name"]) != "boots"
+    ]
+    blessed_boots = [
+        item for item in raw_items.values()
+        if item["equip_type_name"] in ("Roam", "Jungle")
+    ]
+    for base_boot in plain_boots:
+        base_norm = _norm_item_name(base_boot["name"])
+        for blessed in blessed_boots:
+            if base_norm in _norm_item_name(blessed["name"]):
+                base_boot["builds_into"].add(blessed["equip_id"])
+
+    # Invert builds_into edges to compute each item's direct components.
+    components_map: Dict[int, Set[int]] = {eid: set() for eid in raw_items}
     for eid, item in raw_items.items():
         for target_id in item["builds_into"]:
-            if target_id in components_map:
-                components_map[target_id].append(eid)
+            components_map[target_id].add(eid)
+
+    # Compute item tier from longest-path DAG depth (1..3) with cycle guard.
+    depth_memo: Dict[int, int] = {}
+
+    def _dag_depth(eid: int, visiting: Set[int]) -> int:
+        if eid in depth_memo:
+            return depth_memo[eid]
+        if eid in visiting:
+            return 1
+        comps = components_map[eid]
+        if not comps:
+            depth_memo[eid] = 1
+            return 1
+        visiting.add(eid)
+        depth = 1 + max(_dag_depth(c, visiting) for c in comps)
+        visiting.remove(eid)
+        depth = min(3, depth)
+        depth_memo[eid] = depth
+        return depth
 
     entries: List[EquipmentEntry] = []
     for eid, item in sorted(raw_items.items()):
-        builds_into = tuple(t for t in item["builds_into"] if t in raw_items)
+        builds_into = tuple(sorted(item["builds_into"]))
         comps = tuple(sorted(components_map[eid]))
+        tier = _dag_depth(eid, set())
         type_name = item["equip_type_name"]
 
         if type_name == "Roam":
             category = "roam_boot"
-            tier = 3
         elif type_name == "Jungle":
             category = "jungle_boot"
-            tier = 3
         elif not builds_into:
             category = "core"
-            tier = 3
-        elif comps:
-            category = "component"
-            tier = 2
         else:
             category = "component"
-            tier = 1
 
         entries.append(
             EquipmentEntry(
@@ -248,7 +285,19 @@ def _download_one(
     dest.parent.mkdir(parents=True, exist_ok=True)
     resp = session.get(url, timeout=DEFAULT_TIMEOUT_S)
     resp.raise_for_status()
-    dest.write_bytes(resp.content)
+    content_type = (resp.headers.get("Content-Type") or "").lower()
+    if not content_type.startswith("image/"):
+        raise ValueError(f"Non-image Content-Type {content_type!r} for {url}")
+    if not resp.content:
+        raise ValueError(f"Empty response body for {url}")
+    tmp = dest.with_name(f".{dest.name}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(resp.content)
+        os.replace(tmp, dest)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
     return "downloaded"
 
 
