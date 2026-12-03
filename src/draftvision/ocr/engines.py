@@ -131,6 +131,19 @@ class FixedFontDigitMatcher:
     def has_template(self, roi_key: str, ch: str) -> bool:
         return ch in self._templates.get(roi_key, {})
 
+    def evict(self, roi_key: str, chars: Iterable[str]) -> int:
+        """Delete learned and pending templates for `chars` when Tier-2 recheck disagrees (T-0124)."""
+        removed = 0
+        bank = self._templates.get(roi_key)
+        pending = self._pending.get(roi_key)
+        for ch in chars:
+            if bank is not None and ch in bank:
+                del bank[ch]
+                removed += 1
+            if pending is not None and ch in pending:
+                del pending[ch]
+        return removed
+
     def verify(
         self,
         roi_key: str,
@@ -168,8 +181,16 @@ class FixedFontDigitMatcher:
         text: str,
         *,
         confidence: float = 0.90,
+        field_key: Optional[str] = None,
+        vod_time_s: Optional[float] = None,
+        min_time_span_s: float = 3.0,
     ) -> bool:
-        """Learn pure-digit templates only after `min_agree_reads` mutually consistent Tier-2 reads."""
+        """Learn pure-digit templates only after `min_agree_reads` mutually consistent Tier-2 reads.
+
+        When `field_key` / `vod_time_s` are supplied, promotion additionally requires readings spread
+        across >= 2 distinct fields or >= `min_time_span_s` seconds so a 1.5s burst of identical wrong
+        reads on a still HUD cannot poison the template bank (T-0124).
+        """
         cleaned = re.sub(r"\s+", "", text)
         if not cleaned or not cleaned.isdigit():
             return False
@@ -207,8 +228,8 @@ class FixedFontDigitMatcher:
                 continue
 
             cand_list = pending_roi.setdefault(ch, [])
-            cand_list.append((norm, mask, float(confidence)))
-            if len(cand_list) > 8:
+            cand_list.append((norm, mask, float(confidence), field_key, vod_time_s))
+            if len(cand_list) > 12:
                 cand_list.pop(0)
 
             agreeing = [
@@ -218,12 +239,21 @@ class FixedFontDigitMatcher:
                 and self._pair_similarity(norm, mask, c[0], c[1])[1] >= 0.75
             ]
             if len(agreeing) >= self.min_agree_reads:
-                avg_norm = np.mean([c[0] for c in agreeing], axis=0).astype(np.float32)
-                avg_norm = (avg_norm - float(avg_norm.mean())) / (float(avg_norm.std()) + 1e-6)
-                avg_mask = (np.mean([c[1] for c in agreeing], axis=0) >= 0.5).astype(np.float32)
-                cap_conf = min(c[2] for c in agreeing)
-                bank[ch] = (avg_norm, avg_mask, round(cap_conf, 4))
-                pending_roi.pop(ch, None)
+                fields = {c[3] for c in agreeing if c[3] is not None}
+                times = [c[4] for c in agreeing if c[4] is not None]
+                has_context = bool(fields) or bool(times)
+                spread_ok = (
+                    (not has_context)
+                    or (len(fields) >= 2)
+                    or (len(times) >= 2 and (max(times) - min(times)) >= min_time_span_s)
+                )
+                if spread_ok:
+                    avg_norm = np.mean([c[0] for c in agreeing], axis=0).astype(np.float32)
+                    avg_norm = (avg_norm - float(avg_norm.mean())) / (float(avg_norm.std()) + 1e-6)
+                    avg_mask = (np.mean([c[1] for c in agreeing], axis=0) >= 0.5).astype(np.float32)
+                    cap_conf = min(c[2] for c in agreeing)
+                    bank[ch] = (avg_norm, avg_mask, round(cap_conf, 4))
+                    pending_roi.pop(ch, None)
             accepted_any = True
         return accepted_any
 

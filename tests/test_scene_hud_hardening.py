@@ -1,0 +1,333 @@
+"""Hardening tests for T-0121 (scene/game boundaries), T-0122 (transactional event rebuild), T-0124 (OCR eviction)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from draftvision.events import (
+    extract_core_events,
+    rebuild_derived_events,
+    save_events_to_db,
+)
+from draftvision.ocr.engines import FixedFontDigitMatcher
+from draftvision.ocr.hud import HUDFrameReading, HUDReader, save_hud_frames_to_db
+from draftvision.ocr.smoother import smooth_hud_series
+from draftvision.profiles import load_profile
+from draftvision.scene import (
+    SceneDecision,
+    SceneObservation,
+    SceneStateMachine,
+    detect_draft_banner_heuristic,
+    detect_postgame_ui,
+    detect_replay_badge_text,
+    detect_scoreboard_overlay,
+)
+from draftvision.schema import open_db
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+M6_1140 = REPO_ROOT / "outputs" / "calibrate_m6_postgame" / "frame_1140s.png"
+M6_300 = REPO_ROOT / "outputs" / "calibrate_m6_g5" / "frame_300s.png"
+
+
+def _hud(
+    vod_s: float,
+    clk: float | None,
+    *,
+    scene: str = "IN_GAME",
+    valid: bool = True,
+    bk: int | None = None,
+    rk: int | None = None,
+    kc: float | None = 0.95,
+    bg: int | None = None,
+    rg: int | None = None,
+    gc: float | None = 0.95,
+    bt: int | None = None,
+    rt: int | None = None,
+    tc: float | None = 0.95,
+    game_index: int = 0,
+) -> HUDFrameReading:
+    if not valid:
+        return HUDFrameReading(
+            frame_idx=int(round(vod_s * 10)),
+            vod_time_s=vod_s,
+            scene=scene,
+            is_valid=False,
+            game_index=game_index,
+        )
+    return HUDFrameReading(
+        frame_idx=int(round(vod_s * 10)),
+        vod_time_s=vod_s,
+        scene=scene,
+        is_valid=True,
+        game_clock_s=clk,
+        clock_confidence=0.95 if clk is not None else None,
+        blue_kills=bk,
+        red_kills=rk,
+        kills_confidence=kc if (bk is not None or rk is not None) else None,
+        blue_gold=bg,
+        red_gold=rg,
+        gold_confidence=gc if (bg is not None or rg is not None) else None,
+        blue_turrets=bt,
+        red_turrets=rt,
+        turrets_confidence=tc if (bt is not None or rt is not None) else None,
+        game_index=game_index,
+    )
+
+
+def test_t0121_short_early_replay_never_triggers_game2_and_long_steady_low_clock_does():
+    """T-0121: a 2s early-fight replay without badge must NOT start Game 2; sustained >=10s low clock DOES."""
+    fsm = SceneStateMachine()
+    # Anchor and advance Game 1 to 600s
+    for i in range(6):
+        dec = fsm.step(SceneObservation(i, 100.0 + i * 0.5, clock_s=600.0 + i * 0.5, clock_confidence=0.95, has_minimap=True))
+    assert dec.is_valid and dec.game_index == 0 and fsm.high_water_clock_s >= 602.0
+
+    # 2s early-fight replay (4 frames at clock 40..41.5s) WITHOUT replay badge -> must stay REPLAY in game 0!
+    for j in range(4):
+        d_rep = fsm.step(SceneObservation(10 + j, 104.0 + j * 0.5, clock_s=40.0 + j * 0.5, clock_confidence=0.95, has_minimap=True))
+        assert d_rep.is_valid is False
+        assert d_rep.game_index == 0
+        assert d_rep.scene == "REPLAY"
+
+    # Real Game 2 starts at clock 10..22s across 13 frames (12s span) -> resets cleanly to game_index=1!
+    decisions = [
+        fsm.step(SceneObservation(20 + k, 200.0 + k * 1.0, clock_s=10.0 + k * 1.0, clock_confidence=0.95, has_minimap=True))
+        for k in range(13)
+    ]
+    assert any(d.reason == "new_game_clock_reset" and d.game_index == 1 for d in decisions)
+    assert decisions[-1].is_valid and decisions[-1].game_index == 1
+
+
+def test_t0121_single_false_draft_frame_does_not_split_game_and_real_m6_1140_not_draft():
+    """T-0121: 1 false DRAFT frame never resets game_index; 3 consecutive DRAFT frames do; M6 1140s is not draft."""
+    fsm = SceneStateMachine()
+    for i in range(4):
+        dec = fsm.step(SceneObservation(i, 10.0 + i, clock_s=300.0 + i, clock_confidence=0.95, has_minimap=True))
+    assert dec.is_valid and dec.game_index == 0
+
+    # 1 false DRAFT frame -> does NOT reset high_water or increment game_index!
+    d_glitch = fsm.step(SceneObservation(4, 14.0, has_minimap=False, has_draft_ui=True))
+    assert d_glitch.scene == "DRAFT" and d_glitch.is_valid is False and d_glitch.game_index == 0
+    d_resume = fsm.step(SceneObservation(5, 15.0, clock_s=305.0, clock_confidence=0.95, has_minimap=True))
+    assert d_resume.is_valid is True and d_resume.game_index == 0
+
+    # 3 consecutive DRAFT frames -> resets cleanly to game_index=1!
+    for j in range(3):
+        d_draft = fsm.step(SceneObservation(10 + j, 50.0 + j, has_minimap=False, has_draft_ui=True))
+    assert d_draft.game_index == 1 and fsm.high_water_clock_s is None
+
+    # Real M6 frame_1140s.png must NEVER trigger detect_draft_banner_heuristic (even if minimap is masked!).
+    if M6_1140.exists() and M6_300.exists():
+        m6 = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+        img1140 = cv2.imread(str(M6_1140), cv2.IMREAD_COLOR)
+        img300 = cv2.imread(str(M6_300), cv2.IMREAD_COLOR)
+        assert detect_draft_banner_heuristic(img300, m6) is True
+        assert detect_draft_banner_heuristic(img1140, m6) is False
+        # Even if the minimap ROI is blacked out on a live glitch frame, ult pips prevent false DRAFT!
+        masked = img1140.copy()
+        h, w = masked.shape[:2]
+        x1, y1, x2, y2 = m6.get("spatial", "minimap").to_pixels(w, h)
+        masked[y1:y2, x1:x2] = 0
+        assert detect_draft_banner_heuristic(masked, m6) is False
+
+
+def test_t0121_poisoned_4frame_clock_anchor_undone_when_true_clock_advances_and_detectors_work():
+    """T-0121: 4-frame bad forward jump is undone when true clock resumes; forward cut & detectors verified."""
+    fsm = SceneStateMachine()
+    # Anchor at 300..303s
+    for i in range(4):
+        d = fsm.step(SceneObservation(i, 10.0 + i, clock_s=300.0 + i, clock_confidence=0.95, has_minimap=True))
+    assert d.is_valid and d.game_clock_s == 303.0
+
+    # Poisoned OCR jump: 4 frames read 900..903s -> triggers forward_cut_confirmed!
+    for j in range(4):
+        d_jump = fsm.step(SceneObservation(4 + j, 14.0 + j, clock_s=900.0 + j, clock_confidence=0.95, has_minimap=True))
+    assert d_jump.reason == "forward_cut_confirmed" and fsm.high_water_clock_s == 903.0
+
+    # True clock keeps advancing at 308..312s -> bad anchor must be UNDONE without splitting game!
+    recovered = None
+    for k in range(5):
+        recovered = fsm.step(SceneObservation(10 + k, 18.0 + k, clock_s=308.0 + k, clock_confidence=0.95, has_minimap=True))
+    assert recovered is not None and recovered.is_valid is True
+    assert recovered.game_index == 0
+    assert recovered.game_clock_s == 312.0
+
+    # Explicit replay/scoreboard/postgame detector unit coverage (Round 10 mutation audit).
+    dummy = np.zeros((100, 200, 3), dtype=np.uint8)
+    assert detect_replay_badge_text(dummy, lambda _: ("INSTANT REPLAY", 0.90)) is True
+    assert detect_replay_badge_text(dummy, lambda _: ("LIVE", 0.95)) is False
+    m6 = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    assert detect_postgame_ui(np.zeros((1080, 1920, 3), dtype=np.uint8), m6, lambda _: ("VICTORY", 0.95)) is True
+    assert detect_postgame_ui(np.zeros((1080, 1920, 3), dtype=np.uint8), m6, lambda _: ("GAME 1", 0.95)) is False
+    sb = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+    x1, y1, x2, y2 = m6.get("hud_cards", "scoreboard_panel").to_pixels(1920, 1080)
+    for row_i in range(6):
+        ry = y1 + 15 + row_i * 30
+        if ry < y2:
+            sb[ry : ry + 2, x1:x2] = 220
+    assert detect_scoreboard_overlay(sb, m6) is True
+
+
+def test_t0122_windowed_vs_whole_match_identical_events_and_rerun_removes_wrong_event():
+    """T-0122: adjacent windows + rebuild_derived_events give IDENTICAL events to whole match, and bad events vanish."""
+    frames = []
+    # Build a 44-frame match with 12 kills (6 blue + 6 red, each held >=3 frames) across window boundary t=20s and a gold swing!
+    for i in range(44):
+        t = float(i)
+        bk = min(6, i // 6)
+        rk = min(6, max(0, (i - 3) // 6))
+        bg = 5000 + i * 400 + (3500 if i >= 25 else 0)
+        rg = 5000 + i * 300
+        frames.append(_hud(t, t, bk=bk, rk=rk, bg=bg, rg=rg, bt=0, rt=0))
+
+    # Whole-match DB
+    conn_whole = open_db(":memory:")
+    conn_whole.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m1', 'm6_world')")
+    save_hud_frames_to_db(conn_whole, "m1", frames)
+    evs_whole = rebuild_derived_events(conn_whole, "m1")
+
+    # Adjacent windows DB (0..19 then 20..39)
+    conn_win = open_db(":memory:")
+    conn_win.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m1', 'm6_world')")
+    save_hud_frames_to_db(conn_win, "m1", frames[:20])
+    rebuild_derived_events(conn_win, "m1")
+    save_hud_frames_to_db(conn_win, "m1", frames[20:])
+    evs_win = rebuild_derived_events(conn_win, "m1")
+
+    sig_whole = [(e.event_type, e.side, e.game_clock_s, e.dedup_key) for e in evs_whole]
+    sig_win = [(e.event_type, e.side, e.game_clock_s, e.dedup_key) for e in evs_win]
+    assert sig_win == sig_whole
+    assert sum(1 for e in evs_win if e.event_type == "KILL") == 12
+
+    # Rerun with corrected higher-confidence frames removes a previously wrong event!
+    conn_fix = open_db(":memory:")
+    conn_fix.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m2', 'm6_world')")
+    bad_frames = [_hud(float(i), float(i), bk=0 if i < 5 else 2, rk=0, kc=0.70) for i in range(10)]
+    save_hud_frames_to_db(conn_fix, "m2", bad_frames)
+    evs_bad = rebuild_derived_events(conn_fix, "m2")
+    assert sum(1 for e in evs_bad if e.event_type == "KILL") == 2
+
+    # Corrected rerun (higher confidence 0.96, kills actually stayed 0) -> wrong KILLs & FIRST_BLOOD deleted!
+    good_frames = [_hud(float(i), float(i), bk=0, rk=0, kc=0.96) for i in range(10)]
+    save_hud_frames_to_db(conn_fix, "m2", good_frames)
+    evs_good = rebuild_derived_events(conn_fix, "m2")
+    assert [e for e in evs_good if e.event_type in ("KILL", "FIRST_BLOOD")] == []
+    assert conn_fix.execute("SELECT COUNT(*) FROM vod_events WHERE match_id='m2'").fetchone()[0] == 0
+    conn_whole.close()
+    conn_win.close()
+    conn_fix.close()
+
+
+def test_t0122_alternating_none_gaps_cutaway_unread_return_atomic_upsert_and_simultaneous_fb():
+    """T-0122: alternating None gaps keep kills, cutaway unread return stays uncertain, atomic ON CONFLICT, 0-0->1-1."""
+    # 1. Alternating None gaps (5, None, 5, None, 5) must NOT drop kills!
+    seq = [
+        _hud(0, 0, bk=0, rk=0),
+        _hud(1, 1, bk=0, rk=0),
+        _hud(2, 2, bk=0, rk=0),
+        _hud(3, 3, bk=5, rk=0),
+        _hud(4, 4, bk=None, rk=0),
+        _hud(5, 5, bk=5, rk=0),
+        _hud(6, 6, bk=None, rk=0),
+        _hud(7, 7, bk=5, rk=0),
+    ]
+    sm = smooth_hud_series(seq, window=3, min_agree=3)
+    evs = extract_core_events(sm)
+    assert sum(1 for e in evs if e.event_type == "KILL" and e.side == "blue") == 5
+
+    # 2. Cutaway where kills counter is UNREAD on first return frame must still mark cutaway kills uncertain (no teamfight!).
+    cut_seq = [
+        _hud(10, 100, bk=1, rk=1),
+        _hud(11, None, scene="REPLAY", valid=False),
+        _hud(25, 115, bk=None, rk=None),  # first return frame: counter unread!
+        _hud(26, 116, bk=4, rk=1),        # kills finally read +3!
+    ]
+    cut_evs = extract_core_events(cut_seq)
+    cut_kills = [e for e in cut_evs if e.event_type == "KILL"]
+    assert len(cut_kills) == 3
+    assert all(e.game_clock_s is None and e.payload["uncertain_window"] is True for e in cut_kills)
+    assert not any(e.event_type == "TEAMFIGHT_WINDOW" for e in cut_evs)
+
+    # 3. 0-0 -> 1-1 in one sample must NEVER credit Blue with FIRST_BLOOD!
+    sim_seq = [_hud(1, 10, bk=0, rk=0), _hud(2, 11, bk=1, rk=1)]
+    sim_evs = extract_core_events(sim_seq)
+    fb = [e for e in sim_evs if e.event_type == "FIRST_BLOOD"]
+    assert len(fb) == 1 and fb[0].side is None and fb[0].payload["ambiguous_simultaneous"] is True
+
+    # 4. Atomic confidence-gated ON CONFLICT: 0.56 read must NEVER overwrite 0.95 read or mix values/confidences!
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m3', 'm6_world')")
+    save_hud_frames_to_db(conn, "m3", [_hud(10.0, 100.0, bk=3, rk=4, kc=0.95)])
+    save_hud_frames_to_db(conn, "m3", [_hud(10.0, 100.0, bk=9, rk=None, kc=0.56)])
+    row = conn.execute(
+        "SELECT blue_kills, red_kills, kills_confidence FROM vod_hud_frames WHERE match_id='m3'"
+    ).fetchone()
+    assert tuple(row) == (3, 4, 0.95)
+    conn.close()
+
+
+def test_t0124_recheck_disagreement_evicts_bad_template_spread_learning_and_padded_7_guard():
+    """T-0124: Tier-2 recheck disagreement deletes bad template; still-HUD burst doesn't learn; padded 7 blocks 1."""
+    m6 = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    x1, y1, x2, y2 = m6.get("top_bar", "blue_turret").to_pixels(1920, 1080)
+    roi_h, roi_w = y2 - y1, x2 - x1
+
+    def _digit_crop(ch: str) -> np.ndarray:
+        img = np.full((roi_h, roi_w, 3), 20, dtype=np.uint8)
+        cv2.putText(img, ch, (3, max(16, roi_h - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (240, 240, 240), 2, cv2.LINE_AA)
+        return img
+
+    crop6 = _digit_crop("6")
+    matcher = FixedFontDigitMatcher(min_agree_reads=3)
+
+    # 1. Three reads in 1.5s on the exact same field must NOT promote a template!
+    for t in (10.0, 10.5, 11.0):
+        matcher.learn("m6_world:counters", crop6, "8", confidence=0.92, field_key="blue_turret", vod_time_s=t)
+    assert not matcher.has_template("m6_world:counters", "8")
+
+    # 2. Spread across >= 3.0s DOES promote a template, and Tier-2 recheck disagreement EVICTS it!
+    for t in (10.0, 12.0, 14.0):
+        matcher.learn("m6_world:counters", crop6, "8", confidence=0.92, field_key="blue_turret", vod_time_s=t)
+    assert matcher.has_template("m6_world:counters", "8")
+
+    class _StubRapid:
+        def __init__(self, raw_resp, pad_resp=None):
+            self.raw_resp = raw_resp
+            self.pad_resp = pad_resp or raw_resp
+
+        def read_line(self, crop):
+            if crop.shape[0] > 64:
+                return self.pad_resp
+            return self.raw_resp
+
+    # Build a 1080p frame with crop6 placed at blue_turret ROI
+    frame = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+    frame[y1:y2, x1:x2] = crop6
+
+    reader = HUDReader(m6, rapid_engine=_StubRapid(("6", 0.94)), digit_matcher=matcher, reverify_interval=1)
+    # First read hits Tier-1 ('8'), sets counter=1 -> next read triggers reverify -> Tier-2 reads '6' -> EVICTS '8'!
+    assert reader._read_text(frame, "blue_turret", vod_time_s=20.0)[0] == "8"
+    txt_recheck, _ = reader._read_text(frame, "blue_turret", vod_time_s=21.0)
+    assert txt_recheck == "6"
+    assert not matcher.has_template("m6_world:counters", "8")
+
+    # 3. Padded upscale reading '7' at low confidence (0.40) when raw reads '1' (0.95) must return None, NEVER '1'!
+    reader_7_low = HUDReader(
+        m6,
+        rapid_engine=_StubRapid(("1", 0.95), ("7", 0.40)),
+        digit_matcher=FixedFontDigitMatcher(),
+    )
+    txt_low, _ = reader_7_low._read_text(frame, "blue_turret", vod_time_s=30.0)
+    assert txt_low is None
+
+    reader_7_hi = HUDReader(
+        m6,
+        rapid_engine=_StubRapid(("1", 0.95), ("7", 0.72)),
+        digit_matcher=FixedFontDigitMatcher(),
+    )
+    txt_hi, _ = reader_7_hi._read_text(frame, "blue_turret", vod_time_s=31.0)
+    assert txt_hi == "7"

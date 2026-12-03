@@ -60,6 +60,9 @@ class SceneStateMachine:
         min_clock_confidence: float = 0.5,
         anchor_confirm_frames: int = 3,
         recovery_confirm_frames: int = 4,
+        boundary_confirm_frames: int = 3,
+        new_game_confirm_frames: int = 10,
+        new_game_min_span_s: float = 10.0,
     ) -> None:
         self.backward_jump_s = backward_jump_s
         self.max_forward_rate = max_forward_rate
@@ -68,6 +71,9 @@ class SceneStateMachine:
         self.min_clock_confidence = min_clock_confidence
         self.anchor_confirm_frames = max(1, anchor_confirm_frames)
         self.recovery_confirm_frames = max(2, recovery_confirm_frames)
+        self.boundary_confirm_frames = max(1, boundary_confirm_frames)
+        self.new_game_confirm_frames = max(4, new_game_confirm_frames)
+        self.new_game_min_span_s = max(2.0, new_game_min_span_s)
 
         self.high_water_clock_s: Optional[float] = None
         self.last_valid_vod_time_s: Optional[float] = None
@@ -79,6 +85,10 @@ class SceneStateMachine:
 
         self._anchor_candidates: List[Tuple[float, float]] = []
         self._recovery_candidates: List[Tuple[float, float]] = []
+        self._below_hw_candidates: List[Tuple[float, float]] = []
+        self._pre_jump_anchor: Optional[Tuple[float, float]] = None
+        self._draft_streak: int = 0
+        self._postgame_streak: int = 0
         self._confirmed_live_count: int = 0
         self._game_had_live_frames: bool = False
 
@@ -93,6 +103,10 @@ class SceneStateMachine:
         self.replay_active = False
         self._anchor_candidates.clear()
         self._recovery_candidates.clear()
+        self._below_hw_candidates.clear()
+        self._pre_jump_anchor = None
+        self._draft_streak = 0
+        self._postgame_streak = 0
         self._confirmed_live_count = 0
         self._game_had_live_frames = False
 
@@ -114,7 +128,10 @@ class SceneStateMachine:
         conf = obs.clock_confidence if clock is not None else 0.0
 
         if obs.has_postgame_ui and not obs.has_minimap:
-            self.reset_game(increment_game_index=True)
+            self._postgame_streak += 1
+            self._draft_streak = 0
+            if self._postgame_streak >= self.boundary_confirm_frames:
+                self.reset_game(increment_game_index=True)
             self.last_scene = "POST_GAME"
             return SceneDecision(
                 obs.frame_idx,
@@ -129,7 +146,10 @@ class SceneStateMachine:
             )
 
         if obs.has_draft_ui and not obs.has_minimap:
-            self.reset_game(increment_game_index=True)
+            self._draft_streak += 1
+            self._postgame_streak = 0
+            if self._draft_streak >= self.boundary_confirm_frames:
+                self.reset_game(increment_game_index=True)
             self.last_scene = "DRAFT"
             return SceneDecision(
                 obs.frame_idx,
@@ -143,9 +163,13 @@ class SceneStateMachine:
                 game_index=self.game_index,
             )
 
+        self._draft_streak = 0
+        self._postgame_streak = 0
+
         if obs.has_replay_badge:
             self.replay_active = True
             self._recovery_candidates.clear()
+            self._below_hw_candidates.clear()
             self.last_scene = "REPLAY"
             return SceneDecision(
                 obs.frame_idx,
@@ -235,11 +259,14 @@ class SceneStateMachine:
 
         if clock > self.high_water_clock_s + allowed_forward:
             self._push_candidate(self._recovery_candidates, obs.vod_time_s, clock)
-            # Recover if edited VOD genuinely cut forward and `recovery_confirm_frames` agree.
+            self._below_hw_candidates.clear()
+            # Recover if edited VOD genuinely cut forward and `recovery_confirm_frames` agree with advancing clock.
             if (
                 len(self._recovery_candidates) >= self.recovery_confirm_frames
                 and (self._recovery_candidates[-1][1] - self._recovery_candidates[0][1]) >= 1.0
             ):
+                if self.last_valid_vod_time_s is not None:
+                    self._pre_jump_anchor = (self.last_valid_vod_time_s, self.high_water_clock_s)
                 self.high_water_clock_s = clock
                 self.last_valid_vod_time_s = obs.vod_time_s
                 self.last_seen_clock_s = clock
@@ -272,15 +299,75 @@ class SceneStateMachine:
                 game_index=self.game_index,
             )
 
-        # Any clock strictly below high_water_clock_s is NEVER valid.
+        # Any clock strictly below high_water_clock_s is NEVER valid until bad-anchor undo or Game 2 reset.
         if clock < self.high_water_clock_s:
-            self._push_candidate(self._recovery_candidates, obs.vod_time_s, clock)
-            # Detect unflagged Game 2 start (sustained advancing early-game clock after late game).
+            self._push_candidate(self._below_hw_candidates, obs.vod_time_s, clock)
+            self._recovery_candidates.clear()
+            below_span = (
+                self._below_hw_candidates[-1][1] - self._below_hw_candidates[0][1]
+                if len(self._below_hw_candidates) >= 2
+                else 0.0
+            )
+
+            # 1. Undo a poisoned forward-jump anchor when the true pre-jump live clock keeps advancing!
+            if self._pre_jump_anchor is not None and len(self._below_hw_candidates) >= self.recovery_confirm_frames and below_span >= 1.0:
+                pre_vod, pre_hw = self._pre_jump_anchor
+                dt_pre = max(0.0, obs.vod_time_s - pre_vod)
+                if pre_hw <= clock <= pre_hw + dt_pre * self.max_forward_rate + self.forward_slack_s:
+                    self.high_water_clock_s = clock
+                    self.last_valid_vod_time_s = obs.vod_time_s
+                    self.last_seen_clock_s = clock
+                    self.last_clock_change_vod_s = obs.vod_time_s
+                    self.replay_active = False
+                    self._pre_jump_anchor = None
+                    self._below_hw_candidates.clear()
+                    scene = "SCOREBOARD" if obs.has_scoreboard else "IN_GAME"
+                    self.last_scene = scene
+                    return SceneDecision(
+                        obs.frame_idx,
+                        obs.vod_time_s,
+                        scene,
+                        True,
+                        clock,
+                        conf,
+                        self.high_water_clock_s,
+                        "bad_anchor_undone",
+                        game_index=self.game_index,
+                    )
+
+            # 2. Undo any poisoned anchor (e.g. repeated OCR misread) when a mid-game clock keeps advancing steadily.
+            if (
+                clock > 90.0
+                and len(self._below_hw_candidates) >= self.new_game_confirm_frames
+                and below_span >= self.new_game_min_span_s
+            ):
+                self.high_water_clock_s = clock
+                self.last_valid_vod_time_s = obs.vod_time_s
+                self.last_seen_clock_s = clock
+                self.last_clock_change_vod_s = obs.vod_time_s
+                self.replay_active = False
+                self._pre_jump_anchor = None
+                self._below_hw_candidates.clear()
+                scene = "SCOREBOARD" if obs.has_scoreboard else "IN_GAME"
+                self.last_scene = scene
+                return SceneDecision(
+                    obs.frame_idx,
+                    obs.vod_time_s,
+                    scene,
+                    True,
+                    clock,
+                    conf,
+                    self.high_water_clock_s,
+                    "bad_anchor_undone",
+                    game_index=self.game_index,
+                )
+
+            # 3. Detect unflagged Game 2 start ONLY after a long steady early-game clock (never a 2s early replay).
             is_new_game_clock = (
-                self.high_water_clock_s >= 240.0
-                and clock <= 180.0
-                and len(self._recovery_candidates) >= self.recovery_confirm_frames
-                and (self._recovery_candidates[-1][1] - self._recovery_candidates[0][1]) >= 1.0
+                self.high_water_clock_s >= 300.0
+                and clock <= 90.0
+                and len(self._below_hw_candidates) >= self.new_game_confirm_frames
+                and below_span >= self.new_game_min_span_s
             )
             if is_new_game_clock:
                 self.reset_game(increment_game_index=True)
@@ -334,6 +421,9 @@ class SceneStateMachine:
 
         # clock >= high_water_clock_s and within forward VOD time bound.
         self._recovery_candidates.clear()
+        self._below_hw_candidates.clear()
+        if self._pre_jump_anchor is not None and (obs.vod_time_s - self._pre_jump_anchor[0]) > 60.0:
+            self._pre_jump_anchor = None
         if self.replay_active:
             self.replay_active = False
 
@@ -403,10 +493,26 @@ def detect_minimap_present(frame_bgr: np.ndarray, profile: LayoutProfile) -> boo
 
 
 def detect_draft_banner_heuristic(frame_bgr: np.ndarray, profile: LayoutProfile) -> bool:
-    """Fast heuristic for bottom-docked/full-screen draft pick panels when no minimap is present."""
+    """Fast heuristic for bottom-docked/full-screen draft pick panels when no minimap/live HUD is present."""
     if "draft" not in profile.groups:
         return False
+    if detect_minimap_present(frame_bgr, profile):
+        return False
     h, w = frame_bgr.shape[:2]
+    # Live gameplay side strips show bright neon-green ult pips; draft screens never do.
+    hud_cards = profile.groups.get("hud_cards") or {}
+    if "blue_ult_pips" in hud_cards and "red_ult_pips" in hud_cards:
+        from draftvision.detectors.spells import detect_ult_ready, extract_slot_boxes
+
+        green_pips = 0
+        for key in ("blue_ult_pips", "red_ult_pips"):
+            for x1, y1, x2, y2 in extract_slot_boxes(hud_cards[key], w, h, n_slots=5):
+                is_ready, _ = detect_ult_ready(frame_bgr[y1:y2, x1:x2])
+                if is_ready:
+                    green_pips += 1
+        if green_pips >= 2:
+            return False
+
     bp = profile.get("draft", "blue_picks").to_pixels(w, h)
     rp = profile.get("draft", "red_picks").to_pixels(w, h)
     left = frame_bgr[bp[1]:bp[3], bp[0]:bp[2]]

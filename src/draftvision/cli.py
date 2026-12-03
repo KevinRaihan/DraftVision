@@ -33,7 +33,7 @@ from draftvision.detectors.spells import (
     SpellTemplateMatcher,
     save_spell_events_to_db,
 )
-from draftvision.events import extract_core_events, save_events_to_db
+from draftvision.events import extract_core_events, rebuild_derived_events, save_events_to_db
 from draftvision.ocr.draft import HeroResolver, PortraitTemplateMatcher, parse_draft_frame
 from draftvision.ocr.engines import RapidOCREngine, parse_game_clock
 from draftvision.ocr.hud import HUDReader, ensure_match_row, save_hud_frames_to_db
@@ -340,8 +340,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.db and args.match_id:
             conn = open_db(args.db)
             ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
-            save_hud_frames_to_db(conn, args.match_id, smoothed)
-            save_events_to_db(conn, args.match_id, events)
+            with conn:
+                save_hud_frames_to_db(conn, args.match_id, raw_frames, commit=False)
+            events = rebuild_derived_events(conn, args.match_id)
             conn.close()
 
         valid_count = sum(1 for f in smoothed if f.is_valid)

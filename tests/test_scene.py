@@ -62,7 +62,8 @@ def test_scene_state_machine_replay_clock_guard_spike_and_pause():
     assert d_pause.pause_started_vod_s == 111.0
 
     # 10. Post-game stats screen resets guard so Game 2 starts fresh!
-    d_pg = fsm.step(SceneObservation(13, 150.0, has_postgame_ui=True))
+    for idx_pg in range(3):
+        d_pg = fsm.step(SceneObservation(13 + idx_pg, 150.0 + idx_pg, has_postgame_ui=True))
     assert d_pg.scene == "POST_GAME" and d_pg.is_valid is False and d_pg.high_water_clock_s is None
     assert d_pg.game_index == 1
 

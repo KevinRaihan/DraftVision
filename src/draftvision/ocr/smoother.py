@@ -16,25 +16,58 @@ _MONOTONIC_FIELDS = (
 )
 
 
-def _split_game_segments(frames: Sequence[HUDFrameReading]) -> List[List[int]]:
-    """Partition frame indices into per-game segments on DRAFT/POST_GAME or early-game clock resets."""
+def _split_game_segments(
+    frames: Sequence[HUDFrameReading],
+    *,
+    boundary_confirm_frames: int = 3,
+    new_game_confirm_frames: int = 10,
+    new_game_min_span_s: float = 10.0,
+) -> List[List[int]]:
+    """Partition frame indices into per-game segments on sustained DRAFT/POST_GAME or steady early-game clock resets."""
     segments: List[List[int]] = [[]]
     prev_game_idx: Optional[int] = None
     max_clock_in_seg: Optional[float] = None
+    boundary_streak = 0
+    low_clock_run: List[float] = []
+    n = len(frames)
+
     for idx, f in enumerate(frames):
         boundary = False
-        if f.scene in ("DRAFT", "POST_GAME") and max_clock_in_seg is not None:
-            boundary = True
-        elif prev_game_idx is not None and f.game_index != prev_game_idx:
+        if f.scene in ("DRAFT", "POST_GAME"):
+            boundary_streak += 1
+            if boundary_streak >= boundary_confirm_frames and max_clock_in_seg is not None:
+                boundary = True
+                boundary_streak = 0
+        else:
+            boundary_streak = 0
+
+        if not boundary and prev_game_idx is not None and f.game_index != prev_game_idx:
             boundary = True
         elif (
-            f.is_valid
+            not boundary
+            and f.is_valid
             and f.game_clock_s is not None
             and max_clock_in_seg is not None
-            and max_clock_in_seg >= 240.0
-            and f.game_clock_s <= 120.0
+            and max_clock_in_seg >= 300.0
+            and f.game_clock_s <= 90.0
         ):
-            boundary = True
+            # Look ahead to confirm a real Game 2 clock reset (never split on a 2s early replay).
+            low_clock_run = [f.game_clock_s]
+            for j in range(idx + 1, min(n, idx + new_game_confirm_frames * 3)):
+                fj = frames[j]
+                if not fj.is_valid or fj.game_clock_s is None:
+                    continue
+                if fj.game_clock_s >= low_clock_run[-1] and fj.game_clock_s <= 180.0:
+                    low_clock_run.append(fj.game_clock_s)
+                    if (
+                        len(low_clock_run) >= new_game_confirm_frames
+                        and (low_clock_run[-1] - low_clock_run[0]) >= new_game_min_span_s
+                    ):
+                        boundary = True
+                        break
+                else:
+                    break
+
         if boundary and segments[-1]:
             segments.append([])
             max_clock_in_seg = None
@@ -93,12 +126,20 @@ def _confirm_monotonic_column(
             continue
 
         # Candidate initial baseline or increase (high_water is None or v > high_water).
-        # Count non-null readings >= v in the next `min_agree + 1` slots (allows 1 unread gap).
+        # Inspect up to `min_agree + 1` non-null readings (tolerating alternating None gaps like 5,None,5,None,5)
+        # within a bounded horizon so intermittent unread frames never lose real kills.
         support = 0
-        for j in range(i, min(n, i + min_agree + 1)):
+        non_null_seen = 0
+        max_horizon = min(n, i + max(min_agree + 1, min_agree * 3))
+        for j in range(i, max_horizon):
             vj = values[j]
-            if vj is not None and vj >= v:
+            if vj is None:
+                continue
+            non_null_seen += 1
+            if vj >= v:
                 support += 1
+            if support >= min_agree or non_null_seen >= min_agree + 1:
+                break
         if support >= min_agree:
             high_water = v
         else:

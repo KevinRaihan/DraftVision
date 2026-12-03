@@ -16,8 +16,20 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from typing import Dict, List, Optional, Sequence
 
-from draftvision.ocr.hud import HUDFrameReading
-from draftvision.ocr.smoother import _split_game_segments
+from draftvision.ocr.hud import HUDFrameReading, load_hud_frames_from_db
+from draftvision.ocr.smoother import _split_game_segments, smooth_hud_series
+
+DERIVED_HUD_EVENT_TYPES = (
+    "FIRST_BLOOD",
+    "KILL",
+    "TURRET_DESTROYED",
+    "TURTLE_TAKEN",
+    "LORD_TAKEN",
+    "TEAMFIGHT_WINDOW",
+    "GOLD_SWING",
+    "PAUSE",
+    "RESUME",
+)
 
 
 @dataclass(frozen=True)
@@ -67,8 +79,8 @@ def extract_core_events(
             "blue_lords": None,
             "red_lords": None,
         }
-        last_valid_clock_s: Optional[float] = None
-        had_invalid_between = False
+        counter_last_clock: Dict[str, Optional[float]] = {k: None for k in prev_counters}
+        counter_had_cutaway: Dict[str, bool] = {k: False for k in prev_counters}
         kill_records: List[Dict] = []
         gold_points: List[Dict] = []
 
@@ -87,7 +99,8 @@ def extract_core_events(
                             dedup_key=f"{prefix}pause:{bucket}",
                         )
                     )
-                had_invalid_between = True
+                for c_key in counter_had_cutaway:
+                    counter_had_cutaway[c_key] = True
                 continue
             if in_pause and f.scene in ("IN_GAME", "SCOREBOARD") and f.is_valid:
                 in_pause = False
@@ -102,14 +115,9 @@ def extract_core_events(
                 )
 
             if not f.is_valid:
-                had_invalid_between = True
+                for c_key in counter_had_cutaway:
+                    counter_had_cutaway[c_key] = True
                 continue
-
-            is_cutaway_jump = (
-                last_valid_clock_s is not None
-                and f.game_clock_s is not None
-                and (had_invalid_between and (f.game_clock_s - last_valid_clock_s) > cutaway_gap_s)
-            )
 
             gold_diff = (
                 (f.blue_gold - f.red_gold)
@@ -126,6 +134,54 @@ def extract_core_events(
                     }
                 )
 
+            # Check simultaneous 0-0 -> >0, >0 BEFORE per-side kill loop so Blue is NEVER falsely credited (T-0122).
+            b_prev_k = prev_counters["blue_kills"]
+            r_prev_k = prev_counters["red_kills"]
+            if (
+                not first_blood_seen
+                and b_prev_k == 0
+                and r_prev_k == 0
+                and f.blue_kills is not None
+                and f.red_kills is not None
+                and f.blue_kills > 0
+                and f.red_kills > 0
+            ):
+                first_blood_seen = True
+                b_cut = (
+                    counter_last_clock["blue_kills"] is not None
+                    and f.game_clock_s is not None
+                    and counter_had_cutaway["blue_kills"]
+                    and (f.game_clock_s - counter_last_clock["blue_kills"]) > cutaway_gap_s
+                )
+                r_cut = (
+                    counter_last_clock["red_kills"] is not None
+                    and f.game_clock_s is not None
+                    and counter_had_cutaway["red_kills"]
+                    and (f.game_clock_s - counter_last_clock["red_kills"]) > cutaway_gap_s
+                )
+                both_cut = b_cut or r_cut
+                fb_payload: Dict = {
+                    "ambiguous_simultaneous": True,
+                    "blue_kills_after": f.blue_kills,
+                    "red_kills_after": f.red_kills,
+                }
+                if both_cut:
+                    clks = [c for c in (counter_last_clock["blue_kills"], counter_last_clock["red_kills"]) if c is not None]
+                    fb_payload["clock_min_s"] = min(clks) if clks else None
+                    fb_payload["clock_max_s"] = f.game_clock_s
+                    fb_payload["uncertain_window"] = True
+                events.append(
+                    VodEvent(
+                        event_type="FIRST_BLOOD",
+                        game_clock_s=None if both_cut else f.game_clock_s,
+                        vod_time_s=f.vod_time_s,
+                        side=None,
+                        confidence=f.kills_confidence,
+                        dedup_key=f"{prefix}first_blood",
+                        payload=fb_payload,
+                    )
+                )
+
             for side, col in (("blue", "blue_kills"), ("red", "red_kills")):
                 val = getattr(f, col)
                 if val is None:
@@ -133,20 +189,27 @@ def extract_core_events(
                 prev = prev_counters[col]
                 other_col = "red_kills" if side == "blue" else "blue_kills"
                 other_prev = prev_counters[other_col]
+                col_last_clk = counter_last_clock[col]
+                col_cutaway = (
+                    col_last_clk is not None
+                    and f.game_clock_s is not None
+                    and counter_had_cutaway[col]
+                    and (f.game_clock_s - col_last_clk) > cutaway_gap_s
+                )
                 if prev is not None and val > prev:
                     delta = val - prev
                     # FIRST_BLOOD requires BOTH sides explicitly observed at 0 (never treat unread NULL as 0).
                     if not first_blood_seen and prev == 0 and other_prev == 0:
                         first_blood_seen = True
-                        fb_payload: Dict = {"kills_after": val}
-                        if is_cutaway_jump:
-                            fb_payload["clock_min_s"] = last_valid_clock_s
+                        fb_payload = {"kills_after": val}
+                        if col_cutaway:
+                            fb_payload["clock_min_s"] = col_last_clk
                             fb_payload["clock_max_s"] = f.game_clock_s
                             fb_payload["uncertain_window"] = True
                         events.append(
                             VodEvent(
                                 event_type="FIRST_BLOOD",
-                                game_clock_s=None if is_cutaway_jump else f.game_clock_s,
+                                game_clock_s=None if col_cutaway else f.game_clock_s,
                                 vod_time_s=f.vod_time_s,
                                 side=side,
                                 confidence=f.kills_confidence,
@@ -156,14 +219,14 @@ def extract_core_events(
                         )
                     for k_num in range(prev + 1, val + 1):
                         k_payload: Dict = {"team_kills": k_num, "batch_delta": delta}
-                        if is_cutaway_jump:
-                            k_payload["clock_min_s"] = last_valid_clock_s
+                        if col_cutaway:
+                            k_payload["clock_min_s"] = col_last_clk
                             k_payload["clock_max_s"] = f.game_clock_s
                             k_payload["uncertain_window"] = True
                         events.append(
                             VodEvent(
                                 event_type="KILL",
-                                game_clock_s=None if is_cutaway_jump else f.game_clock_s,
+                                game_clock_s=None if col_cutaway else f.game_clock_s,
                                 vod_time_s=f.vod_time_s,
                                 side=side,
                                 confidence=f.kills_confidence,
@@ -171,7 +234,7 @@ def extract_core_events(
                                 payload=k_payload,
                             )
                         )
-                        if f.game_clock_s is not None and not is_cutaway_jump:
+                        if f.game_clock_s is not None and not col_cutaway:
                             kill_records.append(
                                 {
                                     "clock_s": f.game_clock_s,
@@ -184,6 +247,9 @@ def extract_core_events(
                 elif prev is None and val > 0:
                     first_blood_seen = True
                 prev_counters[col] = val
+                if f.game_clock_s is not None:
+                    counter_last_clock[col] = f.game_clock_s
+                counter_had_cutaway[col] = False
 
             objective_specs = (
                 ("blue_turrets", "blue", "TURRET_DESTROYED", f.turrets_confidence),
@@ -198,19 +264,26 @@ def extract_core_events(
                 if val is None:
                     continue
                 prev = prev_counters[col]
+                col_last_clk = counter_last_clock[col]
+                col_cutaway = (
+                    col_last_clk is not None
+                    and f.game_clock_s is not None
+                    and counter_had_cutaway[col]
+                    and (f.game_clock_s - col_last_clk) > cutaway_gap_s
+                )
                 if prev is not None and val > prev:
                     for count_num in range(prev + 1, val + 1):
                         obj_payload: Dict = {"count": count_num, "gold_diff": gold_diff}
                         if ev_type == "TURRET_DESTROYED":
                             obj_payload["side_role"] = "taker"
-                        if is_cutaway_jump:
-                            obj_payload["clock_min_s"] = last_valid_clock_s
+                        if col_cutaway:
+                            obj_payload["clock_min_s"] = col_last_clk
                             obj_payload["clock_max_s"] = f.game_clock_s
                             obj_payload["uncertain_window"] = True
                         events.append(
                             VodEvent(
                                 event_type=ev_type,
-                                game_clock_s=None if is_cutaway_jump else f.game_clock_s,
+                                game_clock_s=None if col_cutaway else f.game_clock_s,
                                 vod_time_s=f.vod_time_s,
                                 side=side,
                                 confidence=conf,
@@ -219,10 +292,9 @@ def extract_core_events(
                             )
                         )
                 prev_counters[col] = val
-
-            if f.game_clock_s is not None:
-                last_valid_clock_s = f.game_clock_s
-            had_invalid_between = False
+                if f.game_clock_s is not None:
+                    counter_last_clock[col] = f.game_clock_s
+                counter_had_cutaway[col] = False
 
         # Cluster >= 2 non-cutaway kills within `teamfight_window_s` into TEAMFIGHT_WINDOW events.
         if kill_records:
@@ -321,6 +393,8 @@ def save_events_to_db(
     conn: sqlite3.Connection,
     match_id: str,
     events: Sequence[VodEvent],
+    *,
+    commit: bool = True,
 ) -> int:
     """Persist discrete events idempotently into `vod_events`, converging on higher-confidence reruns."""
     changed = 0
@@ -363,5 +437,42 @@ def save_events_to_db(
             ),
         )
         changed += cur.rowcount
-    conn.commit()
+    if commit:
+        conn.commit()
     return changed
+
+
+def rebuild_derived_events(
+    conn: sqlite3.Connection,
+    match_id: str,
+    *,
+    smooth: bool = True,
+    window: int = 3,
+    min_agree: int = 3,
+    teamfight_window_s: float = 15.0,
+    gold_swing_window_s: float = 60.0,
+    gold_swing_threshold: int = 2500,
+    cutaway_gap_s: float = 5.0,
+) -> List[VodEvent]:
+    """Delete and rebuild all HUD-derived events from ALL stored `vod_hud_frames` in ONE transaction (T-0122).
+
+    Ensures windowed runs, overlapping reruns, and corrected OCR passes converge to the exact
+    same derived event set as a single whole-match pass (while preserving DRAFT_PICK/DRAFT_BAN/minimap events).
+    """
+    all_frames = load_hud_frames_from_db(conn, match_id)
+    processed = smooth_hud_series(all_frames, window=window, min_agree=min_agree) if smooth else all_frames
+    events = extract_core_events(
+        processed,
+        teamfight_window_s=teamfight_window_s,
+        gold_swing_window_s=gold_swing_window_s,
+        gold_swing_threshold=gold_swing_threshold,
+        cutaway_gap_s=cutaway_gap_s,
+    )
+    placeholders = ", ".join("?" for _ in DERIVED_HUD_EVENT_TYPES)
+    with conn:
+        conn.execute(
+            f"DELETE FROM vod_events WHERE match_id = ? AND event_type IN ({placeholders})",
+            (match_id, *DERIVED_HUD_EVENT_TYPES),
+        )
+        save_events_to_db(conn, match_id, events, commit=False)
+    return events
