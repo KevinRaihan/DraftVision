@@ -49,9 +49,11 @@ def test_turret_anchors_zone_classification_and_debounced_destruction() -> None:
 
     assert detect_turret_standing(mm, anchor, game_clock_s=400.0)[0] is True
 
-    watcher = TurretWatcher(anchors=(anchor,), destroy_confirm_frames=3)
-    # 1. Confirm alive first.
-    assert watcher.update(mm, scene="IN_GAME", is_valid=True, vod_time_s=10.0, game_clock_s=400.0) == []
+    watcher = TurretWatcher(anchors=(anchor,), destroy_confirm_frames=3, alive_confirm_frames=2)
+    # 1. Confirm alive across alive_confirm_frames first.
+    assert watcher.update(mm, scene="IN_GAME", is_valid=True, vod_time_s=10.0, game_clock_s=399.0) == []
+    assert watcher.update(mm, scene="IN_GAME", is_valid=True, vod_time_s=11.0, game_clock_s=400.0) == []
+    assert watcher.state[anchor.turret_id] == "standing"
 
     # 2. Remove turret, but pass a hero directly on top of it -> must hold state, NOT destroy!
     mm_gone = np.full((300, 300, 3), (60, 75, 50), dtype=np.uint8)
@@ -141,7 +143,9 @@ def test_live_m6_hero_tracking_and_mpl_all18_turret_detection() -> None:
     )
     by_hero = {p.hero: p for p in pts}
     assert by_hero["Granger"].visibility == "dead"
-    for expected_visible in ("Carmilla", "Zhuxin", "Hayabusa", "Hilda", "Khaleed", "Yve", "Edith"):
+    # T-0127: Zhuxin is NOT on the minimap at 720s (previously a phantom terrain match at 0.82); Irithel IS visible!
+    assert by_hero["Zhuxin"].visibility == "unknown"
+    for expected_visible in ("Carmilla", "Hayabusa", "Hilda", "Irithel", "Khaleed", "Yve", "Edith"):
         assert by_hero[expected_visible].visibility == "visible", f"{expected_visible}: {by_hero[expected_visible]}"
         assert by_hero[expected_visible].confidence >= 0.72
 
@@ -183,6 +187,73 @@ def test_phase2_skin_exact_hud_portraits_and_live_hud_death_detection():
     )
     by_key = {(p.side, p.slot): p for p in pts}
     assert by_key[("blue", 0)].visibility == "dead"
+    assert by_key[("blue", 2)].visibility == "unknown"  # Zhuxin not on minimap (no terrain phantom!)
     assert by_key[("blue", 4)].visibility == "visible"
     assert by_key[("red", 0)].visibility == "visible"
-    assert sum(1 for p in pts if p.visibility == "visible") >= 7
+    assert sum(1 for p in pts if p.visibility == "visible") >= 5
+
+
+def test_t0127_jungles_rerun_preservation_midgame_turrets_swapped_roster_and_zero_phantoms() -> None:
+    """T-0127: correct jungle zones, reruns keep visible over occluded, mid-game turrets, zero phantoms, swapped roster rejected."""
+    # 1. Jungle zones split along river diagonal (y > x = blue_jungle, y < x = red_jungle).
+    assert classify_map_zone(0.25, 0.51) == "blue_jungle"
+    assert classify_map_zone(0.46, 0.78) == "blue_jungle"
+    assert classify_map_zone(0.53, 0.21) == "red_jungle"
+    assert classify_map_zone(0.76, 0.48) == "red_jungle"
+
+    # 2. DB reruns must never overwrite a `visible` row with `occluded`/`unknown`/`fog_last_seen`.
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m_rerun', 'm6_world')")
+    vis_pt = MinimapTrackPoint(10000, 10.0, 100.0, "blue", 1, "Carmilla", 0.42, 0.55, "visible", 100.0, 0.91, "blue_jungle")
+    occ_pt = MinimapTrackPoint(10000, 10.0, None, "blue", 1, "Carmilla", None, None, "occluded", None, None, None)
+    save_minimap_tracks_to_db(conn, "m_rerun", [vis_pt])
+    save_minimap_tracks_to_db(conn, "m_rerun", [occ_pt])
+    row = conn.execute(
+        "SELECT visibility, x, y, confidence FROM vod_minimap_tracks WHERE match_id='m_rerun' AND frame_idx=10000"
+    ).fetchone()
+    assert (row["visibility"], row["x"], row["y"], row["confidence"]) == ("visible", 0.42, 0.55, 0.91)
+    conn.close()
+
+    # 3. Mid-game start reports accurate standing/destroyed counts with ZERO invented TURRET_DESTROYED events.
+    mpl_11200 = REPO_ROOT / "outputs" / "mpl_s16_gf" / "gf_11200.png"
+    if mpl_11200.exists():
+        mpl_prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16.yaml")
+        im = cv2.imread(str(mpl_11200), cv2.IMREAD_COLOR)
+        tr = MinimapHeroTracker(mpl_prof, HEROES_DIR)
+        emitted = []
+        for k in range(5):
+            _, evs = tr.process_frame(im, scene="IN_GAME", is_valid=True, vod_time_s=float(11200 + k), game_clock_s=float(1080 + k))
+            emitted.extend(evs)
+        assert emitted == []
+        assert 9 - tr.turrets.standing_count("red") == 3
+        assert 9 - tr.turrets.standing_count("blue") == 7
+
+    # 4. Swapped-side explicit roster is rejected on MPL GF 10200 (0 wrong-side detections).
+    if MPL_ALL18_FRAME.exists() and HEROES_DIR.exists():
+        mpl_prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16.yaml")
+        im = cv2.imread(str(MPL_ALL18_FRAME), cv2.IMREAD_COLOR)
+        swapped = MinimapHeroTracker(
+            mpl_prof,
+            HEROES_DIR,
+            blue_heroes=["Yu Zhong", "Hayabusa", "Kimmy", "Khaleed", "Granger"],
+            red_heroes=["Uranus", "Lancelot", "Pharsa", "Grock", "Harith"],
+        )
+        pts, _ = swapped.process_frame(im, scene="IN_GAME", is_valid=True, vod_time_s=10200.0, game_clock_s=80.0)
+        assert sum(1 for p in pts if p.visibility == "visible") == 0
+
+    # 5. Real M6 frames that previously produced phantom terrain matches (720s, 1140s, 1200s): 0 phantoms!
+    m6_1200 = REPO_ROOT / "outputs" / "m6_postgame" / "frame_1200s.png"
+    if m6_1200.exists() and HEROES_DIR.exists():
+        m6_prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+        im12 = cv2.imread(str(m6_1200), cv2.IMREAD_COLOR)
+        tr = MinimapHeroTracker(
+            m6_prof,
+            HEROES_DIR,
+            blue_heroes=["Granger", "Carmilla", "Zhuxin", "Hayabusa", "Hilda"],
+            red_heroes=["Irithel", "Khaleed", "Yve", "Alpha", "Edith"],
+        )
+        pts, _ = tr.process_frame(im12, scene="IN_GAME", is_valid=True, vod_time_s=1200.0, game_clock_s=852.0)
+        by_h = {p.hero: p for p in pts}
+        # Previously phantom Carmilla at (0.122, 0.595) and phantom Zhuxin at (0.610, 0.607): neither may appear there!
+        assert not (by_h["Zhuxin"].visibility == "visible" and by_h["Zhuxin"].x is not None and by_h["Zhuxin"].x > 0.50)
+        assert not (by_h["Carmilla"].visibility == "visible" and by_h["Carmilla"].y is not None and by_h["Carmilla"].y < 0.65)

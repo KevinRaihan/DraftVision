@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from dataclasses import asdict, dataclass
@@ -602,7 +603,59 @@ def analyze_match(
             if all_minimap_tracks:
                 save_minimap_tracks_to_db(conn, match_id, all_minimap_tracks)
             if all_turret_events:
-                save_events_to_db(conn, match_id, all_turret_events)
+                # T-0127 (M5, B3, B4): When HUD turret counters were read for a taker side, enrich
+                # the HUD-confirmed TURRET_DESTROYED rows with minimap turret_id/lane/tier instead of
+                # inserting duplicate rows or inventing destructions when the HUD counter did not rise.
+                has_hud_turrets = {
+                    "blue": any(f.is_valid and f.blue_turrets is not None for f in smoothed),
+                    "red": any(f.is_valid and f.red_turrets is not None for f in smoothed),
+                }
+                fallback_turrets: List[VodEvent] = []
+                for side in ("blue", "red"):
+                    side_mm = [ev for ev in all_turret_events if ev.side == side]
+                    if not side_mm:
+                        continue
+                    if not has_hud_turrets[side]:
+                        fallback_turrets.extend(side_mm)
+                        continue
+                    hud_rows = conn.execute(
+                        """
+                        SELECT event_id, game_clock_s, payload_json
+                        FROM vod_events
+                        WHERE match_id = ? AND event_type = 'TURRET_DESTROYED' AND side = ?
+                        ORDER BY game_clock_s ASC
+                        """,
+                        (match_id, side),
+                    ).fetchall()
+                    used_mm: set[int] = set()
+                    for row in hud_rows:
+                        h_id, h_clk, h_pay = row[0], row[1], row[2]
+                        if h_clk is None:
+                            continue
+                        best_idx = None
+                        best_dt = 25.0
+                        for idx, mev in enumerate(side_mm):
+                            if idx in used_mm or mev.game_clock_s is None:
+                                continue
+                            dt = abs(float(mev.game_clock_s) - float(h_clk))
+                            if dt <= best_dt:
+                                best_dt = dt
+                                best_idx = idx
+                        if best_idx is not None:
+                            used_mm.add(best_idx)
+                            mev = side_mm[best_idx]
+                            merged_pay = json.loads(h_pay) if h_pay else {}
+                            if mev.payload:
+                                merged_pay.update(
+                                    {k: v for k, v in mev.payload.items() if k in ("turret_id", "owner_side", "lane", "tier")}
+                                )
+                            conn.execute(
+                                "UPDATE vod_events SET payload_json = ? WHERE event_id = ?",
+                                (json.dumps(merged_pay, sort_keys=True), h_id),
+                            )
+                    conn.commit()
+                if fallback_turrets:
+                    save_events_to_db(conn, match_id, fallback_turrets)
             if postgame_result is not None:
                 save_postgame_to_db(conn, match_id, postgame_result)
 

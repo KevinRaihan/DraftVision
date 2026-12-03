@@ -102,7 +102,7 @@ def classify_map_zone(x: float, y: float) -> str:
     if abs(x - y) <= 0.11:
         return "river"
     # Jungles split by river diagonal (blue bottom-left: y > x, red top-right: x > y)
-    return "blue_jungle" if (x + y) > 1.0 else "red_jungle"
+    return "blue_jungle" if y > x else "red_jungle"
 
 
 def detect_turret_standing(
@@ -143,23 +143,38 @@ def detect_turret_standing(
 
 
 class TurretWatcher:
-    """Watches all 18 Land of Dawn turrets and emits debounced `TURRET_DESTROYED` events."""
+    """Watches all 18 Land of Dawn turrets with 3-state tracking (`unknown` / `standing` / `destroyed`) (T-0127)."""
 
     def __init__(
         self,
         *,
         anchors: Sequence[TurretAnchor] = TURRET_ANCHORS,
         destroy_confirm_frames: int = 4,
+        alive_confirm_frames: int = 3,
     ) -> None:
         self.anchors = tuple(anchors)
         self.destroy_confirm_frames = max(1, destroy_confirm_frames)
+        self.alive_confirm_frames = max(1, alive_confirm_frames)
+        # Explicit state per turret: 'unknown' | 'standing' | 'destroyed' | 'destroyed_prior'.
+        self.state: Dict[str, str] = {a.turret_id: "unknown" for a in self.anchors}
         self.alive: Dict[str, bool] = {a.turret_id: True for a in self.anchors}
         self._seen_alive: Dict[str, bool] = {a.turret_id: False for a in self.anchors}
+        self._alive_streak: Dict[str, int] = {a.turret_id: 0 for a in self.anchors}
         self._missing_streak: Dict[str, int] = {a.turret_id: 0 for a in self.anchors}
         self.events: List[VodEvent] = []
 
     def standing_count(self, owner_side: str) -> int:
-        return sum(1 for a in self.anchors if a.owner_side == owner_side and self.alive[a.turret_id])
+        return sum(1 for a in self.anchors if a.owner_side == owner_side and self.state[a.turret_id] == "standing")
+
+    def unknown_count(self, owner_side: str) -> int:
+        return sum(1 for a in self.anchors if a.owner_side == owner_side and self.state[a.turret_id] == "unknown")
+
+    def destroyed_count(self, owner_side: str) -> int:
+        return sum(
+            1
+            for a in self.anchors
+            if a.owner_side == owner_side and self.state[a.turret_id] in ("destroyed", "destroyed_prior")
+        )
 
     def update(
         self,
@@ -171,31 +186,42 @@ class TurretWatcher:
         game_clock_s: Optional[float],
         hero_positions: Sequence[Tuple[float, float]] = (),
     ) -> List[VodEvent]:
-        """Inspect all 18 turret anchors; skip any anchor temporarily occluded by a passing hero icon."""
+        """Inspect all 18 turret anchors; require multi-frame alive confirmation and hold state during hero occlusion."""
         if not is_valid or scene not in GAMEPLAY_SCENES or minimap_bgr is None or minimap_bgr.size == 0:
             return []
 
         emitted: List[VodEvent] = []
         for anchor in self.anchors:
             tid = anchor.turret_id
-            if not self.alive[tid]:
-                continue
-            # If a hero minimap icon is sitting right on top of the turret, hold state rather than falsely destroying it.
-            if any(math.hypot(hx - anchor.x, hy - anchor.y) <= 0.065 for hx, hy in hero_positions):
+            # If a hero minimap icon is sitting on or near the turret, hold state rather than falsely toggling it.
+            if any(math.hypot(hx - anchor.x, hy - anchor.y) <= 0.085 for hx, hy in hero_positions):
                 continue
 
             is_up, frac = detect_turret_standing(minimap_bgr, anchor, game_clock_s=game_clock_s)
             if is_up:
-                self._seen_alive[tid] = True
+                self._alive_streak[tid] += 1
                 self._missing_streak[tid] = 0
+                if self._alive_streak[tid] >= self.alive_confirm_frames:
+                    self._seen_alive[tid] = True
+                    self.state[tid] = "standing"
+                    self.alive[tid] = True
                 continue
 
-            # Only emit destruction if the turret was previously confirmed alive (prevents mid-VOD start fabrication).
-            if not self._seen_alive[tid]:
+            self._alive_streak[tid] = 0
+            if self.state[tid] in ("destroyed", "destroyed_prior"):
                 continue
 
             self._missing_streak[tid] += 1
+            if not self._seen_alive[tid]:
+                # Never confirmed alive in this window -> after `destroy_confirm_frames`, classify as
+                # already destroyed prior to this clip (accurate standing_count, ZERO fabricated events!).
+                if self._missing_streak[tid] >= self.destroy_confirm_frames:
+                    self.state[tid] = "destroyed_prior"
+                    self.alive[tid] = False
+                continue
+
             if self._missing_streak[tid] >= self.destroy_confirm_frames:
+                self.state[tid] = "destroyed"
                 self.alive[tid] = False
                 ev = VodEvent(
                     event_type="TURRET_DESTROYED",
@@ -413,7 +439,46 @@ class MinimapHeroTracker:
     ) -> None:
         """Build skin-exact in-match minimap templates directly from alive HUD side-strip portraits."""
         use_map = slot_map is not None and slot_map.resolved_count() > 0
+
+        # T-0127: When an explicit roster was supplied WITHOUT a verified slot_map, verify that
+        # the side's HUD portraits agree with at least 2 catalog templates on that side before
+        # adopting HUD templates (prevents swapped/random bogus rosters from adopting live portraits).
+        allowed_sides: Set[str] = {"blue", "red"}
+        if not use_map:
+            for side in ("blue", "red"):
+                explicit_tmpls = [
+                    self._templates[(side, s)]
+                    for s in range(5)
+                    if (side, s) in self._templates
+                ]
+                side_ports = [
+                    cv2.resize(crop, (self.icon_size, self.icon_size), interpolation=cv2.INTER_AREA)
+                    for (s_name, _), crop in alive_portraits.items()
+                    if s_name == side
+                ]
+                if len(explicit_tmpls) >= 3 and len(side_ports) >= 3:
+                    agreed = 0
+                    for tmpl in explicit_tmpls:
+                        best_pair = max(
+                            (
+                                float(cv2.matchTemplate(port, tmpl, cv2.TM_CCOEFF_NORMED, mask=self._hud_mask3)[0, 0]),
+                                1.0 - float(cv2.matchTemplate(port, tmpl, cv2.TM_SQDIFF_NORMED, mask=self._hud_mask3)[0, 0]),
+                            )
+                            for port in side_ports
+                        )
+                        if (
+                            np.isfinite(best_pair[0])
+                            and np.isfinite(best_pair[1])
+                            and best_pair[0] >= 0.42
+                            and best_pair[1] >= 0.50
+                        ):
+                            agreed += 1
+                    if agreed < 2:
+                        allowed_sides.discard(side)
+
         for (side, hud_slot), crop in alive_portraits.items():
+            if side not in allowed_sides:
+                continue
             if use_map:
                 c_slot = slot_map.canonical_slot(side, hud_slot)
                 if c_slot is None:
@@ -454,6 +519,8 @@ class MinimapHeroTracker:
         minimap_bgr: np.ndarray,
         side: str,
         ring_mask: np.ndarray,
+        opp_ring_mask: np.ndarray,
+        own_hi_ring_mask: np.ndarray,
         alive_slots: List[int],
         t_s: float,
     ) -> Dict[int, Tuple[float, float, float]]:
@@ -511,23 +578,51 @@ class MinimapHeroTracker:
         cost = np.full((n_rows, n_cols), 10.0, dtype=np.float64)
         raw_scores = np.zeros((n_rows, n_cols), dtype=np.float64)
         valid_cell = np.zeros((n_rows, n_cols), dtype=bool)
+        half = self.icon_size // 2
 
         for r_i, slot in enumerate(active_slots):
             res = response_maps[slot]
+            hud_tmpl = self._hud_templates.get((side, slot))
+            base_tmpl = self._templates.get((side, slot))
             pred = self._kalman[(side, slot)].predict(t_s)
             for c_i, (cx, cy) in enumerate(candidates):
-                lx = max(0, min(res.shape[1] - 1, cx - self.icon_size // 2))
-                ly = max(0, min(res.shape[0] - 1, cy - self.icon_size // 2))
+                lx = max(0, min(res.shape[1] - 1, cx - half))
+                ly = max(0, min(res.shape[0] - 1, cy - half))
                 sc = float(res[ly, lx])
+                if sc < self.min_match_score:
+                    continue
                 ring = self._ring_fraction(ring_mask, cx, cy)
-                if sc >= self.min_match_score and (ring >= self.min_ring_frac or sc >= self.unringed_override_score):
-                    valid_cell[r_i, c_i] = True
-                    raw_scores[r_i, c_i] = sc
-                    nx, ny = cx / float(w), cy / float(h)
-                    dist_pen = 0.0
-                    if pred is not None:
-                        dist_pen = 0.25 * math.hypot(nx - pred[0], ny - pred[1])
-                    cost[r_i, c_i] = (1.0 - sc) + dist_pen
+                opp_ring = self._ring_fraction(opp_ring_mask, cx, cy)
+                # T-0127: Never match an icon wearing the opposite team's ring (blocks swapped-side matches).
+                if opp_ring >= 0.06 and ring < opp_ring * 1.25:
+                    continue
+                if ring < self.min_ring_frac and not (sc >= self.unringed_override_score and opp_ring < 0.05):
+                    continue
+                # T-0127: Color/brightness SQDIFF + contrast gate eliminates murky terrain phantoms.
+                patch = minimap_bgr[ly : ly + self.icon_size, lx : lx + self.icon_size]
+                if patch.shape[:2] != (self.icon_size, self.icon_size):
+                    continue
+                sq_best = 0.0
+                if hud_tmpl is not None:
+                    sq = float(cv2.matchTemplate(patch, hud_tmpl, cv2.TM_SQDIFF_NORMED, mask=self._hud_mask3)[0, 0])
+                    if np.isfinite(sq):
+                        sq_best = max(sq_best, 1.0 - sq)
+                if base_tmpl is not None:
+                    sq = float(cv2.matchTemplate(patch, base_tmpl, cv2.TM_SQDIFF_NORMED, mask=self._mask3)[0, 0])
+                    if np.isfinite(sq):
+                        sq_best = max(sq_best, 1.0 - sq)
+                p_std = float(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).std())
+                own_hi = self._ring_fraction(own_hi_ring_mask, cx, cy)
+                color_ok = (sq_best >= 0.70) or (p_std >= 38.0 and sq_best >= 0.58 and own_hi >= 0.05)
+                if not color_ok:
+                    continue
+                valid_cell[r_i, c_i] = True
+                raw_scores[r_i, c_i] = sc
+                nx, ny = cx / float(w), cy / float(h)
+                dist_pen = 0.0
+                if pred is not None:
+                    dist_pen = 0.25 * math.hypot(nx - pred[0], ny - pred[1])
+                cost[r_i, c_i] = (1.0 - sc) + dist_pen
 
         row_ind, col_ind = linear_sum_assignment(cost)
         assigned: Dict[int, Tuple[float, float, float]] = {}
@@ -600,13 +695,18 @@ class MinimapHeroTracker:
         hsv = cv2.cvtColor(mm, cv2.COLOR_BGR2HSV)
         blue_ring = (hsv[:, :, 0] >= 90) & (hsv[:, :, 0] <= 115) & (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 120)
         red_ring = ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 160)) & (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 120)
+        blue_hi = (hsv[:, :, 0] >= 92) & (hsv[:, :, 0] <= 112) & (hsv[:, :, 1] >= 140) & (hsv[:, :, 2] >= 165)
+        red_hi = ((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 165)) & (hsv[:, :, 1] >= 140) & (hsv[:, :, 2] >= 165)
 
         tracks: List[MinimapTrackPoint] = []
         visible_coords: List[Tuple[float, float]] = []
 
-        for side, rmask in (("blue", blue_ring), ("red", red_ring)):
+        for side, rmask, oppmask, himask in (
+            ("blue", blue_ring, red_ring, blue_hi),
+            ("red", red_ring, blue_ring, red_hi),
+        ):
             alive_slots = [s for s in range(5) if (side, s) not in dead_set]
-            assigned = self._detect_side_candidates(mm, side, rmask, alive_slots, game_clock_s)
+            assigned = self._detect_side_candidates(mm, side, rmask, oppmask, himask, alive_slots, game_clock_s)
             for slot in range(5):
                 key = (side, slot)
                 hero = self.roster[key]
@@ -793,8 +893,20 @@ def save_minimap_tracks_to_db(
     ]
     if not rows:
         return 0
+    vis_rank_new = (
+        "CASE excluded.visibility "
+        "WHEN 'visible' THEN 4 WHEN 'dead' THEN 3 WHEN 'fog_last_seen' THEN 2 WHEN 'unknown' THEN 1 ELSE 0 END"
+    )
+    vis_rank_old = (
+        "CASE vod_minimap_tracks.visibility "
+        "WHEN 'visible' THEN 4 WHEN 'dead' THEN 3 WHEN 'fog_last_seen' THEN 2 WHEN 'unknown' THEN 1 ELSE 0 END"
+    )
+    should_replace = (
+        f"({vis_rank_new} > {vis_rank_old}) "
+        f"OR ({vis_rank_new} = {vis_rank_old} AND COALESCE(excluded.confidence, -1.0) >= COALESCE(vod_minimap_tracks.confidence, -1.0))"
+    )
     conn.executemany(
-        """
+        f"""
         INSERT INTO vod_minimap_tracks (
             match_id, frame_idx, game_clock_s, side, slot, hero,
             x, y, visibility, last_seen_clock_s, confidence
@@ -802,11 +914,14 @@ def save_minimap_tracks_to_db(
         ON CONFLICT(match_id, frame_idx, side, slot) DO UPDATE SET
             game_clock_s=COALESCE(excluded.game_clock_s, vod_minimap_tracks.game_clock_s),
             hero=COALESCE(excluded.hero, vod_minimap_tracks.hero),
-            x=excluded.x,
-            y=excluded.y,
-            visibility=excluded.visibility,
-            last_seen_clock_s=COALESCE(excluded.last_seen_clock_s, vod_minimap_tracks.last_seen_clock_s),
-            confidence=excluded.confidence
+            x=CASE WHEN {should_replace} THEN excluded.x ELSE vod_minimap_tracks.x END,
+            y=CASE WHEN {should_replace} THEN excluded.y ELSE vod_minimap_tracks.y END,
+            visibility=CASE WHEN {should_replace} THEN excluded.visibility ELSE vod_minimap_tracks.visibility END,
+            last_seen_clock_s=CASE
+                WHEN {should_replace} THEN COALESCE(excluded.last_seen_clock_s, vod_minimap_tracks.last_seen_clock_s)
+                ELSE vod_minimap_tracks.last_seen_clock_s
+            END,
+            confidence=CASE WHEN {should_replace} THEN excluded.confidence ELSE vod_minimap_tracks.confidence END
         """,
         rows,
     )
