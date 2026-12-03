@@ -1,0 +1,155 @@
+"""Behavior and live-frame tests for 10-hero minimap tracking and 18-turret watcher (T-0092)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from draftvision.detectors.minimap import (
+    TURRET_ANCHORS,
+    MinimapHeroTracker,
+    MinimapTrackPoint,
+    TurretWatcher,
+    classify_map_zone,
+    compute_spatial_analytics,
+    detect_turret_standing,
+    save_minimap_tracks_to_db,
+)
+from draftvision.events import VodEvent
+from draftvision.profiles import load_profile
+from draftvision.schema import open_db
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+HEROES_DIR = REPO_ROOT / "data" / "assets" / "heroes"
+M6_FRAME = REPO_ROOT / "outputs" / "calibrate_m6_g5" / "frame_720s.png"
+MPL_ALL18_FRAME = REPO_ROOT / "outputs" / "mpl_s16_gf" / "gf_10200.png"
+
+
+def test_turret_anchors_zone_classification_and_debounced_destruction() -> None:
+    assert len(TURRET_ANCHORS) == 18
+    assert sum(1 for a in TURRET_ANCHORS if a.owner_side == "blue") == 9
+    assert sum(1 for a in TURRET_ANCHORS if a.owner_side == "red") == 9
+
+    assert classify_map_zone(0.08, 0.92) == "blue_base"
+    assert classify_map_zone(0.92, 0.08) == "red_base"
+    assert classify_map_zone(0.35, 0.33) == "turtle_pit"
+    assert classify_map_zone(0.65, 0.67) == "lord_pit"
+    assert classify_map_zone(0.05, 0.40) == "top_lane"
+    assert classify_map_zone(0.95, 0.60) == "bot_lane"
+    assert classify_map_zone(0.50, 0.50) == "mid_lane"
+
+    # Synthetic 300x300 minimap with Blue top outer turret standing (cyan-blue).
+    anchor = TURRET_ANCHORS[0]  # blue_top_outer
+    mm = np.full((300, 300, 3), (60, 75, 50), dtype=np.uint8)
+    cx, cy = int(round(anchor.x * 300)), int(round(anchor.y * 300))
+    cv2.circle(mm, (cx, cy), 6, (230, 190, 20), -1)  # bright cyan-blue in BGR
+
+    assert detect_turret_standing(mm, anchor, game_clock_s=400.0)[0] is True
+
+    watcher = TurretWatcher(anchors=(anchor,), destroy_confirm_frames=3)
+    # 1. Confirm alive first.
+    assert watcher.update(mm, scene="IN_GAME", is_valid=True, vod_time_s=10.0, game_clock_s=400.0) == []
+
+    # 2. Remove turret, but pass a hero directly on top of it -> must hold state, NOT destroy!
+    mm_gone = np.full((300, 300, 3), (60, 75, 50), dtype=np.uint8)
+    for t in (401.0, 402.0, 403.0, 404.0):
+        assert watcher.update(
+            mm_gone, scene="IN_GAME", is_valid=True, vod_time_s=t, game_clock_s=t,
+            hero_positions=[(anchor.x, anchor.y)],
+        ) == []
+    assert watcher.alive[anchor.turret_id] is True
+
+    # 3. Hero leaves and turret stays missing for 3 frames -> emits TURRET_DESTROYED with side='red' (taker!).
+    assert watcher.update(mm_gone, scene="IN_GAME", is_valid=True, vod_time_s=405.0, game_clock_s=405.0) == []
+    assert watcher.update(mm_gone, scene="IN_GAME", is_valid=True, vod_time_s=406.0, game_clock_s=406.0) == []
+    evs = watcher.update(mm_gone, scene="IN_GAME", is_valid=True, vod_time_s=407.0, game_clock_s=407.0)
+    assert len(evs) == 1
+    assert evs[0].event_type == "TURRET_DESTROYED"
+    assert evs[0].side == "red"
+    assert evs[0].payload["owner_side"] == "blue" and evs[0].payload["side_role"] == "taker"
+    assert watcher.standing_count("blue") == 0
+
+
+def test_minimap_visibility_states_analytics_and_sqlite_persistence() -> None:
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    tracker = MinimapHeroTracker(
+        prof,
+        HEROES_DIR,
+        blue_heroes=["Granger", "Carmilla", "Zhuxin", "Hayabusa", "Hilda"],
+        red_heroes=["Irithel", "Khaleed", "Yve", "Alpha", "Edith"],
+    )
+
+    # Non-valid REPLAY frame produces occluded tracks with NULL coords.
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    pts_occ, _ = tracker.process_frame(blank, scene="REPLAY", is_valid=False, vod_time_s=10.0, game_clock_s=None)
+    assert len(pts_occ) == 10
+    assert all(p.visibility == "occluded" and p.x is None and p.y is None for p in pts_occ)
+
+    # Dead slot produces dead visibility with NULL x, y; never-seen live slot produces unknown.
+    pts_live, _ = tracker.process_frame(
+        blank, scene="IN_GAME", is_valid=True, vod_time_s=12.0, game_clock_s=100.0,
+        dead_slots={("blue", 0)},
+    )
+    b0 = next(p for p in pts_live if p.side == "blue" and p.slot == 0)
+    b1 = next(p for p in pts_live if p.side == "blue" and p.slot == 1)
+    assert b0.visibility == "dead" and b0.x is None and b0.y is None
+    assert b1.visibility == "unknown" and b1.x is None and b1.y is None
+
+    # Analytics + SQLite persistence round-trip with visible + fog_last_seen + dead + occluded!
+    sample_tracks = [
+        MinimapTrackPoint(10000, 10.0, 110.0, "blue", 3, "Hayabusa", 0.34, 0.32, "visible", 110.0, 0.94, "turtle_pit"),
+        MinimapTrackPoint(11000, 11.0, 111.0, "blue", 3, "Hayabusa", 0.34, 0.32, "fog_last_seen", 110.0, None, "turtle_pit"),
+        MinimapTrackPoint(10000, 10.0, 110.0, "red", 3, "Alpha", 0.36, 0.34, "visible", 110.0, 0.91, "turtle_pit"),
+        b0,
+        pts_occ[0],
+    ]
+    turtle_ev = VodEvent("TURTLE_TAKEN", 120.0, 20.0, side="blue", confidence=0.95, dedup_key="turtle_taken:blue:1")
+    analytics = compute_spatial_analytics(sample_tracks, objective_events=[turtle_ev], grid_size=16)
+    assert analytics["players"]["blue_3"]["roam_share"] == 1.0
+    assert analytics["objective_setups"][0]["blue_setup_heroes"] == 1
+    assert analytics["objective_setups"][0]["red_setup_heroes"] == 1
+
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m1', 'm6_world')")
+    n = save_minimap_tracks_to_db(conn, "m1", sample_tracks)
+    assert n == len(sample_tracks)
+    assert conn.execute("SELECT COUNT(*) FROM vod_minimap_tracks WHERE match_id='m1'").fetchone()[0] == len(sample_tracks)
+    conn.close()
+
+
+@pytest.mark.skipif(
+    not (HEROES_DIR.exists() and M6_FRAME.exists() and MPL_ALL18_FRAME.exists()),
+    reason="Synced heroes or live calibration frames not present",
+)
+def test_live_m6_hero_tracking_and_mpl_all18_turret_detection() -> None:
+    m6_prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    m6_im = cv2.imread(str(M6_FRAME), cv2.IMREAD_COLOR)
+    assert m6_im is not None
+    tracker = MinimapHeroTracker(
+        m6_prof,
+        HEROES_DIR,
+        blue_heroes=["Granger", "Carmilla", "Zhuxin", "Hayabusa", "Hilda"],
+        red_heroes=["Irithel", "Khaleed", "Yve", "Alpha", "Edith"],
+    )
+    # Granger (blue[0]) is dead at 06:12 in M6 GF Game 5 (17s respawn timer on HUD).
+    pts, _ = tracker.process_frame(
+        m6_im, scene="IN_GAME", is_valid=True, vod_time_s=720.0, game_clock_s=372.0,
+        dead_slots={("blue", 0)},
+    )
+    by_hero = {p.hero: p for p in pts}
+    assert by_hero["Granger"].visibility == "dead"
+    for expected_visible in ("Carmilla", "Zhuxin", "Hayabusa", "Hilda", "Khaleed", "Yve", "Edith"):
+        assert by_hero[expected_visible].visibility == "visible", f"{expected_visible}: {by_hero[expected_visible]}"
+        assert by_hero[expected_visible].confidence >= 0.72
+
+    # MPL ID S16 GF 01:20 (all 18 turrets alive, outer 6 wearing gold shields): >= 16/18 cleanly detected standing!
+    mpl_prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16.yaml")
+    mpl_im = cv2.imread(str(MPL_ALL18_FRAME), cv2.IMREAD_COLOR)
+    assert mpl_im is not None
+    x1, y1, x2, y2 = mpl_prof.get("spatial", "minimap").to_pixels(mpl_im.shape[1], mpl_im.shape[0])
+    mm = mpl_im[y1:y2, x1:x2]
+    standing = sum(1 for a in TURRET_ANCHORS if detect_turret_standing(mm, a, game_clock_s=80.0)[0])
+    assert standing >= 16, f"Expected >=16/18 turrets standing at 01:20, got {standing}"

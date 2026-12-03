@@ -19,6 +19,11 @@ from draftvision.detectors.items import (
     MatchItemToastDetector,
     save_item_purchases_to_db,
 )
+from draftvision.detectors.minimap import (
+    MinimapHeroTracker,
+    compute_spatial_analytics,
+    save_minimap_tracks_to_db,
+)
 from draftvision.detectors.spells import (
     MatchSpellTracker,
     SpellTemplateMatcher,
@@ -146,6 +151,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_it.add_argument("--duration", type=float, default=20.0, help="Window duration in seconds")
     p_it.add_argument("--db", default=None, help="Optional SQLite DB path to persist item purchases")
     p_it.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
+
+    p_mm = sub.add_parser("analyze-minimap", help="Track 10 drafted heroes on minimap and watch all 18 turrets")
+    p_mm.add_argument("--vod", required=True, help="Local MP4 path or YouTube VOD URL")
+    p_mm.add_argument("--profile", required=True, help="YAML layout profile path")
+    p_mm.add_argument("--blue-heroes", required=True, help="Comma-separated 5 Blue heroes")
+    p_mm.add_argument("--red-heroes", required=True, help="Comma-separated 5 Red heroes")
+    p_mm.add_argument("--heroes-dir", default="data/assets/heroes", help="Synced hero portraits directory")
+    p_mm.add_argument("--fps", type=float, default=1.0, help="Frame sampling rate in Hz")
+    p_mm.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
+    p_mm.add_argument("--duration", type=float, default=20.0, help="Window duration in seconds")
+    p_mm.add_argument("--db", default=None, help="Optional SQLite DB path to persist minimap tracks and turret events")
+    p_mm.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
     return parser
 
 
@@ -427,6 +444,67 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "profile": profile.name,
                     "frames": frame_count,
                     "events": [e.as_dict() for e in all_events],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "analyze-minimap":
+        profile = load_profile(args.profile)
+        blue_h = [h.strip() for h in args.blue_heroes.split(",") if h.strip()]
+        red_h = [h.strip() for h in args.red_heroes.split(",") if h.strip()]
+        tracker = MinimapHeroTracker(profile, args.heroes_dir, blue_heroes=blue_h, red_heroes=red_h)
+        rapid = RapidOCREngine()
+        fsm = SceneStateMachine()
+
+        def _read_clock(crop):
+            text, conf = rapid.read_line(crop)
+            return (parse_game_clock(text), conf)
+
+        all_tracks = []
+        all_turret_events = []
+        frame_count = 0
+        for frame in stream_frames(args.vod, fps=args.fps, start_s=args.start, duration_s=args.duration):
+            frame_count += 1
+            obs = observe_frame(
+                frame.image_bgr,
+                profile,
+                _read_clock,
+                frame_idx=frame.index,
+                vod_time_s=frame.vod_time_s,
+                text_reader=rapid.read_line,
+            )
+            dec = fsm.step(obs)
+            pts, tevs = tracker.process_frame(
+                frame.image_bgr,
+                scene=dec.scene,
+                is_valid=dec.is_valid,
+                vod_time_s=frame.vod_time_s,
+                game_clock_s=dec.game_clock_s,
+            )
+            all_tracks.extend(pts)
+            all_turret_events.extend(tevs)
+
+        analytics = compute_spatial_analytics(all_tracks)
+        if args.db and args.match_id:
+            conn = open_db(args.db)
+            ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
+            save_minimap_tracks_to_db(conn, args.match_id, all_tracks)
+            save_events_to_db(conn, args.match_id, all_turret_events)
+            conn.close()
+
+        print(
+            json.dumps(
+                {
+                    "profile": profile.name,
+                    "frames": frame_count,
+                    "tracks": len(all_tracks),
+                    "visible_tracks": sum(1 for t in all_tracks if t.visibility == "visible"),
+                    "blue_turrets_standing": tracker.turrets.standing_count("blue"),
+                    "red_turrets_standing": tracker.turrets.standing_count("red"),
+                    "turret_events": [e.as_dict() for e in all_turret_events],
+                    "analytics": analytics,
                 },
                 indent=2,
             )

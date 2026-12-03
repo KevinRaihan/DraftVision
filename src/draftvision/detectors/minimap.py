@@ -1,0 +1,672 @@
+"""Draft-constrained 10-hero minimap tracker, 18-turret watcher, and spatial analytics (T-0092)."""
+
+from __future__ import annotations
+
+import math
+import sqlite3
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+import cv2
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
+from draftvision.catalog.sync import safe_slug
+from draftvision.events import VodEvent
+from draftvision.ocr.hud import vod_time_to_frame_key
+from draftvision.profiles import LayoutProfile
+
+GAMEPLAY_SCENES = frozenset({"IN_GAME", "SCOREBOARD"})
+
+
+@dataclass(frozen=True)
+class TurretAnchor:
+    turret_id: str
+    owner_side: str  # 'blue' | 'red'
+    lane: str        # 'top' | 'mid' | 'bot'
+    tier: str        # 'outer' | 'inner' | 'inhib'
+    x: float         # normalized [0, 1] inside full 336x338 minimap
+    y: float
+
+    @property
+    def taker_side(self) -> str:
+        return "red" if self.owner_side == "blue" else "blue"
+
+
+# Verified pixel anchors on 336x338 Land of Dawn minimap (M6 World & MPL ID S16).
+TURRET_ANCHORS: Tuple[TurretAnchor, ...] = (
+    # Blue 9 turrets (bottom-left base)
+    TurretAnchor("blue_top_outer", "blue", "top", "outer", 0.036, 0.256),
+    TurretAnchor("blue_top_inner", "blue", "top", "inner", 0.042, 0.489),
+    TurretAnchor("blue_top_inhib", "blue", "top", "inhib", 0.042, 0.742),
+    TurretAnchor("blue_mid_outer", "blue", "mid", "outer", 0.380, 0.590),
+    TurretAnchor("blue_mid_inner", "blue", "mid", "inner", 0.279, 0.696),
+    TurretAnchor("blue_mid_inhib", "blue", "mid", "inhib", 0.193, 0.794),
+    TurretAnchor("blue_bot_outer", "blue", "bot", "outer", 0.727, 0.962),
+    TurretAnchor("blue_bot_inner", "blue", "bot", "inner", 0.442, 0.962),
+    TurretAnchor("blue_bot_inhib", "blue", "bot", "inhib", 0.254, 0.949),
+    # Red 9 turrets (top-right base)
+    TurretAnchor("red_top_outer", "red", "top", "outer", 0.252, 0.065),
+    TurretAnchor("red_top_inner", "red", "top", "inner", 0.542, 0.064),
+    TurretAnchor("red_top_inhib", "red", "top", "inhib", 0.725, 0.068),
+    TurretAnchor("red_mid_outer", "red", "mid", "outer", 0.601, 0.431),
+    TurretAnchor("red_mid_inner", "red", "mid", "inner", 0.708, 0.318),
+    TurretAnchor("red_mid_inhib", "red", "mid", "inhib", 0.790, 0.215),
+    TurretAnchor("red_bot_outer", "red", "bot", "outer", 0.944, 0.726),
+    TurretAnchor("red_bot_inner", "red", "bot", "inner", 0.944, 0.544),
+    TurretAnchor("red_bot_inhib", "red", "bot", "inhib", 0.938, 0.276),
+)
+
+
+@dataclass(frozen=True)
+class MinimapTrackPoint:
+    frame_idx: int
+    vod_time_s: float
+    game_clock_s: Optional[float]
+    side: str
+    slot: int
+    hero: Optional[str]
+    x: Optional[float]
+    y: Optional[float]
+    visibility: str  # 'visible' | 'fog_last_seen' | 'dead' | 'occluded' | 'unknown'
+    last_seen_clock_s: Optional[float]
+    confidence: Optional[float]
+    zone: Optional[str] = None
+
+    def as_dict(self) -> Dict[str, object]:
+        return asdict(self)
+
+
+def classify_map_zone(x: float, y: float) -> str:
+    """Classify a normalized `(x, y)` Land of Dawn coordinate into a strategic zone."""
+    # Bases (corners)
+    if x <= 0.22 and y >= 0.78:
+        return "blue_base"
+    if x >= 0.78 and y <= 0.22:
+        return "red_base"
+    # Objective pits (upper-left & lower-right river basins)
+    if math.hypot(x - 0.35, y - 0.33) <= 0.11:
+        return "turtle_pit"
+    if math.hypot(x - 0.65, y - 0.67) <= 0.11:
+        return "lord_pit"
+    # Outer lanes
+    if x <= 0.14 or y <= 0.14:
+        return "top_lane"
+    if x >= 0.86 or y >= 0.86:
+        return "bot_lane"
+    # Mid lane diagonal (x + y ~ 1.0)
+    if abs((x + y) - 1.0) <= 0.11:
+        return "mid_lane"
+    # River diagonal (x - y ~ 0.0)
+    if abs(x - y) <= 0.11:
+        return "river"
+    # Jungles split by river diagonal (blue bottom-left: y > x, red top-right: x > y)
+    return "blue_jungle" if (x + y) > 1.0 else "red_jungle"
+
+
+def detect_turret_standing(
+    minimap_bgr: np.ndarray,
+    anchor: TurretAnchor,
+    *,
+    game_clock_s: Optional[float] = None,
+    patch_radius_px: int = 9,
+    min_color_frac: float = 0.06,
+) -> Tuple[bool, float]:
+    """Return `(is_standing, color_frac)` for one of the 18 canonical Land of Dawn turrets."""
+    h, w = minimap_bgr.shape[:2]
+    cx = int(round(anchor.x * w))
+    cy = int(round(anchor.y * h))
+    x1, y1 = max(0, cx - patch_radius_px), max(0, cy - patch_radius_px)
+    x2, y2 = min(w, cx + patch_radius_px + 1), min(h, cy + patch_radius_px + 1)
+    patch = minimap_bgr[y1:y2, x1:x2]
+    if patch.size == 0:
+        return (False, 0.0)
+
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    if anchor.owner_side == "blue":
+        team_mask = (hue >= 92) & (hue <= 115) & (sat >= 115) & (val >= 115)
+    else:
+        team_mask = ((hue <= 10) | (hue >= 165)) & (sat >= 115) & (val >= 115)
+
+    # Outer turrets wear a bright gold energy shield for the first 5 minutes (< 320s).
+    if anchor.tier == "outer" and (game_clock_s is None or game_clock_s < 320.0):
+        gold_mask = (hue >= 16) & (hue <= 34) & (sat >= 110) & (val >= 135)
+        mask = team_mask | gold_mask
+    else:
+        mask = team_mask
+
+    frac = float(mask.mean())
+    return (frac >= min_color_frac, round(frac, 4))
+
+
+class TurretWatcher:
+    """Watches all 18 Land of Dawn turrets and emits debounced `TURRET_DESTROYED` events."""
+
+    def __init__(
+        self,
+        *,
+        anchors: Sequence[TurretAnchor] = TURRET_ANCHORS,
+        destroy_confirm_frames: int = 4,
+    ) -> None:
+        self.anchors = tuple(anchors)
+        self.destroy_confirm_frames = max(1, destroy_confirm_frames)
+        self.alive: Dict[str, bool] = {a.turret_id: True for a in self.anchors}
+        self._seen_alive: Dict[str, bool] = {a.turret_id: False for a in self.anchors}
+        self._missing_streak: Dict[str, int] = {a.turret_id: 0 for a in self.anchors}
+        self.events: List[VodEvent] = []
+
+    def standing_count(self, owner_side: str) -> int:
+        return sum(1 for a in self.anchors if a.owner_side == owner_side and self.alive[a.turret_id])
+
+    def update(
+        self,
+        minimap_bgr: np.ndarray,
+        *,
+        scene: str,
+        is_valid: bool,
+        vod_time_s: float,
+        game_clock_s: Optional[float],
+        hero_positions: Sequence[Tuple[float, float]] = (),
+    ) -> List[VodEvent]:
+        """Inspect all 18 turret anchors; skip any anchor temporarily occluded by a passing hero icon."""
+        if not is_valid or scene not in GAMEPLAY_SCENES or minimap_bgr is None or minimap_bgr.size == 0:
+            return []
+
+        emitted: List[VodEvent] = []
+        for anchor in self.anchors:
+            tid = anchor.turret_id
+            if not self.alive[tid]:
+                continue
+            # If a hero minimap icon is sitting right on top of the turret, hold state rather than falsely destroying it.
+            if any(math.hypot(hx - anchor.x, hy - anchor.y) <= 0.065 for hx, hy in hero_positions):
+                continue
+
+            is_up, frac = detect_turret_standing(minimap_bgr, anchor, game_clock_s=game_clock_s)
+            if is_up:
+                self._seen_alive[tid] = True
+                self._missing_streak[tid] = 0
+                continue
+
+            # Only emit destruction if the turret was previously confirmed alive (prevents mid-VOD start fabrication).
+            if not self._seen_alive[tid]:
+                continue
+
+            self._missing_streak[tid] += 1
+            if self._missing_streak[tid] >= self.destroy_confirm_frames:
+                self.alive[tid] = False
+                ev = VodEvent(
+                    event_type="TURRET_DESTROYED",
+                    game_clock_s=game_clock_s,
+                    vod_time_s=vod_time_s,
+                    side=anchor.taker_side,
+                    confidence=round(min(1.0, max(0.75, 1.0 - frac)), 4),
+                    dedup_key=f"turret_destroyed:{tid}",
+                    payload={
+                        "turret_id": tid,
+                        "owner_side": anchor.owner_side,
+                        "taker_side": anchor.taker_side,
+                        "lane": anchor.lane,
+                        "tier": anchor.tier,
+                        "side_role": "taker",
+                    },
+                )
+                self.events.append(ev)
+                emitted.append(ev)
+        return emitted
+
+
+class _HeroKalman2D:
+    """Lightweight constant-velocity 2D Kalman filter in normalized `[0, 1]` minimap coordinates."""
+
+    def __init__(self, *, process_var: float = 0.002, meas_var: float = 0.0005) -> None:
+        self.x: Optional[np.ndarray] = None  # [px, py, vx, vy]
+        self.P: np.ndarray = np.eye(4, dtype=np.float64) * 0.05
+        self.q = process_var
+        self.r = meas_var
+        self.last_t: Optional[float] = None
+
+    def predict(self, t_s: float) -> Optional[Tuple[float, float]]:
+        if self.x is None:
+            return None
+        dt = max(0.0, min(5.0, t_s - (self.last_t if self.last_t is not None else t_s)))
+        F = np.array(
+            [
+                [1.0, 0.0, dt, 0.0],
+                [0.0, 1.0, 0.0, dt],
+                [0.0, 0.0, 0.85, 0.0],
+                [0.0, 0.0, 0.0, 0.85],
+            ],
+            dtype=np.float64,
+        )
+        self.x = F @ self.x
+        self.x[0] = float(np.clip(self.x[0], 0.0, 1.0))
+        self.x[1] = float(np.clip(self.x[1], 0.0, 1.0))
+        self.P = F @ self.P @ F.T + np.eye(4, dtype=np.float64) * (self.q * max(0.25, dt))
+        return (float(self.x[0]), float(self.x[1]))
+
+    def update(self, meas_x: float, meas_y: float, t_s: float) -> Tuple[float, float]:
+        if self.x is None:
+            self.x = np.array([meas_x, meas_y, 0.0, 0.0], dtype=np.float64)
+            self.P = np.eye(4, dtype=np.float64) * 0.01
+            self.last_t = t_s
+            return (meas_x, meas_y)
+        self.predict(t_s)
+        H = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float64)
+        z = np.array([meas_x, meas_y], dtype=np.float64)
+        R = np.eye(2, dtype=np.float64) * self.r
+        y = z - H @ self.x
+        S = H @ self.P @ H.T + R
+        K = self.P @ H.T @ np.linalg.inv(S)
+        self.x = self.x + K @ y
+        self.x[0] = float(np.clip(self.x[0], 0.0, 1.0))
+        self.x[1] = float(np.clip(self.x[1], 0.0, 1.0))
+        self.P = (np.eye(4, dtype=np.float64) - K @ H) @ self.P
+        self.last_t = t_s
+        return (float(self.x[0]), float(self.x[1]))
+
+
+class MinimapHeroTracker:
+    """Draft-constrained 5v5 circular hero minimap tracker with Kalman + Hungarian assignment."""
+
+    def __init__(
+        self,
+        profile: LayoutProfile,
+        heroes_dir: Path | str,
+        *,
+        blue_heroes: Sequence[Optional[str]],
+        red_heroes: Sequence[Optional[str]],
+        icon_size: int = 34,
+        min_match_score: float = 0.72,
+        min_ring_frac: float = 0.05,
+        unringed_override_score: float = 0.84,
+        turret_destroy_frames: int = 4,
+    ) -> None:
+        self.profile = profile
+        self.heroes_dir = Path(heroes_dir)
+        self.icon_size = icon_size
+        self.min_match_score = min_match_score
+        self.min_ring_frac = min_ring_frac
+        self.unringed_override_score = unringed_override_score
+
+        self.roster: Dict[Tuple[str, int], Optional[str]] = {}
+        for slot in range(5):
+            self.roster[("blue", slot)] = blue_heroes[slot] if slot < len(blue_heroes) else None
+            self.roster[("red", slot)] = red_heroes[slot] if slot < len(red_heroes) else None
+
+        yy, xx = np.ogrid[:icon_size, :icon_size]
+        center = (icon_size - 1) / 2.0
+        circ = (((xx - center) ** 2 + (yy - center) ** 2) <= (icon_size * 0.42) ** 2).astype(np.uint8) * 255
+        self._mask3 = cv2.merge([circ, circ, circ])
+
+        self._templates: Dict[Tuple[str, int], np.ndarray] = {}
+        for key, hero in self.roster.items():
+            if not hero:
+                continue
+            path = self.heroes_dir / f"{safe_slug(hero)}.png"
+            if not path.exists():
+                continue
+            img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            if img is not None:
+                self._templates[key] = cv2.resize(img, (icon_size, icon_size), interpolation=cv2.INTER_AREA)
+
+        self._kalman: Dict[Tuple[str, int], _HeroKalman2D] = {
+            (side, slot): _HeroKalman2D() for side in ("blue", "red") for slot in range(5)
+        }
+        self._last_seen: Dict[Tuple[str, int], Tuple[float, float, float]] = {}
+        self.turrets = TurretWatcher(destroy_confirm_frames=turret_destroy_frames)
+
+    def _extract_minimap(self, frame_bgr: np.ndarray) -> np.ndarray:
+        h, w = frame_bgr.shape[:2]
+        x1, y1, x2, y2 = self.profile.get("spatial", "minimap").to_pixels(w, h)
+        return frame_bgr[y1:y2, x1:x2]
+
+    def _ring_fraction(self, ring_mask: np.ndarray, cx: int, cy: int) -> float:
+        h, w = ring_mask.shape[:2]
+        r_in = max(4, int(round(self.icon_size * 0.44)))
+        r_out = max(r_in + 3, int(round(self.icon_size * 0.65)))
+        y0, y1 = max(0, cy - r_out), min(h, cy + r_out + 1)
+        x0, x1 = max(0, cx - r_out), min(w, cx + r_out + 1)
+        gy, gx = np.ogrid[y0:y1, x0:x1]
+        rr2 = (gx - cx) ** 2 + (gy - cy) ** 2
+        ann = (rr2 >= r_in * r_in) & (rr2 <= r_out * r_out)
+        if not ann.any():
+            return 0.0
+        return float(ring_mask[y0:y1, x0:x1][ann].mean())
+
+    def _detect_side_candidates(
+        self,
+        minimap_bgr: np.ndarray,
+        side: str,
+        ring_mask: np.ndarray,
+        alive_slots: List[int],
+        t_s: float,
+    ) -> Dict[int, Tuple[float, float, float]]:
+        """Detect top candidate peaks per hero and assign 1-to-1 via Hungarian matching."""
+        h, w = minimap_bgr.shape[:2]
+        if h < self.icon_size or w < self.icon_size or not alive_slots:
+            return {}
+
+        # Extract up to 2 well-separated peaks per hero template to build a global candidate pool.
+        raw_peaks: List[Tuple[int, int, float]] = []
+        response_maps: Dict[int, np.ndarray] = {}
+        for slot in alive_slots:
+            tmpl = self._templates.get((side, slot))
+            if tmpl is None:
+                continue
+            res = cv2.matchTemplate(minimap_bgr, tmpl, cv2.TM_CCOEFF_NORMED, mask=self._mask3)
+            res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+            response_maps[slot] = res
+            work = res.copy()
+            for _ in range(2):
+                _, max_v, _, max_loc = cv2.minMaxLoc(work)
+                if max_v < self.min_match_score * 0.85:
+                    break
+                cx = max_loc[0] + self.icon_size // 2
+                cy = max_loc[1] + self.icon_size // 2
+                raw_peaks.append((cx, cy, float(max_v)))
+                # Suppress neighborhood around peak
+                py1 = max(0, max_loc[1] - self.icon_size // 2)
+                py2 = min(work.shape[0], max_loc[1] + self.icon_size // 2 + 1)
+                px1 = max(0, max_loc[0] - self.icon_size // 2)
+                px2 = min(work.shape[1], max_loc[0] + self.icon_size // 2 + 1)
+                work[py1:py2, px1:px2] = -1.0
+
+        # Merge duplicate candidate positions within 10px.
+        candidates: List[Tuple[int, int]] = []
+        for cx, cy, _ in sorted(raw_peaks, key=lambda p: -p[2]):
+            if all(math.hypot(cx - ox, cy - oy) > 10.0 for ox, oy in candidates):
+                candidates.append((cx, cy))
+
+        active_slots = [s for s in alive_slots if s in response_maps]
+        if not active_slots or not candidates:
+            return {}
+
+        # Build Hungarian cost matrix: rows = heroes, cols = spatial candidates.
+        n_rows, n_cols = len(active_slots), len(candidates)
+        cost = np.full((n_rows, n_cols), 10.0, dtype=np.float64)
+        raw_scores = np.zeros((n_rows, n_cols), dtype=np.float64)
+        valid_cell = np.zeros((n_rows, n_cols), dtype=bool)
+
+        for r_i, slot in enumerate(active_slots):
+            res = response_maps[slot]
+            pred = self._kalman[(side, slot)].predict(t_s)
+            for c_i, (cx, cy) in enumerate(candidates):
+                lx = max(0, min(res.shape[1] - 1, cx - self.icon_size // 2))
+                ly = max(0, min(res.shape[0] - 1, cy - self.icon_size // 2))
+                sc = float(res[ly, lx])
+                ring = self._ring_fraction(ring_mask, cx, cy)
+                if sc >= self.min_match_score and (ring >= self.min_ring_frac or sc >= self.unringed_override_score):
+                    valid_cell[r_i, c_i] = True
+                    raw_scores[r_i, c_i] = sc
+                    nx, ny = cx / float(w), cy / float(h)
+                    dist_pen = 0.0
+                    if pred is not None:
+                        dist_pen = 0.25 * math.hypot(nx - pred[0], ny - pred[1])
+                    cost[r_i, c_i] = (1.0 - sc) + dist_pen
+
+        row_ind, col_ind = linear_sum_assignment(cost)
+        assigned: Dict[int, Tuple[float, float, float]] = {}
+        for r_i, c_i in zip(row_ind, col_ind):
+            if not valid_cell[r_i, c_i]:
+                continue
+            slot = active_slots[r_i]
+            cx, cy = candidates[c_i]
+            nx, ny = cx / float(w), cy / float(h)
+            sx, sy = self._kalman[(side, slot)].update(nx, ny, t_s)
+            assigned[slot] = (round(sx, 4), round(sy, 4), round(min(1.0, raw_scores[r_i, c_i]), 4))
+        return assigned
+
+    def process_frame(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        scene: str,
+        is_valid: bool,
+        vod_time_s: float,
+        game_clock_s: Optional[float],
+        dead_slots: Optional[Set[Tuple[str, int]]] = None,
+    ) -> Tuple[List[MinimapTrackPoint], List[VodEvent]]:
+        """Track all 10 heroes and watch all 18 turrets on one broadcast frame."""
+        frame_key = vod_time_to_frame_key(vod_time_s)
+        dead_set = dead_slots or set()
+
+        if not is_valid or scene not in GAMEPLAY_SCENES or game_clock_s is None:
+            pts = [
+                MinimapTrackPoint(
+                    frame_idx=frame_key,
+                    vod_time_s=vod_time_s,
+                    game_clock_s=None,
+                    side=side,
+                    slot=slot,
+                    hero=self.roster[(side, slot)],
+                    x=None,
+                    y=None,
+                    visibility="occluded",
+                    last_seen_clock_s=None,
+                    confidence=None,
+                    zone=None,
+                )
+                for side in ("blue", "red")
+                for slot in range(5)
+            ]
+            return (pts, [])
+
+        mm = self._extract_minimap(frame_bgr)
+        hsv = cv2.cvtColor(mm, cv2.COLOR_BGR2HSV)
+        blue_ring = (hsv[:, :, 0] >= 90) & (hsv[:, :, 0] <= 115) & (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 120)
+        red_ring = ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 160)) & (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 120)
+
+        tracks: List[MinimapTrackPoint] = []
+        visible_coords: List[Tuple[float, float]] = []
+
+        for side, rmask in (("blue", blue_ring), ("red", red_ring)):
+            alive_slots = [s for s in range(5) if (side, s) not in dead_set]
+            assigned = self._detect_side_candidates(mm, side, rmask, alive_slots, game_clock_s)
+            for slot in range(5):
+                key = (side, slot)
+                hero = self.roster[key]
+                if key in dead_set:
+                    tracks.append(
+                        MinimapTrackPoint(
+                            frame_idx=frame_key,
+                            vod_time_s=vod_time_s,
+                            game_clock_s=game_clock_s,
+                            side=side,
+                            slot=slot,
+                            hero=hero,
+                            x=None,
+                            y=None,
+                            visibility="dead",
+                            last_seen_clock_s=self._last_seen[key][2] if key in self._last_seen else None,
+                            confidence=None,
+                            zone=None,
+                        )
+                    )
+                    continue
+
+                if slot in assigned:
+                    x, y, conf = assigned[slot]
+                    self._last_seen[key] = (x, y, game_clock_s)
+                    visible_coords.append((x, y))
+                    tracks.append(
+                        MinimapTrackPoint(
+                            frame_idx=frame_key,
+                            vod_time_s=vod_time_s,
+                            game_clock_s=game_clock_s,
+                            side=side,
+                            slot=slot,
+                            hero=hero,
+                            x=x,
+                            y=y,
+                            visibility="visible",
+                            last_seen_clock_s=game_clock_s,
+                            confidence=conf,
+                            zone=classify_map_zone(x, y),
+                        )
+                    )
+                elif key in self._last_seen:
+                    lx, ly, lt = self._last_seen[key]
+                    tracks.append(
+                        MinimapTrackPoint(
+                            frame_idx=frame_key,
+                            vod_time_s=vod_time_s,
+                            game_clock_s=game_clock_s,
+                            side=side,
+                            slot=slot,
+                            hero=hero,
+                            x=lx,
+                            y=ly,
+                            visibility="fog_last_seen",
+                            last_seen_clock_s=lt,
+                            confidence=None,
+                            zone=classify_map_zone(lx, ly),
+                        )
+                    )
+                else:
+                    tracks.append(
+                        MinimapTrackPoint(
+                            frame_idx=frame_key,
+                            vod_time_s=vod_time_s,
+                            game_clock_s=game_clock_s,
+                            side=side,
+                            slot=slot,
+                            hero=hero,
+                            x=None,
+                            y=None,
+                            visibility="unknown",
+                            last_seen_clock_s=None,
+                            confidence=None,
+                            zone=None,
+                        )
+                    )
+
+        turret_events = self.turrets.update(
+            mm,
+            scene=scene,
+            is_valid=is_valid,
+            vod_time_s=vod_time_s,
+            game_clock_s=game_clock_s,
+            hero_positions=visible_coords,
+        )
+        return (tracks, turret_events)
+
+
+def compute_spatial_analytics(
+    tracks: Sequence[MinimapTrackPoint],
+    *,
+    objective_events: Sequence[VodEvent] = (),
+    grid_size: int = 16,
+    setup_window_s: float = 20.0,
+) -> Dict[str, object]:
+    """Compute per-hero lane/jungle/roam dwell shares, `grid_size x grid_size` heatmaps, and objective setups."""
+    per_player: Dict[str, Dict[str, object]] = {}
+    visible_by_key: Dict[Tuple[str, int], List[MinimapTrackPoint]] = {}
+    for pt in tracks:
+        if pt.visibility != "visible" or pt.x is None or pt.y is None:
+            continue
+        visible_by_key.setdefault((pt.side, pt.slot), []).append(pt)
+
+    for (side, slot), pts in sorted(visible_by_key.items()):
+        grid = np.zeros((grid_size, grid_size), dtype=int)
+        zone_counts: Dict[str, int] = {}
+        for pt in pts:
+            gx = min(grid_size - 1, max(0, int(pt.x * grid_size)))
+            gy = min(grid_size - 1, max(0, int(pt.y * grid_size)))
+            grid[gy, gx] += 1
+            z = pt.zone or classify_map_zone(pt.x, pt.y)
+            zone_counts[z] = zone_counts.get(z, 0) + 1
+        total = len(pts)
+        lane_n = sum(zone_counts.get(z, 0) for z in ("top_lane", "mid_lane", "bot_lane"))
+        jungle_n = sum(zone_counts.get(z, 0) for z in ("blue_jungle", "red_jungle"))
+        roam_n = sum(zone_counts.get(z, 0) for z in ("river", "turtle_pit", "lord_pit"))
+        per_player[f"{side}_{slot}"] = {
+            "side": side,
+            "slot": slot,
+            "hero": pts[-1].hero,
+            "visible_samples": total,
+            "lane_share": round(lane_n / total, 4),
+            "jungle_share": round(jungle_n / total, 4),
+            "roam_share": round(roam_n / total, 4),
+            "zone_counts": zone_counts,
+            "heatmap": grid.tolist(),
+        }
+
+    objective_setups: List[Dict[str, object]] = []
+    for ev in objective_events:
+        if ev.event_type not in ("TURTLE_TAKEN", "LORD_TAKEN") or ev.game_clock_s is None:
+            continue
+        pit = (0.35, 0.33) if ev.event_type == "TURTLE_TAKEN" else (0.65, 0.67)
+        t_hi = ev.game_clock_s
+        t_lo = max(0.0, t_hi - setup_window_s)
+        blue_present: Set[int] = set()
+        red_present: Set[int] = set()
+        for pt in tracks:
+            if pt.visibility != "visible" or pt.game_clock_s is None or pt.x is None or pt.y is None:
+                continue
+            if t_lo <= pt.game_clock_s <= t_hi and math.hypot(pt.x - pit[0], pt.y - pit[1]) <= 0.18:
+                if pt.side == "blue":
+                    blue_present.add(pt.slot)
+                else:
+                    red_present.add(pt.slot)
+        objective_setups.append(
+            {
+                "event_type": ev.event_type,
+                "taker_side": ev.side,
+                "game_clock_s": ev.game_clock_s,
+                "blue_setup_heroes": len(blue_present),
+                "red_setup_heroes": len(red_present),
+            }
+        )
+
+    return {
+        "players": per_player,
+        "objective_setups": objective_setups,
+    }
+
+
+def save_minimap_tracks_to_db(
+    conn: sqlite3.Connection,
+    match_id: str,
+    tracks: Iterable[MinimapTrackPoint],
+) -> int:
+    """Persist `MinimapTrackPoint` rows idempotently into `vod_minimap_tracks`."""
+    rows = [
+        (
+            match_id,
+            pt.frame_idx,
+            pt.game_clock_s,
+            pt.side,
+            pt.slot,
+            pt.hero,
+            pt.x,
+            pt.y,
+            pt.visibility,
+            pt.last_seen_clock_s,
+            pt.confidence,
+        )
+        for pt in tracks
+    ]
+    if not rows:
+        return 0
+    conn.executemany(
+        """
+        INSERT INTO vod_minimap_tracks (
+            match_id, frame_idx, game_clock_s, side, slot, hero,
+            x, y, visibility, last_seen_clock_s, confidence
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(match_id, frame_idx, side, slot) DO UPDATE SET
+            game_clock_s=COALESCE(excluded.game_clock_s, vod_minimap_tracks.game_clock_s),
+            hero=COALESCE(excluded.hero, vod_minimap_tracks.hero),
+            x=excluded.x,
+            y=excluded.y,
+            visibility=excluded.visibility,
+            last_seen_clock_s=COALESCE(excluded.last_seen_clock_s, vod_minimap_tracks.last_seen_clock_s),
+            confidence=excluded.confidence
+        """,
+        rows,
+    )
+    conn.commit()
+    return len(rows)

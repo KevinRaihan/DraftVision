@@ -21,7 +21,7 @@ def test_mpl_profiles_load_and_convert_to_1080p_pixels():
         x1, y1, x2, y2 = profile.get("top_bar", "game_clock").to_pixels(1920, 1080)
         assert (x1, y1, x2 - x1, y2 - y1) == (921, 7, 80, 40)
         mx1, my1, mx2, my2 = profile.get("spatial", "minimap").to_pixels(1920, 1080)
-        assert (mx1, my1, mx2, my2) == (0, 0, 280, 280)
+        assert (mx1, my1, mx2, my2) == (0, 0, 336, 338)
 
 
 def test_profile_inheritance_and_metadata_selection(tmp_path: Path):
