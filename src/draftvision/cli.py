@@ -463,7 +463,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             dec = fsm.step(obs)
             if dec.game_index != last_game_index:
-                tracker.reset_game()
+                tracker.reset_game(game_index=dec.game_index)
                 last_game_index = dec.game_index
             if dec.scene in ("IN_GAME", "SCOREBOARD") and dec.game_clock_s is not None:
                 gameplay_frames += 1

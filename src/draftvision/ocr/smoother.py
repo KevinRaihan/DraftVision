@@ -23,13 +23,22 @@ def _split_game_segments(
     new_game_confirm_frames: int = 10,
     new_game_min_span_s: float = 10.0,
 ) -> List[List[int]]:
-    """Partition frame indices into per-game segments on sustained DRAFT/POST_GAME or steady early-game clock resets."""
+    """Partition frame indices into per-game segments on sustained DRAFT/POST_GAME, VOD-gap clock resets, or steady early-game resets."""
     segments: List[List[int]] = [[]]
     prev_game_idx: Optional[int] = None
     max_clock_in_seg: Optional[float] = None
+    last_valid_vod_in_seg: Optional[float] = None
+    max_counters_in_seg: Dict[str, int] = {}
     boundary_streak = 0
-    low_clock_run: List[float] = []
     n = len(frames)
+
+    def _counters_reset(f: HUDFrameReading) -> bool:
+        for col in ("blue_kills", "red_kills", "blue_turrets", "red_turrets", "blue_turtles", "red_turtles"):
+            val = getattr(f, col)
+            prev_max = max_counters_in_seg.get(col)
+            if val is not None and prev_max is not None and val < prev_max:
+                return True
+        return False
 
     for idx, f in enumerate(frames):
         boundary = False
@@ -48,35 +57,58 @@ def _split_game_segments(
             and f.is_valid
             and f.game_clock_s is not None
             and max_clock_in_seg is not None
-            and max_clock_in_seg >= 300.0
-            and f.game_clock_s <= 90.0
+            and f.game_clock_s < max_clock_in_seg - 30.0
         ):
-            # Look ahead to confirm a real Game 2 clock reset (never split on a 2s early replay).
-            low_clock_run = [f.game_clock_s]
-            for j in range(idx + 1, min(n, idx + new_game_confirm_frames * 3)):
-                fj = frames[j]
-                if not fj.is_valid or fj.game_clock_s is None:
-                    continue
-                if fj.game_clock_s >= low_clock_run[-1] and fj.game_clock_s <= 180.0:
-                    low_clock_run.append(fj.game_clock_s)
-                    if (
-                        len(low_clock_run) >= new_game_confirm_frames
-                        and (low_clock_run[-1] - low_clock_run[0]) >= new_game_min_span_s
-                    ):
-                        boundary = True
+            vod_gap = (
+                (f.vod_time_s - last_valid_vod_in_seg)
+                if last_valid_vod_in_seg is not None
+                else 0.0
+            )
+            # Case A: Classic early-game reset after a >=30s VOD break (or very long >=45s low-clock run).
+            classic_early = max_clock_in_seg >= 300.0 and f.game_clock_s <= 90.0
+            # Case B (T-0134 W2b/W2c): Large VOD gap (>=120s) + backward clock (even if Game 1 <5:00 or Game 2 >1:30).
+            large_gap_reset = vod_gap >= 120.0 and (f.game_clock_s <= 90.0 or _counters_reset(f))
+
+            if classic_early or large_gap_reset or vod_gap >= 120.0:
+                run_clocks = [f.game_clock_s]
+                max_run_clock = 180.0 if (classic_early and not large_gap_reset) else (f.game_clock_s + 180.0)
+                for j in range(idx + 1, min(n, idx + max(new_game_confirm_frames * 6, 100))):
+                    fj = frames[j]
+                    if not fj.is_valid or fj.game_clock_s is None:
+                        continue
+                    if fj.game_clock_s >= run_clocks[-1] and fj.game_clock_s <= max_run_clock:
+                        run_clocks.append(fj.game_clock_s)
+                        span = run_clocks[-1] - run_clocks[0]
+                        if len(run_clocks) >= new_game_confirm_frames and span >= new_game_min_span_s:
+                            if large_gap_reset:
+                                boundary = True
+                                break
+                            if vod_gap >= 120.0 and span >= 25.0:
+                                boundary = True
+                                break
+                            if classic_early and (vod_gap >= 30.0 or span >= 45.0):
+                                boundary = True
+                                break
+                    else:
                         break
-                else:
-                    break
 
         if boundary and segments[-1]:
             segments.append([])
             max_clock_in_seg = None
+            last_valid_vod_in_seg = None
+            max_counters_in_seg.clear()
         segments[-1].append(idx)
         prev_game_idx = f.game_index
         if f.is_valid and f.game_clock_s is not None:
             max_clock_in_seg = (
                 f.game_clock_s if max_clock_in_seg is None else max(max_clock_in_seg, f.game_clock_s)
             )
+            last_valid_vod_in_seg = f.vod_time_s
+            for col in ("blue_kills", "red_kills", "blue_turrets", "red_turrets", "blue_turtles", "red_turtles"):
+                val = getattr(f, col)
+                if val is not None:
+                    prev_max = max_counters_in_seg.get(col)
+                    max_counters_in_seg[col] = val if prev_max is None else max(prev_max, val)
     return [seg for seg in segments if seg]
 
 
@@ -130,6 +162,7 @@ def _confirm_monotonic_column(
         # within a bounded horizon so intermittent unread frames never lose real kills.
         support = 0
         non_null_seen = 0
+        last_sup_idx = i
         max_horizon = min(n, i + max(min_agree + 1, min_agree * 3))
         for j in range(i, max_horizon):
             vj = values[j]
@@ -138,9 +171,30 @@ def _confirm_monotonic_column(
             non_null_seen += 1
             if vj >= v:
                 support += 1
+                last_sup_idx = j
             if support >= min_agree or non_null_seen >= min_agree + 1:
                 break
         if support >= min_agree:
+            # T-0134 (E3/P8): Reject transient burst misreads (e.g. 5 -> 8,8,8 -> 5,5,5) that revert immediately below `v`.
+            if high_water is not None and v > high_water and min_agree >= 2:
+                reverts = 0
+                stays = 0
+                post_seen = 0
+                post_horizon = min(n, last_sup_idx + 1 + max(min_agree + 1, min_agree * 3))
+                for k in range(last_sup_idx + 1, post_horizon):
+                    vk = values[k]
+                    if vk is None:
+                        continue
+                    post_seen += 1
+                    if vk < v:
+                        reverts += 1
+                    else:
+                        stays += 1
+                    if post_seen >= min_agree + 1:
+                        break
+                if reverts >= 2 and reverts > stays:
+                    out[i] = None
+                    continue
             high_water = v
         else:
             out[i] = None
@@ -169,11 +223,14 @@ def smooth_hud_series(
     radius = window // 2
     out = list(frames)
 
-    for seg in _split_game_segments(frames):
+    for seg_idx, seg in enumerate(_split_game_segments(frames)):
+        for orig_idx in seg:
+            if out[orig_idx].game_index != seg_idx:
+                out[orig_idx] = replace(out[orig_idx], game_index=seg_idx)
         valid_indices = [idx for idx in seg if frames[idx].is_valid]
         if not valid_indices:
             continue
-        valid_frames = [frames[idx] for idx in valid_indices]
+        valid_frames = [out[idx] for idx in valid_indices]
         n = len(valid_frames)
 
         smoothed_cols: Dict[str, List[Optional[int]]] = {}

@@ -7,7 +7,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from draftvision.detectors.spells import SpellEvent, save_spell_events_to_db
 from draftvision.events import (
+    VodEvent,
     extract_core_events,
     rebuild_derived_events,
     save_events_to_db,
@@ -331,3 +333,173 @@ def test_t0124_recheck_disagreement_evicts_bad_template_spread_learning_and_padd
     )
     txt_hi, _ = reader_7_hi._read_text(frame, "blue_turret", vod_time_s=31.0)
     assert txt_hi == "7"
+
+
+def test_t0134_game2_splits_without_5min_or_90s_assumptions_and_stores_run_independent_game_index():
+    """T-0134 (W2b/W2c): Game 2 splits cleanly with g1: keys and run-independent vod_hud_frames.game_index."""
+    def _live_seq(v0: float, c0: float, n: int, bk_fn, rk_fn):
+        out = []
+        for i in range(n):
+            v = v0 + i * 0.5
+            c = float(int(c0 + i * 0.5))
+            out.append(_hud(v, c, bk=bk_fn(c), rk=rk_fn(c), bt=0, rt=0, bg=20000, rg=20000, game_index=0))
+        return out
+
+    # W2b: Game 1 stops at 4:00 (240s < 300s), Game 2 starts at 0:30 after a VOD gap (separate runs, both game_index=0).
+    g1_short = _live_seq(0.0, 90.0, 300, lambda c: sum(c >= t for t in (110, 150, 200)), lambda c: int(c >= 130))
+    g2_early = _live_seq(2000.0, 30.0, 300, lambda c: sum(c >= t for t in (45, 60)), lambda c: int(c >= 90))
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('w2b', 'm6_world')")
+    save_hud_frames_to_db(conn, "w2b", g1_short)
+    rebuild_derived_events(conn, "w2b")
+    save_hud_frames_to_db(conn, "w2b", g2_early)
+    evs_b = rebuild_derived_events(conn, "w2b")
+    keys_b = {e.dedup_key for e in evs_b if e.event_type in ("FIRST_BLOOD", "KILL")}
+    assert {"first_blood", "kill:blue:1", "kill:red:1", "g1:first_blood", "g1:kill:blue:1", "g1:kill:blue:2", "g1:kill:red:1"} <= keys_b
+    stored_g_b = {
+        r[0] for r in conn.execute("SELECT DISTINCT game_index FROM vod_hud_frames WHERE match_id='w2b' AND vod_time_s >= 2000")
+    }
+    assert stored_g_b == {1}
+
+    # W2c: Game 1 to 5:20, Game 2 starts at 2:00 (120s > 90s) with 0-0 -> kills at 140, 160.
+    g1_full = _live_seq(0.0, 90.0, 460, lambda c: sum(c >= t for t in (110, 150, 200)), lambda c: int(c >= 130))
+    g2_late = _live_seq(2000.0, 120.0, 200, lambda c: sum(c >= t for t in (140, 160)), lambda _: 0)
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('w2c', 'm6_world')")
+    save_hud_frames_to_db(conn, "w2c", g1_full)
+    rebuild_derived_events(conn, "w2c")
+    save_hud_frames_to_db(conn, "w2c", g2_late)
+    evs_c = rebuild_derived_events(conn, "w2c")
+    keys_c = {e.dedup_key for e in evs_c if e.event_type in ("FIRST_BLOOD", "KILL")}
+    assert {"first_blood", "g1:first_blood", "g1:kill:blue:1", "g1:kill:blue:2"} <= keys_c
+    stored_g_c = {
+        r[0] for r in conn.execute("SELECT DISTINCT game_index FROM vod_hud_frames WHERE match_id='w2c' AND vod_time_s >= 2000")
+    }
+    assert stored_g_c == {1}
+    conn.close()
+
+
+def test_t0134_rebuild_preserves_minimap_turrets_smooths_vod_hud_frames_and_rejects_p8_spike():
+    """T-0134 (S1, W4, P8): minimap turrets survive rebuild, raw 15 spike is smoothed in DB, 3-frame spike rejected."""
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m_s1', 'm6_world')")
+
+    # S1: Pre-existing minimap TURRET_DESTROYED row MUST survive rebuild_derived_events!
+    save_events_to_db(
+        conn,
+        "m_s1",
+        [
+            VodEvent(
+                "TURRET_DESTROYED",
+                300.0,
+                210.0,
+                side="red",
+                confidence=0.9,
+                dedup_key="turret_destroyed:blue_top_outer",
+                payload={"lane": "top"},
+            )
+        ],
+    )
+    # W4: One-frame misread 5 -> 15 -> 5 at 0.95 confidence must be smoothed out of vod_hud_frames!
+    frames_w4 = (
+        [_hud(i * 0.5, float(int(95 + i * 0.5)), bk=5, rk=0, bt=0, rt=0) for i in range(10)]
+        + [_hud(5.0, 100.0, bk=15, rk=0, bt=0, rt=0)]
+        + [_hud(5.5 + i * 0.5, float(int(100.5 + i * 0.5)), bk=5, rk=0, bt=0, rt=0) for i in range(20)]
+    )
+    save_hud_frames_to_db(conn, "m_s1", frames_w4)
+    evs = rebuild_derived_events(conn, "m_s1")
+    assert evs == []
+    assert conn.execute(
+        "SELECT COUNT(*) FROM vod_events WHERE match_id='m_s1' AND dedup_key='turret_destroyed:blue_top_outer'"
+    ).fetchone()[0] == 1
+    rows_w4 = [
+        tuple(r)
+        for r in conn.execute(
+            "SELECT vod_time_s, blue_kills FROM vod_hud_frames WHERE match_id='m_s1' AND vod_time_s BETWEEN 4.5 AND 5.5 ORDER BY vod_time_s"
+        )
+    ]
+    assert rows_w4 == [(4.5, 5), (5.0, 5), (5.5, 5)]
+
+    # P8: 3-frame misread (5 -> 8,8,8 -> 5) must emit 0 fake kills and preserve all 4 real kills at 110, 120, 130, 140!
+    frames_p8 = (
+        [_hud(i * 0.5, float(int(95 + i * 0.5)), bk=5, rk=0, bt=0, rt=0) for i in range(10)]
+        + [_hud(5.0 + i * 0.5, float(int(100 + i * 0.5)), bk=8, rk=0, bt=0, rt=0) for i in range(3)]
+        + [
+            _hud(
+                6.5 + i * 0.5,
+                float(int(101.5 + i * 0.5)),
+                bk=5 + sum(int(101.5 + i * 0.5) >= t for t in (110, 120, 130, 140)),
+                rk=0,
+                bt=0,
+                rt=0,
+            )
+            for i in range(100)
+        ]
+    )
+    sm_p8 = smooth_hud_series(frames_p8, window=3, min_agree=3)
+    kills_p8 = [e for e in extract_core_events(sm_p8) if e.event_type == "KILL"]
+    assert [(e.game_clock_s, e.dedup_key) for e in kills_p8] == [
+        (110.0, "kill:blue:6"),
+        (120.0, "kill:blue:7"),
+        (130.0, "kill:blue:8"),
+        (140.0, "kill:blue:9"),
+    ]
+    conn.close()
+
+
+def test_t0134_midgame_unbadged_replays_15s_20s_never_marked_live_or_start_game2_and_g2_spells_separate():
+    """T-0134 (S2 & G3): 8s/15s/20s mid-game replays without badge stay REPLAY in game 0; Game 2 spells keep g1: keys."""
+    for sec, clk0 in ((8, 290.0), (15, 290.0), (20, 290.0), (15, 60.0)):
+        fsm = SceneStateMachine()
+        decisions = []
+        # 540 live frames from clock 90..359s (vod 0..269.5s)
+        for i in range(540):
+            decisions.append(
+                fsm.step(SceneObservation(i, i * 0.5, clock_s=float(int(90 + i * 0.5)), clock_confidence=0.95, has_minimap=True))
+            )
+        # Mid-game replay with visible clock and NO replay badge at vod 270..270+sec
+        rep_decisions = []
+        for j in range(sec * 2):
+            d = fsm.step(
+                SceneObservation(
+                    540 + j,
+                    270.0 + j * 0.5,
+                    clock_s=float(int(clk0 + j * 0.5)),
+                    clock_confidence=0.95,
+                    has_minimap=True,
+                )
+            )
+            rep_decisions.append(d)
+            decisions.append(d)
+        # Resume live at 360+sec
+        for k in range(40):
+            decisions.append(
+                fsm.step(
+                    SceneObservation(
+                        1000 + k,
+                        270.0 + sec + k * 0.5,
+                        clock_s=float(int(360 + sec + k * 0.5)),
+                        clock_confidence=0.95,
+                        has_minimap=True,
+                    )
+                )
+            )
+        assert sum(d.is_valid for d in rep_decisions) == 0, f"Replay ({sec}s @ {clk0}s) leaked live frames!"
+        assert {d.game_index for d in decisions} == {0}, f"Replay ({sec}s @ {clk0}s) falsely split game!"
+
+    # G3: Same player + spell + clock in Game 1 vs Game 2 must both persist in vod_spell_events!
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m_g2s', 'm6_world')")
+    e_g1 = SpellEvent(
+        side="blue", slot=0, hud_slot=0, hero="Chou", spell_name="Flicker", event_type="SPELL_USED",
+        vod_time_s=100.0, game_clock_s=60.0, t_cast_s=60.0, t_cast_min_s=59.0, t_cast_max_s=61.0,
+        observed_cd_s=119.0, estimated_ready_s=179.0, cooldown_source="observed_edge", confidence=0.90, game_index=0,
+    )
+    e_g2 = SpellEvent(
+        side="blue", slot=0, hud_slot=0, hero="Chou", spell_name="Flicker", event_type="SPELL_USED",
+        vod_time_s=2100.0, game_clock_s=60.0, t_cast_s=60.0, t_cast_min_s=59.0, t_cast_max_s=61.0,
+        observed_cd_s=119.0, estimated_ready_s=179.0, cooldown_source="observed_edge", confidence=0.90, game_index=1,
+    )
+    assert e_g2.resolved_dedup_key().startswith("g1:")
+    save_spell_events_to_db(conn, "m_g2s", [e_g1, e_g2])
+    assert conn.execute("SELECT COUNT(*) FROM vod_spell_events WHERE match_id='m_g2s'").fetchone()[0] == 2
+    conn.close()

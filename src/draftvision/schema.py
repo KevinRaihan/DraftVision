@@ -10,8 +10,8 @@ from typing import Callable, Iterable, Optional, Sequence, Set, Tuple
 
 from draftvision.catalog.spells import CANONICAL_SPELL_NAMES
 
-SCHEMA_VERSION = "0.6.0"
-SCHEMA_USER_VERSION = 6
+SCHEMA_VERSION = "0.7.0"
+SCHEMA_USER_VERSION = 7
 
 
 class SchemaVersionError(RuntimeError):
@@ -156,6 +156,8 @@ CREATE TABLE IF NOT EXISTS vod_hud_frames (
     blue_lords INTEGER CHECK (blue_lords >= 0 OR blue_lords IS NULL),
     red_lords INTEGER CHECK (red_lords >= 0 OR red_lords IS NULL),
     lords_confidence REAL CHECK (lords_confidence BETWEEN 0.0 AND 1.0 OR lords_confidence IS NULL),
+    game_index INTEGER NOT NULL DEFAULT 0 CHECK (game_index >= 0),
+    raw_counters_json TEXT,
     PRIMARY KEY (match_id, frame_idx),
     CHECK (is_valid = 0 OR scene IN ('IN_GAME', 'SCOREBOARD')),
     CHECK (is_valid = 1 OR (
@@ -228,6 +230,7 @@ CREATE TABLE IF NOT EXISTS vod_spell_events (
     estimated_ready_s REAL CHECK (estimated_ready_s >= 0 OR estimated_ready_s IS NULL),
     cooldown_source TEXT CHECK (cooldown_source IN ({_sql_in(COOLDOWN_SOURCES)}) OR cooldown_source IS NULL),
     confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
+    game_index INTEGER NOT NULL DEFAULT 0 CHECK (game_index >= 0),
     dedup_key TEXT NOT NULL CHECK (length(trim(dedup_key)) > 0),
     UNIQUE (match_id, dedup_key),
     CHECK (

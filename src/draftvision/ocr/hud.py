@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from dataclasses import asdict, dataclass
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -343,16 +344,49 @@ class HUDReader:
         )
 
 
-def _pair_update_sql(b_col: str, r_col: str, c_col: str) -> str:
-    """Replace `(b_col, r_col, c_col)` atomically ONLY when excluded is valid and higher-or-equal confidence."""
-    cond = (
-        f"excluded.is_valid = 1 AND (excluded.{b_col} IS NOT NULL OR excluded.{r_col} IS NOT NULL) "
-        f"AND (vod_hud_frames.{c_col} IS NULL OR COALESCE(excluded.{c_col}, -1.0) >= COALESCE(vod_hud_frames.{c_col}, -1.0))"
-    )
+_HUD_COUNTER_PAIRS: Tuple[Tuple[str, str, str], ...] = (
+    ("blue_kills", "red_kills", "kills_confidence"),
+    ("blue_gold", "red_gold", "gold_confidence"),
+    ("blue_turrets", "red_turrets", "turrets_confidence"),
+    ("blue_turtles", "red_turtles", "turtles_confidence"),
+    ("blue_lords", "red_lords", "lords_confidence"),
+)
+
+
+def _raw_counters_dict(f: HUDFrameReading) -> Optional[Dict[str, Optional[float]]]:
+    if not f.is_valid:
+        return None
+    out: Dict[str, Optional[float]] = {}
+    for b_col, r_col, c_col in _HUD_COUNTER_PAIRS:
+        out[b_col] = getattr(f, b_col)
+        out[r_col] = getattr(f, r_col)
+        out[c_col] = getattr(f, c_col)
+    return out
+
+
+def _merge_pair(
+    existing_raw: Dict[str, Optional[float]],
+    new_f: HUDFrameReading,
+    b_col: str,
+    r_col: str,
+    c_col: str,
+) -> Tuple[Optional[int], Optional[int], Optional[float]]:
+    old_b = existing_raw.get(b_col)
+    old_r = existing_raw.get(r_col)
+    old_c = existing_raw.get(c_col)
+    new_b = getattr(new_f, b_col)
+    new_r = getattr(new_f, r_col)
+    new_c = getattr(new_f, c_col)
+    if (
+        new_f.is_valid
+        and (new_b is not None or new_r is not None)
+        and (old_c is None or (new_c if new_c is not None else -1.0) >= float(old_c))
+    ):
+        return (new_b, new_r, new_c)
     return (
-        f"{b_col} = CASE WHEN {cond} THEN excluded.{b_col} ELSE vod_hud_frames.{b_col} END,\n"
-        f"                {r_col} = CASE WHEN {cond} THEN excluded.{r_col} ELSE vod_hud_frames.{r_col} END,\n"
-        f"                {c_col} = CASE WHEN {cond} THEN excluded.{c_col} ELSE vod_hud_frames.{c_col} END"
+        int(old_b) if old_b is not None else None,
+        int(old_r) if old_r is not None else None,
+        float(old_c) if old_c is not None else None,
     )
 
 
@@ -363,38 +397,72 @@ def save_hud_frames_to_db(
     *,
     commit: bool = True,
 ) -> int:
-    """Persist HUDFrameReading rows keyed on absolute VOD time; values + confidences replace atomically only on better reads."""
-    clock_cond = (
-        "excluded.is_valid = 1 AND excluded.game_clock_s IS NOT NULL "
-        "AND (vod_hud_frames.clock_confidence IS NULL OR COALESCE(excluded.clock_confidence, -1.0) >= COALESCE(vod_hud_frames.clock_confidence, -1.0))"
-    )
-    upsert_sql = f"""
-            INSERT INTO vod_hud_frames (
-                match_id, frame_idx, vod_time_s, scene, is_valid,
+    """Persist HUDFrameReading rows keyed on absolute VOD time with atomic confidence-gated merging and raw backup."""
+    existing_rows: Dict[int, sqlite3.Row] = {}
+    if frames:
+        keys = [vod_time_to_frame_key(f.vod_time_s) for f in frames]
+        min_k, max_k = min(keys), max(keys)
+        for row in conn.execute(
+            """
+            SELECT
+                frame_idx, vod_time_s, scene, is_valid,
                 game_clock_s, clock_confidence,
                 blue_kills, red_kills, kills_confidence,
                 blue_gold, red_gold, gold_confidence,
                 blue_turrets, red_turrets, turrets_confidence,
                 blue_turtles, red_turtles, turtles_confidence,
-                blue_lords, red_lords, lords_confidence
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(match_id, frame_idx) DO UPDATE SET
-                vod_time_s = CASE WHEN excluded.is_valid = 1 OR vod_hud_frames.is_valid = 0 THEN excluded.vod_time_s ELSE vod_hud_frames.vod_time_s END,
-                scene = CASE WHEN excluded.is_valid = 1 OR vod_hud_frames.is_valid = 0 THEN excluded.scene ELSE vod_hud_frames.scene END,
-                is_valid = CASE WHEN vod_hud_frames.is_valid = 1 OR excluded.is_valid = 1 THEN 1 ELSE 0 END,
-                game_clock_s = CASE WHEN {clock_cond} THEN excluded.game_clock_s ELSE vod_hud_frames.game_clock_s END,
-                clock_confidence = CASE WHEN {clock_cond} THEN excluded.clock_confidence ELSE vod_hud_frames.clock_confidence END,
-                {_pair_update_sql('blue_kills', 'red_kills', 'kills_confidence')},
-                {_pair_update_sql('blue_gold', 'red_gold', 'gold_confidence')},
-                {_pair_update_sql('blue_turrets', 'red_turrets', 'turrets_confidence')},
-                {_pair_update_sql('blue_turtles', 'red_turtles', 'turtles_confidence')},
-                {_pair_update_sql('blue_lords', 'red_lords', 'lords_confidence')}
-            """
+                blue_lords, red_lords, lords_confidence,
+                game_index, raw_counters_json
+            FROM vod_hud_frames
+            WHERE match_id = ? AND frame_idx BETWEEN ? AND ?
+            """,
+            (match_id, min_k, max_k),
+        ):
+            existing_rows[int(row[0])] = row
+
+    upsert_sql = """
+        INSERT INTO vod_hud_frames (
+            match_id, frame_idx, vod_time_s, scene, is_valid,
+            game_clock_s, clock_confidence,
+            blue_kills, red_kills, kills_confidence,
+            blue_gold, red_gold, gold_confidence,
+            blue_turrets, red_turrets, turrets_confidence,
+            blue_turtles, red_turtles, turtles_confidence,
+            blue_lords, red_lords, lords_confidence,
+            game_index, raw_counters_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(match_id, frame_idx) DO UPDATE SET
+            vod_time_s = excluded.vod_time_s,
+            scene = excluded.scene,
+            is_valid = excluded.is_valid,
+            game_clock_s = excluded.game_clock_s,
+            clock_confidence = excluded.clock_confidence,
+            blue_kills = excluded.blue_kills,
+            red_kills = excluded.red_kills,
+            kills_confidence = excluded.kills_confidence,
+            blue_gold = excluded.blue_gold,
+            red_gold = excluded.red_gold,
+            gold_confidence = excluded.gold_confidence,
+            blue_turrets = excluded.blue_turrets,
+            red_turrets = excluded.red_turrets,
+            turrets_confidence = excluded.turrets_confidence,
+            blue_turtles = excluded.blue_turtles,
+            red_turtles = excluded.red_turtles,
+            turtles_confidence = excluded.turtles_confidence,
+            blue_lords = excluded.blue_lords,
+            red_lords = excluded.red_lords,
+            lords_confidence = excluded.lords_confidence,
+            game_index = excluded.game_index,
+            raw_counters_json = excluded.raw_counters_json
+    """
+
     for f in frames:
         row_key = vod_time_to_frame_key(f.vod_time_s)
-        conn.execute(
-            upsert_sql,
-            (
+        prev = existing_rows.get(row_key)
+        if prev is None:
+            raw_obj = _raw_counters_dict(f)
+            raw_json = json.dumps(raw_obj) if raw_obj is not None else None
+            vals = (
                 match_id,
                 row_key,
                 f.vod_time_s,
@@ -417,15 +485,180 @@ def save_hud_frames_to_db(
                 f.blue_lords,
                 f.red_lords,
                 f.lords_confidence,
-            ),
+                int(f.game_index),
+                raw_json,
+            )
+        else:
+            prev_valid = bool(prev[3])
+            merged_valid = prev_valid or f.is_valid
+            merged_vod = f.vod_time_s if (f.is_valid or not prev_valid) else float(prev[1])
+            merged_scene = f.scene if (f.is_valid or not prev_valid) else str(prev[2])
+            merged_gidx = int(f.game_index) if (f.is_valid or not prev_valid) else int(prev[21])
+
+            old_clk = float(prev[4]) if prev[4] is not None else None
+            old_clk_c = float(prev[5]) if prev[5] is not None else None
+            if (
+                f.is_valid
+                and f.game_clock_s is not None
+                and (old_clk_c is None or (f.clock_confidence if f.clock_confidence is not None else -1.0) >= old_clk_c)
+            ):
+                merged_clk = f.game_clock_s
+                merged_clk_c = f.clock_confidence
+            else:
+                merged_clk = old_clk
+                merged_clk_c = old_clk_c
+
+            if prev[22]:
+                prev_raw = json.loads(prev[22])
+            else:
+                prev_raw = {
+                    "blue_kills": prev[6],
+                    "red_kills": prev[7],
+                    "kills_confidence": prev[8],
+                    "blue_gold": prev[9],
+                    "red_gold": prev[10],
+                    "gold_confidence": prev[11],
+                    "blue_turrets": prev[12],
+                    "red_turrets": prev[13],
+                    "turrets_confidence": prev[14],
+                    "blue_turtles": prev[15],
+                    "red_turtles": prev[16],
+                    "turtles_confidence": prev[17],
+                    "blue_lords": prev[18],
+                    "red_lords": prev[19],
+                    "lords_confidence": prev[20],
+                }
+
+            merged_raw: Dict[str, Optional[float]] = {}
+            for b_col, r_col, c_col in _HUD_COUNTER_PAIRS:
+                mb, mr, mc = _merge_pair(prev_raw, f, b_col, r_col, c_col)
+                merged_raw[b_col] = mb
+                merged_raw[r_col] = mr
+                merged_raw[c_col] = mc
+
+            raw_json = json.dumps(merged_raw) if merged_valid else None
+            vals = (
+                match_id,
+                row_key,
+                merged_vod,
+                merged_scene,
+                1 if merged_valid else 0,
+                merged_clk if merged_valid else None,
+                merged_clk_c if merged_valid else None,
+                merged_raw["blue_kills"] if merged_valid else None,
+                merged_raw["red_kills"] if merged_valid else None,
+                merged_raw["kills_confidence"] if merged_valid else None,
+                merged_raw["blue_gold"] if merged_valid else None,
+                merged_raw["red_gold"] if merged_valid else None,
+                merged_raw["gold_confidence"] if merged_valid else None,
+                merged_raw["blue_turrets"] if merged_valid else None,
+                merged_raw["red_turrets"] if merged_valid else None,
+                merged_raw["turrets_confidence"] if merged_valid else None,
+                merged_raw["blue_turtles"] if merged_valid else None,
+                merged_raw["red_turtles"] if merged_valid else None,
+                merged_raw["turtles_confidence"] if merged_valid else None,
+                merged_raw["blue_lords"] if merged_valid else None,
+                merged_raw["red_lords"] if merged_valid else None,
+                merged_raw["lords_confidence"] if merged_valid else None,
+                merged_gidx,
+                raw_json,
+            )
+
+        conn.execute(upsert_sql, vals)
+        # Keep in-memory cache fresh if the same call contains duplicate vod_time_s entries.
+        existing_rows[row_key] = (
+            row_key,
+            vals[2],
+            vals[3],
+            vals[4],
+            vals[5],
+            vals[6],
+            vals[7],
+            vals[8],
+            vals[9],
+            vals[10],
+            vals[11],
+            vals[12],
+            vals[13],
+            vals[14],
+            vals[15],
+            vals[16],
+            vals[17],
+            vals[18],
+            vals[19],
+            vals[20],
+            vals[21],
+            vals[22],
+            vals[23],
         )
+
     if commit:
         conn.commit()
     return len(frames)
 
 
-def load_hud_frames_from_db(conn: sqlite3.Connection, match_id: str) -> List[HUDFrameReading]:
-    """Load all stored `vod_hud_frames` for `match_id` ordered deterministically by `frame_idx`."""
+def update_smoothed_hud_frames_in_db(
+    conn: sqlite3.Connection,
+    match_id: str,
+    frames: Sequence[HUDFrameReading],
+    *,
+    commit: bool = False,
+) -> int:
+    """Write smoothed HUD counter columns and resolved game_index back to `vod_hud_frames` (preserving `raw_counters_json`)."""
+    sql = """
+        UPDATE vod_hud_frames
+        SET
+            blue_kills = ?, red_kills = ?, kills_confidence = ?,
+            blue_gold = ?, red_gold = ?, gold_confidence = ?,
+            blue_turrets = ?, red_turrets = ?, turrets_confidence = ?,
+            blue_turtles = ?, red_turtles = ?, turtles_confidence = ?,
+            blue_lords = ?, red_lords = ?, lords_confidence = ?,
+            game_index = ?
+        WHERE match_id = ? AND frame_idx = ?
+    """
+    updated = 0
+    for f in frames:
+        row_key = f.frame_idx if f.frame_idx == vod_time_to_frame_key(f.vod_time_s) else vod_time_to_frame_key(f.vod_time_s)
+        cur = conn.execute(
+            sql,
+            (
+                f.blue_kills if f.is_valid else None,
+                f.red_kills if f.is_valid else None,
+                f.kills_confidence if f.is_valid else None,
+                f.blue_gold if f.is_valid else None,
+                f.red_gold if f.is_valid else None,
+                f.gold_confidence if f.is_valid else None,
+                f.blue_turrets if f.is_valid else None,
+                f.red_turrets if f.is_valid else None,
+                f.turrets_confidence if f.is_valid else None,
+                f.blue_turtles if f.is_valid else None,
+                f.red_turtles if f.is_valid else None,
+                f.turtles_confidence if f.is_valid else None,
+                f.blue_lords if f.is_valid else None,
+                f.red_lords if f.is_valid else None,
+                f.lords_confidence if f.is_valid else None,
+                int(f.game_index),
+                match_id,
+                row_key,
+            ),
+        )
+        updated += cur.rowcount
+    if commit:
+        conn.commit()
+    return updated
+
+
+def load_hud_frames_from_db(
+    conn: sqlite3.Connection,
+    match_id: str,
+    *,
+    use_raw: bool = False,
+) -> List[HUDFrameReading]:
+    """Load all stored `vod_hud_frames` for `match_id` ordered deterministically by `frame_idx`.
+
+    When `use_raw=True`, restores the unsmoothed counter readings from `raw_counters_json`
+    so `rebuild_derived_events` can re-smooth across overlapping windows without double-smoothing.
+    """
     rows = conn.execute(
         """
         SELECT
@@ -435,36 +668,51 @@ def load_hud_frames_from_db(conn: sqlite3.Connection, match_id: str) -> List[HUD
             blue_gold, red_gold, gold_confidence,
             blue_turrets, red_turrets, turrets_confidence,
             blue_turtles, red_turtles, turtles_confidence,
-            blue_lords, red_lords, lords_confidence
+            blue_lords, red_lords, lords_confidence,
+            game_index, raw_counters_json
         FROM vod_hud_frames
         WHERE match_id = ?
         ORDER BY frame_idx ASC
         """,
         (match_id,),
     ).fetchall()
-    return [
-        HUDFrameReading(
-            frame_idx=int(r[0]),
-            vod_time_s=float(r[1]),
-            scene=str(r[2]),
-            is_valid=bool(r[3]),
-            game_clock_s=float(r[4]) if r[4] is not None else None,
-            clock_confidence=float(r[5]) if r[5] is not None else None,
-            blue_kills=int(r[6]) if r[6] is not None else None,
-            red_kills=int(r[7]) if r[7] is not None else None,
-            kills_confidence=float(r[8]) if r[8] is not None else None,
-            blue_gold=int(r[9]) if r[9] is not None else None,
-            red_gold=int(r[10]) if r[10] is not None else None,
-            gold_confidence=float(r[11]) if r[11] is not None else None,
-            blue_turrets=int(r[12]) if r[12] is not None else None,
-            red_turrets=int(r[13]) if r[13] is not None else None,
-            turrets_confidence=float(r[14]) if r[14] is not None else None,
-            blue_turtles=int(r[15]) if r[15] is not None else None,
-            red_turtles=int(r[16]) if r[16] is not None else None,
-            turtles_confidence=float(r[17]) if r[17] is not None else None,
-            blue_lords=int(r[18]) if r[18] is not None else None,
-            red_lords=int(r[19]) if r[19] is not None else None,
-            lords_confidence=float(r[20]) if r[20] is not None else None,
+    out: List[HUDFrameReading] = []
+    for r in rows:
+        is_valid = bool(r[3])
+        raw = json.loads(r[22]) if (use_raw and is_valid and r[22]) else None
+
+        def _ci(idx: int, key: str) -> Optional[int]:
+            v = raw.get(key) if raw is not None else r[idx]
+            return int(v) if v is not None else None
+
+        def _cf(idx: int, key: str) -> Optional[float]:
+            v = raw.get(key) if raw is not None else r[idx]
+            return float(v) if v is not None else None
+
+        out.append(
+            HUDFrameReading(
+                frame_idx=int(r[0]),
+                vod_time_s=float(r[1]),
+                scene=str(r[2]),
+                is_valid=is_valid,
+                game_clock_s=float(r[4]) if r[4] is not None else None,
+                clock_confidence=float(r[5]) if r[5] is not None else None,
+                blue_kills=_ci(6, "blue_kills"),
+                red_kills=_ci(7, "red_kills"),
+                kills_confidence=_cf(8, "kills_confidence"),
+                blue_gold=_ci(9, "blue_gold"),
+                red_gold=_ci(10, "red_gold"),
+                gold_confidence=_cf(11, "gold_confidence"),
+                blue_turrets=_ci(12, "blue_turrets"),
+                red_turrets=_ci(13, "red_turrets"),
+                turrets_confidence=_cf(14, "turrets_confidence"),
+                blue_turtles=_ci(15, "blue_turtles"),
+                red_turtles=_ci(16, "red_turtles"),
+                turtles_confidence=_cf(17, "turtles_confidence"),
+                blue_lords=_ci(18, "blue_lords"),
+                red_lords=_ci(19, "red_lords"),
+                lords_confidence=_cf(20, "lords_confidence"),
+                game_index=int(r[21]) if r[21] is not None else 0,
+            )
         )
-        for r in rows
-    ]
+    return out

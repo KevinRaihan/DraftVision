@@ -16,7 +16,11 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from typing import Dict, List, Optional, Sequence
 
-from draftvision.ocr.hud import HUDFrameReading, load_hud_frames_from_db
+from draftvision.ocr.hud import (
+    HUDFrameReading,
+    load_hud_frames_from_db,
+    update_smoothed_hud_frames_in_db,
+)
 from draftvision.ocr.smoother import _split_game_segments, smooth_hud_series
 
 DERIVED_HUD_EVENT_TYPES = (
@@ -459,7 +463,7 @@ def rebuild_derived_events(
     Ensures windowed runs, overlapping reruns, and corrected OCR passes converge to the exact
     same derived event set as a single whole-match pass (while preserving DRAFT_PICK/DRAFT_BAN/minimap events).
     """
-    all_frames = load_hud_frames_from_db(conn, match_id)
+    all_frames = load_hud_frames_from_db(conn, match_id, use_raw=True)
     processed = smooth_hud_series(all_frames, window=window, min_agree=min_agree) if smooth else all_frames
     events = extract_core_events(
         processed,
@@ -470,8 +474,27 @@ def rebuild_derived_events(
     )
     placeholders = ", ".join("?" for _ in DERIVED_HUD_EVENT_TYPES)
     with conn:
+        # T-0134 (W4): Persist smoothed counters & run-independent game_index back to vod_hud_frames
+        # while keeping raw_counters_json untouched for future windowed reruns.
+        if smooth:
+            update_smoothed_hud_frames_in_db(conn, match_id, processed, commit=False)
+        # T-0134 (S1): Delete ONLY HUD-derived rows; preserve minimap TURRET_DESTROYED rows
+        # (whose keys use `turret_destroyed:blue_<lane>_<tier>` rather than `turret_destroyed:blue:<count>`).
         conn.execute(
-            f"DELETE FROM vod_events WHERE match_id = ? AND event_type IN ({placeholders})",
+            f"""
+            DELETE FROM vod_events
+            WHERE match_id = ?
+              AND event_type IN ({placeholders})
+              AND NOT (
+                  event_type = 'TURRET_DESTROYED'
+                  AND (
+                      dedup_key LIKE 'turret\\_destroyed:blue\\_%' ESCAPE '\\'
+                      OR dedup_key LIKE 'turret\\_destroyed:red\\_%' ESCAPE '\\'
+                      OR dedup_key LIKE 'g%:turret\\_destroyed:blue\\_%' ESCAPE '\\'
+                      OR dedup_key LIKE 'g%:turret\\_destroyed:red\\_%' ESCAPE '\\'
+                  )
+              )
+            """,
             (match_id, *DERIVED_HUD_EVENT_TYPES),
         )
         save_events_to_db(conn, match_id, events, commit=False)

@@ -386,7 +386,7 @@ def analyze_match(
         dec = fsm.step(obs)
         if dec.game_index != last_game_index:
             if spell_tracker is not None:
-                spell_tracker.reset_game()
+                spell_tracker.reset_game(game_index=dec.game_index)
             last_game_index = dec.game_index
 
         raw_hud_frames.append(hud_reader.read_frame(frame.image_bgr, dec))

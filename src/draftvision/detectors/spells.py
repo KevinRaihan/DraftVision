@@ -93,10 +93,12 @@ class SpellEvent:
     confidence: float
     dedup_key: Optional[str] = None
     hud_slot: Optional[int] = None
+    game_index: int = 0
 
     def resolved_dedup_key(self) -> str:
         if self.dedup_key and self.dedup_key.strip():
             return self.dedup_key.strip()
+        prefix = "" if self.game_index <= 0 else f"g{self.game_index}:"
         tag = (self.spell_name or "ult").lower()
         # T-0133: Always key on physical HUD row (`h{hud_slot}`) so pre-draft & post-draft reruns converge!
         eff_hud = self.hud_slot if self.hud_slot is not None else self.slot
@@ -104,9 +106,9 @@ class SpellEvent:
         # Key SPELL_USED on quantized estimated_ready_s when known so cutaways & overlapping reruns converge (T-0116).
         if self.event_type == "SPELL_USED" and self.estimated_ready_s is not None:
             ready_bucket = int(round(self.estimated_ready_s / 8.0) * 8)
-            return f"spell_used:{self.side}:{slot_key}:{tag}:r{ready_bucket}"
+            return f"{prefix}spell_used:{self.side}:{slot_key}:{tag}:r{ready_bucket}"
         anchor_t = int(round(self.game_clock_s if self.game_clock_s is not None else self.vod_time_s))
-        return f"{self.event_type.lower()}:{self.side}:{slot_key}:{tag}:{anchor_t}"
+        return f"{prefix}{self.event_type.lower()}:{self.side}:{slot_key}:{tag}:{anchor_t}"
 
     def as_dict(self) -> Dict[str, object]:
         d = asdict(self)
@@ -481,6 +483,7 @@ class PlayerSpellTracker:
         self.ready_debounce_frames = max(1, ready_debounce_frames)
         self.ult_debounce_frames = max(1, ult_debounce_frames)
         self.mid_cd_min_samples = max(3, mid_cd_min_samples)
+        self.game_index: int = 0
 
         self._spell_votes: Counter[str] = Counter()
         if spell_name is not None:
@@ -503,8 +506,9 @@ class PlayerSpellTracker:
         self._last_ult_ready_clock_s: Optional[float] = None
         self._last_ult_green_ratio: float = 0.0
 
-    def reset_game(self, *, keep_seeded_spell: bool = False) -> None:
-        """Reset spell votes, cooldown memory, and ult state at a game boundary (T-0116)."""
+    def reset_game(self, *, keep_seeded_spell: bool = False, game_index: Optional[int] = None) -> None:
+        """Reset spell votes, cooldown memory, and ult state at a game boundary (T-0116/T-0134)."""
+        self.game_index = (self.game_index + 1) if game_index is None else int(game_index)
         if not keep_seeded_spell:
             self.spell_name = None
             self._spell_votes.clear()
@@ -626,6 +630,7 @@ class PlayerSpellTracker:
                                 estimated_ready_s=round(first_clk, 2),
                                 cooldown_source=None,
                                 confidence=round(min(1.0, max(0.0, conf)), 4),
+                                game_index=self.game_index,
                             )
                         )
                     self.spell_state = "READY"
@@ -739,6 +744,7 @@ class PlayerSpellTracker:
                             estimated_ready_s=est_ready_out,
                             cooldown_source="observed_edge",
                             confidence=round(min(1.0, max(0.0, real_conf)), 4),
+                            game_index=self.game_index,
                         )
                     )
                     self._active_cd_emitted = True
@@ -818,6 +824,7 @@ class PlayerSpellTracker:
                                     estimated_ready_s=cw.estimated_ready_s,
                                     cooldown_source=cw.cooldown_source,
                                     confidence=round(min(1.0, max(0.0, mean_conf)), 4),
+                                    game_index=self.game_index,
                                 )
                             )
                             self._active_cd_emitted = True
@@ -889,6 +896,7 @@ class PlayerSpellTracker:
                         estimated_ready_s=None,
                         cooldown_source="ult_pip",
                         confidence=round(min(0.95, max(0.0, conf)), 4),
+                        game_index=self.game_index,
                     )
                 ]
         else:
@@ -932,15 +940,17 @@ class MatchSpellTracker:
                     has_pyt=pyt_map.get(key),
                     pyt_mode=pyt_mode,
                 )
+        self.game_index: int = 0
         if slot_map is not None:
             self.apply_slot_map(slot_map)
 
-    def reset_game(self) -> None:
-        """Reset all 10 player spell votes, cooldown memory, and luma baselines on game boundaries (T-0116)."""
+    def reset_game(self, *, game_index: Optional[int] = None) -> None:
+        """Reset all 10 player spell votes, cooldown memory, and luma baselines on game boundaries (T-0116/T-0134)."""
+        self.game_index = (self.game_index + 1) if game_index is None else int(game_index)
         self._frame_luma_samples.clear()
         self._card_luma_samples.clear()
         for tracker in self.players.values():
-            tracker.reset_game()
+            tracker.reset_game(game_index=self.game_index)
 
     def apply_slot_map(self, slot_map) -> None:
         """Bind each HUD row `(side, hud_slot)` to its canonical draft slot & hero (NULL when unsure)."""
@@ -1188,6 +1198,7 @@ def save_spell_events_to_db(
                 SELECT spell_event_id, cooldown_source, confidence
                 FROM vod_spell_events
                 WHERE match_id = ?
+                  AND game_index = ?
                   AND event_type = 'SPELL_USED'
                   AND side = ?
                   AND spell_name = ?
@@ -1198,6 +1209,7 @@ def save_spell_events_to_db(
                 """,
                 (
                     match_id,
+                    int(e.game_index),
                     e.side,
                     e.spell_name,
                     e.slot,
@@ -1214,8 +1226,8 @@ def save_spell_events_to_db(
             INSERT INTO vod_spell_events (
                 match_id, side, slot, hud_slot, hero, spell_name, event_type,
                 vod_time_s, game_clock_s, t_cast_s, t_cast_min_s, t_cast_max_s,
-                observed_cd_s, estimated_ready_s, cooldown_source, confidence, dedup_key
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                observed_cd_s, estimated_ready_s, cooldown_source, confidence, game_index, dedup_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(match_id, dedup_key) DO UPDATE SET
                 slot = COALESCE(excluded.slot, vod_spell_events.slot),
                 hero = COALESCE(excluded.hero, vod_spell_events.hero)
@@ -1241,6 +1253,7 @@ def save_spell_events_to_db(
                 e.estimated_ready_s,
                 e.cooldown_source,
                 e.confidence,
+                int(e.game_index),
                 e.resolved_dedup_key(),
             ),
         )

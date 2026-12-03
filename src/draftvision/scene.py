@@ -91,6 +91,7 @@ class SceneStateMachine:
         self._draft_streak: int = 0
         self._postgame_streak: int = 0
         self._confirmed_live_count: int = 0
+        self._hw_confirm_count: int = 0
         self._game_had_live_frames: bool = False
 
     def reset_game(self, *, increment_game_index: bool = True) -> None:
@@ -109,6 +110,7 @@ class SceneStateMachine:
         self._draft_streak = 0
         self._postgame_streak = 0
         self._confirmed_live_count = 0
+        self._hw_confirm_count = 0
         self._game_had_live_frames = False
 
     def _pair_consistent(self, prev: Tuple[float, float], curr: Tuple[float, float]) -> bool:
@@ -252,6 +254,7 @@ class SceneStateMachine:
             self.last_seen_clock_s = clock
             self.last_clock_change_vod_s = obs.vod_time_s
             self._confirmed_live_count = len(self._anchor_candidates)
+            self._hw_confirm_count = len(self._anchor_candidates)
             self._anchor_candidates.clear()
             self._game_had_live_frames = True
             scene = "SCOREBOARD" if obs.has_scoreboard else "IN_GAME"
@@ -291,6 +294,7 @@ class SceneStateMachine:
                 self.last_seen_clock_s = clock
                 self.last_clock_change_vod_s = obs.vod_time_s
                 self.replay_active = False
+                self._hw_confirm_count = len(self._recovery_candidates)
                 self._recovery_candidates.clear()
                 scene = "SCOREBOARD" if obs.has_scoreboard else "IN_GAME"
                 self.last_scene = scene
@@ -339,6 +343,7 @@ class SceneStateMachine:
                     self.last_clock_change_vod_s = obs.vod_time_s
                     self.replay_active = False
                     self._pre_jump_anchor = None
+                    self._hw_confirm_count = self._confirmed_live_count + len(self._below_hw_candidates)
                     self._below_hw_candidates.clear()
                     scene = "SCOREBOARD" if obs.has_scoreboard else "IN_GAME"
                     self.last_scene = scene
@@ -354,9 +359,11 @@ class SceneStateMachine:
                         game_index=self.game_index,
                     )
 
-            # 2. Undo any poisoned anchor (e.g. repeated OCR misread) when a mid-game clock keeps advancing steadily.
+            # 2. Undo a WEAK/poisoned initial or single-frame-jumped anchor (never undo a long confirmed live game
+            #    because of a 15-20s mid-game replay with no badge, T-0134 S2!).
             if (
                 clock > 90.0
+                and self._hw_confirm_count <= 6
                 and len(self._below_hw_candidates) >= self.new_game_confirm_frames
                 and below_span >= self.new_game_min_span_s
             ):
@@ -366,6 +373,7 @@ class SceneStateMachine:
                 self.last_clock_change_vod_s = obs.vod_time_s
                 self.replay_active = False
                 self._pre_jump_anchor = None
+                self._hw_confirm_count = len(self._below_hw_candidates)
                 self._below_hw_candidates.clear()
                 scene = "SCOREBOARD" if obs.has_scoreboard else "IN_GAME"
                 self.last_scene = scene
@@ -381,19 +389,39 @@ class SceneStateMachine:
                     game_index=self.game_index,
                 )
 
-            # 3. Detect unflagged Game 2 start ONLY after a long steady early-game clock (never a 2s early replay).
-            is_new_game_clock = (
-                self.high_water_clock_s >= 300.0
-                and clock <= 90.0
-                and len(self._below_hw_candidates) >= self.new_game_confirm_frames
+            # 3. Detect unflagged Game 2 start ONLY after a real inter-game VOD break (>=30s) or very long (>=45s)
+            #    uninterrupted early-game run (never a 15-20s mid-game replay right after live play, T-0134 S2).
+            #    Also handles large VOD gaps (>=120s) where Game 1 stopped <5:00 or Game 2 starts >1:30 (T-0134 W2b/W2c).
+            dt_first_below_vod = (
+                max(0.0, self._below_hw_candidates[0][0] - self.last_valid_vod_time_s)
+                if self.last_valid_vod_time_s is not None
+                else 0.0
+            )
+            sustained_below = (
+                len(self._below_hw_candidates) >= self.new_game_confirm_frames
                 and below_span >= self.new_game_min_span_s
             )
+            classic_new_game = (
+                sustained_below
+                and self.high_water_clock_s >= 300.0
+                and clock <= 90.0
+                and (dt_first_below_vod >= 30.0 or below_span >= 45.0)
+            )
+            large_gap_new_game = (
+                sustained_below
+                and dt_first_below_vod >= 120.0
+                and clock < self.high_water_clock_s - 30.0
+            )
+            is_new_game_clock = classic_new_game or large_gap_new_game
             if is_new_game_clock:
+                n_below = len(self._below_hw_candidates)
                 self.reset_game(increment_game_index=True)
                 self.high_water_clock_s = clock
                 self.last_valid_vod_time_s = obs.vod_time_s
                 self.last_seen_clock_s = clock
                 self.last_clock_change_vod_s = obs.vod_time_s
+                self._confirmed_live_count = n_below
+                self._hw_confirm_count = n_below
                 self._game_had_live_frames = True
                 scene = "SCOREBOARD" if obs.has_scoreboard else "IN_GAME"
                 self.last_scene = scene
@@ -467,8 +495,13 @@ class SceneStateMachine:
                 pause_started_vod_s=self.last_clock_change_vod_s,
             )
 
+        prev_hw = self.high_water_clock_s
         if clock > self.high_water_clock_s:
             self.high_water_clock_s = clock
+        if prev_hw is not None and (clock - prev_hw) > 10.0:
+            self._hw_confirm_count = 1
+        else:
+            self._hw_confirm_count += 1
         self.last_valid_vod_time_s = obs.vod_time_s
         self._confirmed_live_count += 1
         self._game_had_live_frames = True
