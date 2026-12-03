@@ -1,13 +1,16 @@
-"""8-table ADR-0007 SQLite schema and order-agnostic draft fingerprint contract."""
+"""8-table ADR-0007 SQLite schema and canonical draft fingerprint contract."""
 
 from __future__ import annotations
 
 import hashlib
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional, Sequence, Tuple
+from typing import Callable, Iterable, Optional, Sequence, Set, Tuple
 
-SCHEMA_VERSION = "0.1.0"
+from draftvision.catalog.spells import CANONICAL_SPELL_NAMES
+
+SCHEMA_VERSION = "0.2.0"
 
 SCENES: Tuple[str, ...] = (
     "INTERMISSION",
@@ -49,12 +52,14 @@ VISIBILITY_STATES: Tuple[str, ...] = (
     "fog_last_seen",
     "dead",
     "occluded",
+    "unknown",
 )
 
 COOLDOWN_SOURCES: Tuple[str, ...] = (
     "observed_edge",
     "back_projected_base",
     "back_projected_pyt_range",
+    "impossible_countdown",
     "ult_pip",
 )
 
@@ -92,6 +97,7 @@ CREATE TABLE IF NOT EXISTS vod_matches (
     height INTEGER CHECK (height > 0 OR height IS NULL),
     fp_picks TEXT,
     fp_full TEXT,
+    fp_unordered TEXT,
     draftpicks_game_key TEXT,
     side_inferred_from_vod INTEGER CHECK (side_inferred_from_vod IN (0, 1) OR side_inferred_from_vod IS NULL),
     schema_version TEXT NOT NULL DEFAULT '{SCHEMA_VERSION}',
@@ -105,12 +111,15 @@ CREATE TABLE IF NOT EXISTS vod_players (
     ign TEXT,
     hero TEXT,
     role TEXT,
-    battle_spell TEXT,
+    battle_spell TEXT CHECK (battle_spell IN ({_sql_in(CANONICAL_SPELL_NAMES)}) OR battle_spell IS NULL),
     emblem_talent TEXT,
     hero_confidence REAL CHECK (hero_confidence BETWEEN 0.0 AND 1.0 OR hero_confidence IS NULL),
     ign_confidence REAL CHECK (ign_confidence BETWEEN 0.0 AND 1.0 OR ign_confidence IS NULL),
     spell_confidence REAL CHECK (spell_confidence BETWEEN 0.0 AND 1.0 OR spell_confidence IS NULL),
-    PRIMARY KEY (match_id, side, slot)
+    PRIMARY KEY (match_id, side, slot),
+    CHECK (hero IS NULL OR hero_confidence IS NOT NULL),
+    CHECK (ign IS NULL OR ign_confidence IS NOT NULL),
+    CHECK (battle_spell IS NULL OR spell_confidence IS NOT NULL)
 );
 
 CREATE TABLE IF NOT EXISTS vod_hud_frames (
@@ -136,7 +145,21 @@ CREATE TABLE IF NOT EXISTS vod_hud_frames (
     blue_lords INTEGER CHECK (blue_lords >= 0 OR blue_lords IS NULL),
     red_lords INTEGER CHECK (red_lords >= 0 OR red_lords IS NULL),
     lords_confidence REAL CHECK (lords_confidence BETWEEN 0.0 AND 1.0 OR lords_confidence IS NULL),
-    PRIMARY KEY (match_id, frame_idx)
+    PRIMARY KEY (match_id, frame_idx),
+    CHECK (is_valid = 0 OR scene IN ('IN_GAME', 'SCOREBOARD')),
+    CHECK (is_valid = 1 OR (
+        game_clock_s IS NULL AND blue_kills IS NULL AND red_kills IS NULL
+        AND blue_gold IS NULL AND red_gold IS NULL
+        AND blue_turrets IS NULL AND red_turrets IS NULL
+        AND blue_turtles IS NULL AND red_turtles IS NULL
+        AND blue_lords IS NULL AND red_lords IS NULL
+    )),
+    CHECK (game_clock_s IS NULL OR clock_confidence IS NOT NULL),
+    CHECK ((blue_kills IS NULL AND red_kills IS NULL) OR kills_confidence IS NOT NULL),
+    CHECK ((blue_gold IS NULL AND red_gold IS NULL) OR gold_confidence IS NOT NULL),
+    CHECK ((blue_turrets IS NULL AND red_turrets IS NULL) OR turrets_confidence IS NOT NULL),
+    CHECK ((blue_turtles IS NULL AND red_turtles IS NULL) OR turtles_confidence IS NOT NULL),
+    CHECK ((blue_lords IS NULL AND red_lords IS NULL) OR lords_confidence IS NOT NULL)
 );
 
 CREATE TABLE IF NOT EXISTS vod_events (
@@ -150,7 +173,9 @@ CREATE TABLE IF NOT EXISTS vod_events (
     actor_hero TEXT,
     target_hero TEXT,
     confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
-    payload_json TEXT
+    dedup_key TEXT,
+    payload_json TEXT,
+    UNIQUE (match_id, dedup_key)
 );
 
 CREATE TABLE IF NOT EXISTS vod_item_purchases (
@@ -168,7 +193,9 @@ CREATE TABLE IF NOT EXISTS vod_item_purchases (
     game_clock_s REAL CHECK (game_clock_s >= 0 OR game_clock_s IS NULL),
     vod_time_s REAL NOT NULL CHECK (vod_time_s >= 0),
     team_gold INTEGER CHECK (team_gold >= 0 OR team_gold IS NULL),
-    confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL)
+    confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
+    dedup_key TEXT,
+    UNIQUE (match_id, dedup_key)
 );
 
 CREATE TABLE IF NOT EXISTS vod_spell_events (
@@ -177,15 +204,22 @@ CREATE TABLE IF NOT EXISTS vod_spell_events (
     side TEXT NOT NULL CHECK (side IN ('blue', 'red')),
     slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 4),
     hero TEXT,
-    spell_name TEXT NOT NULL,
+    spell_name TEXT,
     event_type TEXT NOT NULL CHECK (event_type IN ('SPELL_USED', 'SPELL_READY', 'ULT_USED')),
     vod_time_s REAL NOT NULL CHECK (vod_time_s >= 0),
     game_clock_s REAL CHECK (game_clock_s >= 0 OR game_clock_s IS NULL),
     t_cast_s REAL CHECK (t_cast_s >= 0 OR t_cast_s IS NULL),
+    t_cast_min_s REAL CHECK (t_cast_min_s >= 0 OR t_cast_min_s IS NULL),
+    t_cast_max_s REAL CHECK (t_cast_max_s >= 0 OR t_cast_max_s IS NULL),
     observed_cd_s REAL CHECK (observed_cd_s >= 0 OR observed_cd_s IS NULL),
     estimated_ready_s REAL CHECK (estimated_ready_s >= 0 OR estimated_ready_s IS NULL),
     cooldown_source TEXT CHECK (cooldown_source IN ({_sql_in(COOLDOWN_SOURCES)}) OR cooldown_source IS NULL),
-    confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL)
+    confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
+    CHECK (
+        (event_type = 'ULT_USED' AND spell_name IS NULL)
+        OR (event_type != 'ULT_USED' AND spell_name IN ({_sql_in(CANONICAL_SPELL_NAMES)}))
+    ),
+    CHECK (t_cast_min_s IS NULL OR t_cast_max_s IS NULL OR t_cast_min_s <= t_cast_max_s)
 );
 
 CREATE TABLE IF NOT EXISTS vod_player_postgame (
@@ -220,11 +254,16 @@ CREATE TABLE IF NOT EXISTS vod_minimap_tracks (
     x REAL CHECK (x BETWEEN 0.0 AND 1.0 OR x IS NULL),
     y REAL CHECK (y BETWEEN 0.0 AND 1.0 OR y IS NULL),
     visibility TEXT NOT NULL CHECK (visibility IN ({_sql_in(VISIBILITY_STATES)})),
+    last_seen_clock_s REAL CHECK (last_seen_clock_s >= 0 OR last_seen_clock_s IS NULL),
     confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
-    PRIMARY KEY (match_id, frame_idx, side, slot)
+    PRIMARY KEY (match_id, frame_idx, side, slot),
+    CHECK (visibility != 'visible' OR (x IS NOT NULL AND y IS NOT NULL AND confidence IS NOT NULL)),
+    CHECK (visibility != 'fog_last_seen' OR last_seen_clock_s IS NOT NULL),
+    CHECK (visibility NOT IN ('dead', 'occluded', 'unknown') OR (x IS NULL AND y IS NULL))
 );
 
 CREATE INDEX IF NOT EXISTS idx_vod_matches_fp_picks ON vod_matches(fp_picks);
+CREATE INDEX IF NOT EXISTS idx_vod_matches_fp_unordered ON vod_matches(fp_unordered);
 CREATE INDEX IF NOT EXISTS idx_vod_matches_game_key ON vod_matches(draftpicks_game_key);
 CREATE INDEX IF NOT EXISTS idx_vod_events_match_type ON vod_events(match_id, event_type, game_clock_s);
 CREATE INDEX IF NOT EXISTS idx_vod_items_match_hero ON vod_item_purchases(match_id, hero, game_clock_s);
@@ -247,8 +286,33 @@ def open_db(path: Path | str) -> sqlite3.Connection:
     return conn
 
 
+@dataclass(frozen=True)
+class DraftFingerprints:
+    fp_picks: Optional[str]
+    fp_full: Optional[str]
+    fp_unordered: Optional[str]
+
+
 def _canonical_key(name: str) -> str:
     return " ".join(name.strip().lower().split())
+
+
+def _resolve_list(
+    heroes: Sequence[Optional[str]],
+    resolve_fn: Optional[Callable[[Optional[str]], Optional[str]]],
+    valid_set: Optional[Set[str]],
+) -> Optional[list[str]]:
+    out: list[str] = []
+    for raw in heroes:
+        if not raw or not raw.strip():
+            return None
+        name = resolve_fn(raw) if resolve_fn is not None else raw.strip()
+        if name is None:
+            return None
+        if valid_set is not None and name not in valid_set:
+            return None
+        out.append(_canonical_key(name))
+    return out
 
 
 def draft_fingerprints(
@@ -256,33 +320,57 @@ def draft_fingerprints(
     red_picks: Sequence[Optional[str]],
     blue_bans: Sequence[Optional[str]] = (),
     red_bans: Sequence[Optional[str]] = (),
-) -> Tuple[Optional[str], Optional[str]]:
+    *,
+    resolver=None,
+    valid_heroes: Optional[Iterable[str]] = None,
+) -> DraftFingerprints:
     """
-    Order-agnostic SHA-256 draft fingerprints for joining VODs to DraftPicks mlbb.db.
+    Compute canonical SHA-256 draft fingerprints for joining VODs to DraftPicks mlbb.db.
 
-    Returns `(fp_picks, fp_full)`. Either fingerprint is `None` when any required
-    slot is unresolved (`None` or empty), per ADR-0007.
+    Returns `DraftFingerprints(fp_picks, fp_full, fp_unordered)`:
+    - `fp_picks`: side-aware (`blue|red`), order-agnostic within each side.
+    - `fp_unordered`: side-agnostic (`min(blue,red)|max(blue,red)`) for joining the
+      `27,432` mlbb.db games where `side_known = 0`.
+    - `fp_full`: side-aware picks + bans.
+    Rejects incomplete slots, unknown heroes (when `resolver`/`valid_heroes` supplied),
+    and duplicate/cross-side heroes, returning `None` per ADR-0007.
     """
+    resolve_fn = resolver.resolve if resolver is not None else None
+    valid_set = set(valid_heroes) if valid_heroes is not None else None
+
     if len(blue_picks) != 5 or len(red_picks) != 5:
-        return (None, None)
-    if any(not h or not h.strip() for h in blue_picks) or any(not h or not h.strip() for h in red_picks):
-        return (None, None)
+        return DraftFingerprints(None, None, None)
 
-    b_picks = sorted(_canonical_key(h) for h in blue_picks if h)
-    r_picks = sorted(_canonical_key(h) for h in red_picks if h)
-    picks_payload = ",".join(b_picks) + "|" + ",".join(r_picks)
+    b_picks = _resolve_list(blue_picks, resolve_fn, valid_set)
+    r_picks = _resolve_list(red_picks, resolve_fn, valid_set)
+    if b_picks is None or r_picks is None:
+        return DraftFingerprints(None, None, None)
+
+    # A legal tournament draft has 10 distinct picks across both teams.
+    all_picks = set(b_picks) | set(r_picks)
+    if len(set(b_picks)) != 5 or len(set(r_picks)) != 5 or len(all_picks) != 10:
+        return DraftFingerprints(None, None, None)
+
+    b_str = ",".join(sorted(b_picks))
+    r_str = ",".join(sorted(r_picks))
+    picks_payload = f"{b_str}|{r_str}"
     fp_picks = hashlib.sha256(picks_payload.encode("utf-8")).hexdigest()
 
-    if (
-        not blue_bans
-        or not red_bans
-        or any(not h or not h.strip() for h in blue_bans)
-        or any(not h or not h.strip() for h in red_bans)
-    ):
-        return (fp_picks, None)
+    lo, hi = (b_str, r_str) if b_str <= r_str else (r_str, b_str)
+    fp_unordered = hashlib.sha256(f"{lo}|{hi}".encode("utf-8")).hexdigest()
 
-    b_bans = sorted(_canonical_key(h) for h in blue_bans if h)
-    r_bans = sorted(_canonical_key(h) for h in red_bans if h)
-    full_payload = picks_payload + "||" + ",".join(b_bans) + "|" + ",".join(r_bans)
+    if not blue_bans or not red_bans:
+        return DraftFingerprints(fp_picks, None, fp_unordered)
+
+    b_bans = _resolve_list(blue_bans, resolve_fn, valid_set)
+    r_bans = _resolve_list(red_bans, resolve_fn, valid_set)
+    if b_bans is None or r_bans is None:
+        return DraftFingerprints(fp_picks, None, fp_unordered)
+
+    all_bans = set(b_bans) | set(r_bans)
+    if len(all_bans) != len(b_bans) + len(r_bans) or (all_bans & all_picks):
+        return DraftFingerprints(fp_picks, None, fp_unordered)
+
+    full_payload = f"{picks_payload}||{','.join(sorted(b_bans))}|{','.join(sorted(r_bans))}"
     fp_full = hashlib.sha256(full_payload.encode("utf-8")).hexdigest()
-    return (fp_picks, fp_full)
+    return DraftFingerprints(fp_picks, fp_full, fp_unordered)

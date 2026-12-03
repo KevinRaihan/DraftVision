@@ -213,6 +213,7 @@ class DraftResult:
     red_bans: List[Optional[str]]
     fp_picks: Optional[str]
     fp_full: Optional[str]
+    fp_unordered: Optional[str] = None
 
     def as_dict(self) -> Dict:
         return {
@@ -224,6 +225,7 @@ class DraftResult:
             "red_bans": list(self.red_bans),
             "fp_picks": self.fp_picks,
             "fp_full": self.fp_full,
+            "fp_unordered": self.fp_unordered,
         }
 
 
@@ -371,11 +373,12 @@ def parse_draft_frame(
                 m_hero, _ = matcher.match(b_crop, min_score=0.52, min_margin=0.03)
                 bans_by_side[side][idx] = m_hero
 
-    fp_picks, fp_full = draft_fingerprints(
+    fps = draft_fingerprints(
         [s.hero for s in picks_by_side["blue"]],
         [s.hero for s in picks_by_side["red"]],
         bans_by_side["blue"],
         bans_by_side["red"],
+        resolver=resolver,
     )
 
     return DraftResult(
@@ -385,8 +388,9 @@ def parse_draft_frame(
         red_picks=picks_by_side["red"],
         blue_bans=bans_by_side["blue"],
         red_bans=bans_by_side["red"],
-        fp_picks=fp_picks,
-        fp_full=fp_full,
+        fp_picks=fps.fp_picks,
+        fp_full=fps.fp_full,
+        fp_unordered=fps.fp_unordered,
     )
 
 
@@ -402,15 +406,25 @@ def save_draft_to_db(
     """Persist Draft OCR output into `vod_matches`, `vod_players`, and `vod_events`."""
     conn.execute(
         """
-        INSERT INTO vod_matches (match_id, source_url, profile_name, blue_team, red_team, fp_picks, fp_full)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO vod_matches (match_id, source_url, profile_name, blue_team, red_team, fp_picks, fp_full, fp_unordered)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(match_id) DO UPDATE SET
             blue_team=excluded.blue_team,
             red_team=excluded.red_team,
             fp_picks=excluded.fp_picks,
-            fp_full=excluded.fp_full
+            fp_full=excluded.fp_full,
+            fp_unordered=excluded.fp_unordered
         """,
-        (match_id, source_url, profile_name, draft.blue_team, draft.red_team, draft.fp_picks, draft.fp_full),
+        (
+            match_id,
+            source_url,
+            profile_name,
+            draft.blue_team,
+            draft.red_team,
+            draft.fp_picks,
+            draft.fp_full,
+            draft.fp_unordered,
+        ),
     )
 
     for slot in (*draft.blue_picks, *draft.red_picks):
