@@ -11,8 +11,11 @@ from typing import List, Optional
 
 import cv2
 
+from draftvision.bridge import export_to_draftpicks_db
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
+from draftvision.eval import evaluate_match_from_file
+from draftvision.qa import render_qa_video
 from draftvision.detectors.items import (
     ItemCatalogIndex,
     ItemTemplateMatcher,
@@ -163,6 +166,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_mm.add_argument("--duration", type=float, default=20.0, help="Window duration in seconds")
     p_mm.add_argument("--db", default=None, help="Optional SQLite DB path to persist minimap tracks and turret events")
     p_mm.add_argument("--match-id", default=None, help="Match ID when persisting to --db")
+
+    p_qa = sub.add_parser("qa-render", help="Render an annotated QA debug MP4 with live HUD, minimap, and event overlays")
+    p_qa.add_argument("--vod", required=True, help="Local MP4 path or YouTube VOD URL")
+    p_qa.add_argument("--profile", required=True, help="YAML layout profile path")
+    p_qa.add_argument("--out", required=True, help="Output MP4 file path")
+    p_qa.add_argument("--db", default=None, help="Optional DraftVision SQLite DB to overlay persisted telemetry")
+    p_qa.add_argument("--match-id", default=None, help="Match ID inside --db")
+    p_qa.add_argument("--fps", type=float, default=2.0, help="Output frame rate in Hz")
+    p_qa.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
+    p_qa.add_argument("--duration", type=float, default=10.0, help="Window duration in seconds")
+
+    p_ev = sub.add_parser("eval", help="Evaluate persisted DraftVision match telemetry against a ground-truth JSON manifest")
+    p_ev.add_argument("--db", required=True, help="DraftVision SQLite DB path")
+    p_ev.add_argument("--match-id", required=True, help="Match ID to evaluate")
+    p_ev.add_argument("--gt", required=True, help="Ground-truth JSON manifest path")
+    p_ev.add_argument("--tolerance", type=float, default=4.0, help="Event timestamp match tolerance in seconds")
+
+    p_br = sub.add_parser("export-draftpicks", help="Export VOD telemetry into isolated vod_* tables on DraftPicks mlbb.db")
+    p_br.add_argument("--src-db", required=True, help="Source DraftVision SQLite DB path")
+    p_br.add_argument("--dst-db", required=True, help="Target DraftPicks mlbb.db path")
+    p_br.add_argument("--match-id", required=True, help="Match ID to export")
+    p_br.add_argument("--tournament", default=None, help="Optional tournament filter hint for faster fingerprint join")
     return parser
 
 
@@ -509,6 +534,54 @@ def main(argv: Optional[List[str]] = None) -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if args.command == "qa-render":
+        profile = load_profile(args.profile)
+        conn = open_db(args.db) if args.db else None
+        try:
+            summary = render_qa_video(
+                args.vod,
+                profile,
+                args.out,
+                conn=conn,
+                match_id=args.match_id,
+                fps=args.fps,
+                start_s=args.start,
+                duration_s=args.duration,
+            )
+        finally:
+            if conn is not None:
+                conn.close()
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    if args.command == "eval":
+        conn = open_db(args.db)
+        try:
+            report = evaluate_match_from_file(
+                conn,
+                args.match_id,
+                args.gt,
+                event_time_tolerance_s=args.tolerance,
+            )
+        finally:
+            conn.close()
+        print(json.dumps(report.as_dict(), indent=2))
+        return 0
+
+    if args.command == "export-draftpicks":
+        src_conn = open_db(args.src_db)
+        try:
+            summary = export_to_draftpicks_db(
+                src_conn,
+                args.dst_db,
+                args.match_id,
+                tournament_hint=args.tournament,
+            )
+        finally:
+            src_conn.close()
+        print(json.dumps(summary.as_dict(), indent=2))
         return 0
 
     return 2
