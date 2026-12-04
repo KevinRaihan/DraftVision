@@ -130,3 +130,67 @@ def test_real_gf_clip_invented_turret_is_scored(tmp_path):
     assert r.overall_precision == 1.0 and r.overall_recall == 1.0
     assert r.hud_snapshots_read == 6 and r.hud_snapshots_total == 6
     assert r.hud_kills_exact_rate == 1.0
+
+
+def test_t0145_wide_window_rejected_and_bounded_window_counted_apart_with_width_error():
+    """T-0145 (evalwin): 0-1200s vague windows score 0.0/0.0/None; bounded windows count in windowed_tp with width error."""
+    gt = {
+        "covered_event_types": ["TURRET_DESTROYED"],
+        "events": [{"event_type": "TURRET_DESTROYED", "side": "red", "game_clock_s": t} for t in (200, 400, 700, 1100)],
+    }
+    # 1. Exact evalwin.py scenario: 4 turrets stored as "somewhere in 0-1200 s" -> MUST NOT count as found!
+    conn = _fresh()
+    save_events_to_db(
+        conn,
+        "m",
+        [
+            VodEvent(
+                "TURRET_DESTROYED",
+                None,
+                1200.0,
+                side="red",
+                confidence=0.9,
+                dedup_key=f"t:{i}",
+                payload={"count": i, "clock_min_s": 0.0, "clock_max_s": 1200.0, "uncertain_window": True},
+            )
+            for i in range(1, 5)
+        ],
+    )
+    r_wide = _report(conn, gt)
+    assert r_wide.overall_precision == 0.0
+    assert r_wide.overall_recall == 0.0
+    assert r_wide.event_metrics["TURRET_DESTROYED"].mean_time_err_s is None
+    assert r_wide.overall_timed_tp == 0 and r_wide.overall_windowed_tp == 0
+    conn.close()
+
+    # 2. Mix of 1 exact timed match (err=1.0s) and 1 bounded 20s cutaway window -> counted apart, error reflects width!
+    conn2 = _fresh()
+    save_events_to_db(
+        conn2,
+        "m",
+        [
+            VodEvent("TURRET_DESTROYED", 201.0, 201.0, side="red", confidence=0.95, dedup_key="t:1", payload={"count": 1}),
+            VodEvent(
+                "TURRET_DESTROYED",
+                None,
+                410.0,
+                side="red",
+                confidence=0.90,
+                dedup_key="t:2",
+                payload={"count": 2, "clock_min_s": 390.0, "clock_max_s": 410.0, "uncertain_window": True},
+            ),
+        ],
+    )
+    gt2 = {
+        "covered_event_types": ["TURRET_DESTROYED"],
+        "events": [
+            {"event_type": "TURRET_DESTROYED", "side": "red", "game_clock_s": 200.0},
+            {"event_type": "TURRET_DESTROYED", "side": "red", "game_clock_s": 400.0},
+        ],
+    }
+    r_mix = _report(conn2, gt2)
+    em = r_mix.event_metrics["TURRET_DESTROYED"]
+    assert em.timed_tp == 1 and em.windowed_tp == 1 and em.tp == 2
+    assert r_mix.overall_timed_tp == 1 and r_mix.overall_windowed_tp == 1
+    assert em.mean_time_err_s == 10.5  # mean(1.0s timed err, 20.0s window width), never 0.5!
+    conn2.close()

@@ -21,6 +21,8 @@ class EventMetrics:
     recall: Optional[float]
     f1: Optional[float]
     mean_time_err_s: Optional[float]
+    timed_tp: int = 0
+    windowed_tp: int = 0
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,8 @@ class EvalReport:
     overall_precision: Optional[float]
     overall_recall: Optional[float]
     overall_f1: Optional[float]
+    overall_timed_tp: int = 0
+    overall_windowed_tp: int = 0
 
     def as_dict(self) -> Dict[str, object]:
         return {
@@ -52,6 +56,8 @@ class EvalReport:
             "overall_precision": self.overall_precision,
             "overall_recall": self.overall_recall,
             "overall_f1": self.overall_f1,
+            "overall_timed_tp": self.overall_timed_tp,
+            "overall_windowed_tp": self.overall_windowed_tp,
         }
 
 
@@ -67,15 +73,25 @@ def _prf(tp: int, fp: int, fn: int) -> Tuple[Optional[float], Optional[float], O
     return (prec, rec, f1)
 
 
-def _match_events_1to1(
+def _match_events_1to1_detailed(
     gt_items: Sequence[Dict],
     pred_items: Sequence[Dict],
     *,
     time_tolerance_s: float = 4.0,
-) -> Tuple[int, int, int, Optional[float]]:
-    """Greedy closest-in-time 1-to-1 event matcher requiring matching side/label/slot/hero."""
+    max_window_width_s: float = 60.0,
+) -> Tuple[int, int, int, int, int, Optional[float]]:
+    """Greedy closest-in-time 1-to-1 matcher separating timed and bounded-window matches (T-0145).
+
+    Returns `(tp, timed_tp, windowed_tp, fp, fn, mean_err)`:
+    - Timed matches count when `|pred_t - gt_t| <= time_tolerance_s`, contributing `|pred_t - gt_t|` to error.
+    - Windowed matches (`game_clock_s is None` with `[clock_min_s, clock_max_s]`) count ONLY when
+      `0 <= width <= max_window_width_s` and truth lies inside `[clock_min_s - 1, clock_max_s + 1]`,
+      counted separately in `windowed_tp` with `width` as their time uncertainty (never 0.0).
+    """
     used_pred: set[int] = set()
     errs: List[float] = []
+    timed_tp = 0
+    windowed_tp = 0
 
     for g in gt_items:
         g_t = g.get("game_clock_s")
@@ -85,6 +101,7 @@ def _match_events_1to1(
         g_hero = g.get("hero")
         best_idx: Optional[int] = None
         best_err = float("inf")
+        best_is_window = False
         for idx, p in enumerate(pred_items):
             if idx in used_pred:
                 continue
@@ -99,26 +116,59 @@ def _match_events_1to1(
             p_t = p.get("game_clock_s")
             if g_t is not None and p_t is not None:
                 err = abs(float(p_t) - float(g_t))
-                if err <= time_tolerance_s and err < best_err:
+                if err <= time_tolerance_s and (best_is_window or err < best_err):
                     best_err = err
                     best_idx = idx
-            elif g_t is not None and p_t is None and p.get("clock_min_s") is not None:
-                # Event timed only as an unread window matches truth inside that window (T-0128 follow-up).
-                if float(p["clock_min_s"]) - 1.0 <= g_t <= float(p["clock_max_s"]) + 1.0:
-                    best_err = 0.0
-                    best_idx = idx
+                    best_is_window = False
+            elif (
+                g_t is not None
+                and p_t is None
+                and p.get("clock_min_s") is not None
+                and p.get("clock_max_s") is not None
+            ):
+                lo = float(p["clock_min_s"])
+                hi = float(p["clock_max_s"])
+                width = hi - lo
+                if 0.0 <= width <= max_window_width_s and (lo - 1.0) <= float(g_t) <= (hi + 1.0):
+                    # Prefer exact timed matches over windowed matches; among windows prefer tightest width.
+                    if best_idx is None or (best_is_window and width < best_err):
+                        best_err = width
+                        best_idx = idx
+                        best_is_window = True
             elif g_t is None and p_t is None:
                 best_err = 0.0
                 best_idx = idx
+                best_is_window = False
                 break
         if best_idx is not None:
             used_pred.add(best_idx)
             errs.append(best_err)
+            if best_is_window:
+                windowed_tp += 1
+            else:
+                timed_tp += 1
 
-    tp = len(errs)
+    tp = timed_tp + windowed_tp
     fp = len(pred_items) - tp
     fn = len(gt_items) - tp
     mean_err = round(sum(errs) / len(errs), 3) if errs else None
+    return (tp, timed_tp, windowed_tp, fp, fn, mean_err)
+
+
+def _match_events_1to1(
+    gt_items: Sequence[Dict],
+    pred_items: Sequence[Dict],
+    *,
+    time_tolerance_s: float = 4.0,
+    max_window_width_s: float = 60.0,
+) -> Tuple[int, int, int, Optional[float]]:
+    """Greedy closest-in-time 1-to-1 event matcher requiring matching side/label/slot/hero."""
+    tp, _, _, fp, fn, mean_err = _match_events_1to1_detailed(
+        gt_items,
+        pred_items,
+        time_tolerance_s=time_tolerance_s,
+        max_window_width_s=max_window_width_s,
+    )
     return (tp, fp, fn, mean_err)
 
 
@@ -129,6 +179,7 @@ def evaluate_match_against_gt(
     *,
     hud_clock_tolerance_s: float = 2.0,
     event_time_tolerance_s: float = 4.0,
+    max_window_width_s: float = 60.0,
 ) -> EvalReport:
     """Evaluate persisted DraftVision tables for `match_id` against a ground-truth manifest."""
     # 1. Draft picks accuracy
@@ -272,11 +323,16 @@ def evaluate_match_against_gt(
     covered = set(covered_arg) if covered_arg is not None else seen_types
     all_types = sorted((seen_types & covered) | set(gt_by_type.keys()) | covered)
     metrics: Dict[str, EventMetrics] = {}
-    tot_tp = tot_fp = tot_fn = 0
+    tot_tp = tot_timed = tot_windowed = tot_fp = tot_fn = 0
     for ev_type in all_types:
         g_list = gt_by_type.get(ev_type, [])
         p_list = pred_by_type.get(ev_type, [])
-        tp, fp, fn, mean_err = _match_events_1to1(g_list, p_list, time_tolerance_s=event_time_tolerance_s)
+        tp, timed_tp, windowed_tp, fp, fn, mean_err = _match_events_1to1_detailed(
+            g_list,
+            p_list,
+            time_tolerance_s=event_time_tolerance_s,
+            max_window_width_s=max_window_width_s,
+        )
         prec, rec, f1 = _prf(tp, fp, fn)
         metrics[ev_type] = EventMetrics(
             event_type=ev_type,
@@ -289,8 +345,12 @@ def evaluate_match_against_gt(
             recall=rec,
             f1=f1,
             mean_time_err_s=mean_err,
+            timed_tp=timed_tp,
+            windowed_tp=windowed_tp,
         )
         tot_tp += tp
+        tot_timed += timed_tp
+        tot_windowed += windowed_tp
         tot_fp += fp
         tot_fn += fn
 
@@ -308,6 +368,8 @@ def evaluate_match_against_gt(
         overall_precision=o_prec,
         overall_recall=o_rec,
         overall_f1=o_f1,
+        overall_timed_tp=tot_timed,
+        overall_windowed_tp=tot_windowed,
     )
 
 
@@ -317,6 +379,13 @@ def evaluate_match_from_file(
     gt_path: Path | str,
     *,
     event_time_tolerance_s: float = 4.0,
+    max_window_width_s: float = 60.0,
 ) -> EvalReport:
     gt = json.loads(Path(gt_path).read_text(encoding="utf-8"))
-    return evaluate_match_against_gt(conn, match_id, gt, event_time_tolerance_s=event_time_tolerance_s)
+    return evaluate_match_against_gt(
+        conn,
+        match_id,
+        gt,
+        event_time_tolerance_s=event_time_tolerance_s,
+        max_window_width_s=max_window_width_s,
+    )
