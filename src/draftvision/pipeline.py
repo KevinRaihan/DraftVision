@@ -99,6 +99,7 @@ class MatchAnalysisSummary:
     qa_out: Optional[str]
     elapsed_s: float
     unresolved_cooldowns: int = 0
+    unresolved_toasts: int = 0
     error: Optional[str] = None
 
     def as_dict(self) -> Dict:
@@ -600,7 +601,8 @@ def analyze_match(
             if all_spell_events:
                 save_spell_events_to_db(conn, match_id, all_spell_events)
             if all_item_events:
-                save_item_purchases_to_db(conn, match_id, all_item_events)
+                span_hi = start_s + duration_s if duration_s is not None else float("inf")
+                save_item_purchases_to_db(conn, match_id, all_item_events, vod_span=(start_s, span_hi))
             if all_minimap_tracks:
                 save_minimap_tracks_to_db(conn, match_id, all_minimap_tracks)
             if all_turret_events:
@@ -747,5 +749,6 @@ def analyze_match(
         qa_out=qa_written,
         elapsed_s=round(time.perf_counter() - t0, 2),
         unresolved_cooldowns=spell_tracker.count_unresolved_cooldowns() if spell_tracker is not None else 0,
+        unresolved_toasts=item_detector.unresolved_toast_count if item_detector is not None else 0,
         error=None,
     )

@@ -570,7 +570,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
             if slot_map.resolved_count() > 0:
                 slot_map.save_to_db(conn, args.match_id)
-            save_item_purchases_to_db(conn, args.match_id, all_events)
+            span_hi = args.start + args.duration if args.duration is not None else float("inf")
+            save_item_purchases_to_db(conn, args.match_id, all_events, vod_span=(args.start, span_hi))
             conn.close()
 
         print(
@@ -579,6 +580,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "profile": profile.name,
                     "frames": frame_count,
                     "valid_frames": valid_frames,
+                    "unresolved_toasts": detector.unresolved_toast_count,
                     "events": [e.as_dict() for e in all_events],
                     "error": None if valid_frames > 0 else "No valid gameplay frames detected (check layout profile)",
                 },

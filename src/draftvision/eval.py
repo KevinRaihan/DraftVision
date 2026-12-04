@@ -231,7 +231,12 @@ def evaluate_match_against_gt(
         "FROM vod_item_purchases WHERE match_id = ?",
         (match_id,),
     ):
-        ev_type = {"bought": "ITEM_BOUGHT", "upgraded": "ITEM_UPGRADED", "sold": "ITEM_SOLD"}[r["action"]]
+        ev_type = {
+            "bought": "ITEM_BOUGHT",
+            "upgraded": "ITEM_UPGRADED",
+            "sold": "ITEM_SOLD",
+            "unknown": "ITEM_SEEN",
+        }[r["action"]]
         pred_by_type.setdefault(ev_type, []).append(
             {
                 "side": r["side"],

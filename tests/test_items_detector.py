@@ -149,7 +149,12 @@ def test_real_broadcast_item_toasts_zero_fp_across_live_mpl_and_m6_frames():
     det_mpl = MatchItemToastDetector(mpl_prof, matcher)
     evs_1 = det_mpl.scan_frame(cv2.imread(str(MPL_GF_10200)), scene="IN_GAME", is_valid=True, vod_time_s=10200.0, game_clock_s=80.0)
     evs_2 = det_mpl.scan_frame(cv2.imread(str(MPL_GF_10400)), scene="IN_GAME", is_valid=True, vod_time_s=10400.0, game_clock_s=280.0)
-    assert [(e.side, e.slot, e.item_name) for e in evs_1] == [("blue", 2, "Warrior Boots")]
+    # blue4 Magic Boots is an enlarged pop-up the audit labelled in r7-items/detect.py;
+    # the zoomed search now finds it (T-0126), so it joins the Warrior Boots toast.
+    assert [(e.side, e.slot, e.item_name) for e in evs_1] == [
+        ("blue", 2, "Warrior Boots"),
+        ("blue", 4, "Magic Boots"),
+    ]
     assert [(e.side, e.slot, e.item_name) for e in evs_2] == [("red", 1, "Flame Hunter's Magic Boots")]
 
     det_m6 = MatchItemToastDetector(m6_prof, matcher)
