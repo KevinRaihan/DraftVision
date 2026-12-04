@@ -149,3 +149,88 @@ def test_same_key_later_run_keeps_earlier_clock_and_best_confidence():
     rows = [tuple(r) for r in conn.execute("SELECT game_clock_s, confidence FROM vod_item_purchases WHERE match_id='m'").fetchall()]
     assert rows == [(302.0, 0.9)]
     conn.close()
+
+
+def test_t0146_empty_item_rerun_clears_stale_rows_in_window(tmp_path, monkeypatch):
+    """analyze_match with 0 detected items must still clear stale item rows inside its vod_span (T-0146)."""
+    import json
+    import cv2
+    import numpy as np
+    from draftvision import pipeline
+    from draftvision.scene import SceneObservation
+    from draftvision.schema import open_db
+    from draftvision.video import Frame
+
+    repo_root = Path(__file__).resolve().parents[1]
+    profile_path = repo_root / "profiles" / "m6_world.yaml"
+    cat_path = tmp_path / "catalog.json"
+    cat_path.write_text(
+        json.dumps(
+            {
+                "heroes": [],
+                "items": [{"equip_id": 3207, "name": "Immortality", "tier": 3, "recipe": []}],
+            }
+        )
+    )
+    items_dir = tmp_path / "items"
+    items_dir.mkdir()
+    cv2.imwrite(str(items_dir / "3207.png"), np.full((32, 32, 3), 128, dtype=np.uint8))
+
+    db_path = tmp_path / "rerun_items.db"
+    conn = open_db(db_path)
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m', 'm6_world')")
+    conn.execute(
+        "INSERT INTO vod_item_purchases (match_id, side, hud_slot, equip_id, item_name, action, source, game_clock_s, vod_time_s, confidence, dedup_key) "
+        "VALUES ('m', 'blue', 0, 3207, 'Immortality', 'bought', 'toast', 668.0, 4.0, 0.7, 'old-wrong-in-window')"
+    )
+    conn.execute(
+        "INSERT INTO vod_item_purchases (match_id, side, hud_slot, equip_id, item_name, action, source, game_clock_s, vod_time_s, confidence, dedup_key) "
+        "VALUES ('m', 'blue', 0, 3207, 'Immortality', 'bought', 'toast', 690.0, 20.0, 0.9, 'keep-outside-window')"
+    )
+    conn.commit()
+    conn.close()
+
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    fake_frames = [
+        Frame(index=i, vod_time_s=float(i), image_bgr=blank)
+        for i in range(4)
+    ]
+
+    monkeypatch.setattr(pipeline, "stream_frames", lambda *a, **kw: iter(fake_frames))
+    monkeypatch.setattr(
+        pipeline,
+        "observe_frame",
+        lambda *a, frame_idx, vod_time_s, **kw: SceneObservation(
+            frame_idx=frame_idx,
+            vod_time_s=vod_time_s,
+            clock_s=660.0 + vod_time_s,
+            clock_confidence=0.95,
+            has_minimap=True,
+        ),
+    )
+    pipeline.analyze_match(
+        vod="synthetic.mp4",
+        profile_path=str(profile_path),
+        db_path=str(db_path),
+        match_id="m",
+        fps=1.0,
+        start_s=0.0,
+        duration_s=8.0,
+        catalog_path=cat_path,
+        items_dir=items_dir,
+        enable_spells=False,
+        enable_items=True,
+        enable_minimap=False,
+        enable_draft=False,
+        enable_postgame=False,
+    )
+
+    check = open_db(db_path)
+    keys = [
+        r[0]
+        for r in check.execute(
+            "SELECT dedup_key FROM vod_item_purchases WHERE match_id = 'm' ORDER BY vod_time_s"
+        ).fetchall()
+    ]
+    check.close()
+    assert keys == ["keep-outside-window"]

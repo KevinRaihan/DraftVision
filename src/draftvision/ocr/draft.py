@@ -775,10 +775,10 @@ def aggregate_draft_sequence(
 
         for slot in (*dr.blue_picks, *dr.red_picks):
             key = (slot.side, slot.slot)
-            if slot.ign is not None:
-                reads = ign_reads.setdefault(key, [])
-                if all(_ign_sim(slot.ign, r[0]) < 0.9 for r in reads):
-                    reads.append((slot.ign.strip(), float(slot.ign_confidence or 0.0)))
+            if slot.ign is not None and slot.ign.strip():
+                ign_reads.setdefault(key, []).append(
+                    (slot.ign.strip(), float(slot.ign_confidence or 0.0))
+                )
             if slot.hero is not None:
                 cur_h, cur_hc, cur_mk, cur_ts = hero_best.get(key, (None, None, None, -1.0))
                 new_hc = slot.hero_confidence or 0.0
@@ -823,8 +823,8 @@ def aggregate_draft_sequence(
                     if t < max_ts:
                         hero_best.pop((side, idx), None)
 
-    # One canonical spelling per player: cluster lookalike reads and keep the variant
-    # with the highest total confidence, so draft, lineup and results agree (T-0136 gap).
+    # One canonical spelling per player: keep every read across frames, cluster
+    # lookalike spellings, and pick the most frequent cluster and spelling (T-0146).
     for key, reads in ign_reads.items():
         if not reads:
             continue
@@ -837,7 +837,10 @@ def aggregate_draft_sequence(
         candidates = full if full else reads
         clusters: List[List[Tuple[str, float]]] = []
         for text, conf in candidates:
-            target = next((c for c in clusters if _ign_sim(text, c[0][0]) >= 0.9), None)
+            target = next(
+                (c for c in clusters if any(_ign_sim(text, m[0]) >= 0.85 for m in c)),
+                None,
+            )
             if target is None:
                 clusters.append([(text, conf)])
             else:
@@ -846,13 +849,19 @@ def aggregate_draft_sequence(
             clusters,
             key=lambda c: (
                 len(c),
-                max(x[1] for x in c),
                 sum(x[1] for x in c),
+                max(x[1] for x in c),
             ),
         )
-        canon = max(best_cluster, key=lambda x: (sum(1 for y in best_cluster if y[0] == x[0]), x[1]))
-        canon_conf = canon[1]
-        ign_best[key] = (canon[0], round(canon_conf, 4) if canon_conf else None)
+        by_spelling: Dict[str, List[float]] = {}
+        for text, conf in best_cluster:
+            by_spelling.setdefault(text, []).append(conf)
+        canon_text, canon_confs = max(
+            by_spelling.items(),
+            key=lambda kv: (len(kv[1]), sum(kv[1]), max(kv[1])),
+        )
+        canon_conf = max(canon_confs)
+        ign_best[key] = (canon_text, round(canon_conf, 4) if canon_conf else None)
 
     def _vote_team_name(reads: List[Tuple[str, float]]) -> Tuple[Optional[str], Optional[float]]:
         """Vote team names across frames, preferring clean tokens that repeat over transient logo noise (T-0144)."""

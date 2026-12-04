@@ -315,3 +315,32 @@ def test_aggregate_votes_one_canonical_ign_spelling():
     ]
     agg2 = aggregate_draft_sequence([(200.0 + i, d) for i, d in enumerate(close_variants)])
     assert agg2.blue_picks[1].ign == "Lutpiii"
+
+
+def test_t0146_ign_voting_keeps_all_reads_and_most_frequent_spelling_wins():
+    """Most frequent IGN spelling wins even when an earlier or higher-conf misread exists (T-0146)."""
+    def _dr(ign: str, conf: float) -> DraftResult:
+        return DraftResult(
+            "TLID",
+            "FNOP",
+            [DraftSlot("blue", 0, ign, None, conf, None)] + [DraftSlot("blue", i, None, None, None, None) for i in range(1, 5)],
+            [DraftSlot("red", i, None, None, None, None) for i in range(5)],
+            [None] * 5,
+            [None] * 5,
+            None,
+            None,
+        )
+
+    cases = [
+        ([("SANFORDD", 0.55)] + [("SANFORD", 0.99)] * 9, "SANFORD", 0.99),
+        ([("SKYWEE", 0.50)] + [("SKYLEE", 0.99)] * 9, "SKYLEE", 0.99),
+        ([("K1NGKONGG", 0.60)] + [("K1NGKONG", 0.99)] * 9, "K1NGKONG", 0.99),
+        ([("Widy", 0.95)] * 50 + [("WidYla", 1.0)], "Widy", 0.95),
+        ([("Sanford", 0.95)] * 50 + [("Gragas", 1.0)], "Sanford", 0.95),
+        ([("Lutpili", 1.0)] + [("Lutpiii", 0.85)] * 2, "Lutpiii", 0.85),
+    ]
+    for reads, want_ign, want_conf in cases:
+        agg = aggregate_draft_sequence([(float(i), _dr(ign, c)) for i, (ign, c) in enumerate(reads)])
+        slot0 = agg.blue_picks[0]
+        assert slot0.ign == want_ign
+        assert slot0.ign_confidence == pytest.approx(want_conf, abs=1e-4)

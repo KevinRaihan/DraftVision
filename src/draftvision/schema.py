@@ -10,8 +10,8 @@ from typing import Callable, Iterable, Optional, Sequence, Set, Tuple
 
 from draftvision.catalog.spells import CANONICAL_SPELL_NAMES
 
-SCHEMA_VERSION = "0.7.0"
-SCHEMA_USER_VERSION = 7
+SCHEMA_VERSION = "0.8.0"
+SCHEMA_USER_VERSION = 8
 
 
 class SchemaVersionError(RuntimeError):
@@ -84,6 +84,47 @@ TABLE_NAMES: Tuple[str, ...] = (
 def _sql_in(values: Iterable[str]) -> str:
     return ", ".join(f"'{v}'" for v in values)
 
+
+_VOD_EVENTS_DDL = f"""
+CREATE TABLE IF NOT EXISTS vod_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL CHECK (event_type IN ({_sql_in(EVENT_TYPES)})),
+    game_clock_s REAL CHECK (game_clock_s >= 0 OR game_clock_s IS NULL),
+    vod_time_s REAL NOT NULL CHECK (vod_time_s >= 0),
+    side TEXT CHECK (side IN ('blue', 'red') OR side IS NULL),
+    actor_slot INTEGER CHECK (actor_slot BETWEEN 0 AND 4 OR actor_slot IS NULL),
+    actor_hero TEXT,
+    target_hero TEXT,
+    confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
+    dedup_key TEXT NOT NULL CHECK (length(trim(dedup_key)) > 0),
+    payload_json TEXT,
+    UNIQUE (match_id, dedup_key)
+);
+"""
+
+_VOD_ITEM_PURCHASES_DDL = """
+CREATE TABLE IF NOT EXISTS vod_item_purchases (
+    purchase_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
+    side TEXT NOT NULL CHECK (side IN ('blue', 'red')),
+    slot INTEGER CHECK (slot BETWEEN 0 AND 4 OR slot IS NULL),
+    hud_slot INTEGER CHECK (hud_slot BETWEEN 0 AND 4 OR hud_slot IS NULL),
+    hero TEXT,
+    equip_id INTEGER NOT NULL,
+    item_name TEXT NOT NULL,
+    item_tier INTEGER CHECK (item_tier BETWEEN 1 AND 3 OR item_tier IS NULL),
+    action TEXT NOT NULL CHECK (action IN ('bought', 'upgraded', 'sold', 'unknown')),
+    source TEXT NOT NULL CHECK (source IN ('inventory_grid', 'toast', 'reconciled')),
+    replaced_equip_ids_json TEXT,
+    game_clock_s REAL CHECK (game_clock_s >= 0 OR game_clock_s IS NULL),
+    vod_time_s REAL NOT NULL CHECK (vod_time_s >= 0),
+    team_gold INTEGER CHECK (team_gold >= 0 OR team_gold IS NULL),
+    confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
+    dedup_key TEXT NOT NULL CHECK (length(trim(dedup_key)) > 0),
+    UNIQUE (match_id, dedup_key)
+);
+"""
 
 DDL = f"""
 CREATE TABLE IF NOT EXISTS vod_matches (
@@ -176,42 +217,8 @@ CREATE TABLE IF NOT EXISTS vod_hud_frames (
     CHECK ((blue_lords IS NULL AND red_lords IS NULL) OR lords_confidence IS NOT NULL)
 );
 
-CREATE TABLE IF NOT EXISTS vod_events (
-    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
-    event_type TEXT NOT NULL CHECK (event_type IN ({_sql_in(EVENT_TYPES)})),
-    game_clock_s REAL CHECK (game_clock_s >= 0 OR game_clock_s IS NULL),
-    vod_time_s REAL NOT NULL CHECK (vod_time_s >= 0),
-    side TEXT CHECK (side IN ('blue', 'red') OR side IS NULL),
-    actor_slot INTEGER CHECK (actor_slot BETWEEN 0 AND 4 OR actor_slot IS NULL),
-    actor_hero TEXT,
-    target_hero TEXT,
-    confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
-    dedup_key TEXT NOT NULL CHECK (length(trim(dedup_key)) > 0),
-    payload_json TEXT,
-    UNIQUE (match_id, dedup_key)
-);
-
-CREATE TABLE IF NOT EXISTS vod_item_purchases (
-    purchase_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
-    side TEXT NOT NULL CHECK (side IN ('blue', 'red')),
-    slot INTEGER CHECK (slot BETWEEN 0 AND 4 OR slot IS NULL),
-    hud_slot INTEGER CHECK (hud_slot BETWEEN 0 AND 4 OR hud_slot IS NULL),
-    hero TEXT,
-    equip_id INTEGER NOT NULL,
-    item_name TEXT NOT NULL,
-    item_tier INTEGER CHECK (item_tier BETWEEN 1 AND 3 OR item_tier IS NULL),
-    action TEXT NOT NULL CHECK (action IN ('bought', 'upgraded', 'sold', 'unknown')),
-    source TEXT NOT NULL CHECK (source IN ('inventory_grid', 'toast', 'reconciled')),
-    replaced_equip_ids_json TEXT,
-    game_clock_s REAL CHECK (game_clock_s >= 0 OR game_clock_s IS NULL),
-    vod_time_s REAL NOT NULL CHECK (vod_time_s >= 0),
-    team_gold INTEGER CHECK (team_gold >= 0 OR team_gold IS NULL),
-    confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
-    dedup_key TEXT NOT NULL CHECK (length(trim(dedup_key)) > 0),
-    UNIQUE (match_id, dedup_key)
-);
+{_VOD_EVENTS_DDL}
+{_VOD_ITEM_PURCHASES_DDL}
 
 CREATE TABLE IF NOT EXISTS vod_spell_events (
     spell_event_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -304,6 +311,75 @@ CREATE INDEX IF NOT EXISTS idx_vod_minimap_match_clock ON vod_minimap_tracks(mat
 """
 
 
+def _rebuild_table_preserving_rows(
+    conn: sqlite3.Connection,
+    table_name: str,
+    create_ddl: str,
+    index_ddls: Sequence[str],
+) -> None:
+    tmp_name = f"_{table_name}_v7_old"
+    cols = [row[1] for row in conn.execute(f"PRAGMA table_info({table_name})")]
+    col_list = ", ".join(cols)
+    conn.execute(f"ALTER TABLE {table_name} RENAME TO {tmp_name}")
+    conn.execute(create_ddl)
+    if cols:
+        conn.execute(f"INSERT INTO {table_name} ({col_list}) SELECT {col_list} FROM {tmp_name}")
+    conn.execute(f"DROP TABLE {tmp_name}")
+    for idx_sql in index_ddls:
+        conn.execute(idx_sql)
+
+
+def _migrate_v7_to_v8(conn: sqlite3.Connection) -> None:
+    """Upgrade a v7 (0.7.0) DraftVision database to v8 (0.8.0) in place (T-0146).
+
+    Rebuilds `vod_events` and/or `vod_item_purchases` when their v7 CHECK constraints
+    predate `'ITEM_SEEN'` and item action `'unknown'`, preserving every existing row.
+    """
+    ev_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vod_events'"
+    ).fetchone()
+    it_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vod_item_purchases'"
+    ).fetchone()
+    need_events = ev_row is not None and "'ITEM_SEEN'" not in (ev_row[0] or "")
+    need_items = it_row is not None and "'unknown'" not in (it_row[0] or "")
+
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        with conn:
+            if need_events:
+                _rebuild_table_preserving_rows(
+                    conn,
+                    "vod_events",
+                    _VOD_EVENTS_DDL,
+                    (
+                        "CREATE INDEX IF NOT EXISTS idx_vod_events_match_type "
+                        "ON vod_events(match_id, event_type, game_clock_s)",
+                    ),
+                )
+            if need_items:
+                _rebuild_table_preserving_rows(
+                    conn,
+                    "vod_item_purchases",
+                    _VOD_ITEM_PURCHASES_DDL,
+                    (
+                        "CREATE INDEX IF NOT EXISTS idx_vod_items_match_hero "
+                        "ON vod_item_purchases(match_id, hero, game_clock_s)",
+                    ),
+                )
+            conn.execute(
+                "UPDATE vod_matches SET schema_version = ? WHERE schema_version = '0.7.0'",
+                (SCHEMA_VERSION,),
+            )
+            conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+    fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if fk_errors:
+        raise SchemaVersionError(f"Foreign key check failed after v7->v8 migration: {fk_errors[:5]}")
+
+
 def open_db(path: Path | str) -> sqlite3.Connection:
     """Open an ADR-0007 DraftVision SQLite database and enforce schema version compatibility."""
     db_path = Path(path)
@@ -323,7 +399,9 @@ def open_db(path: Path | str) -> sqlite3.Connection:
     }
     user_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
 
-    if existing_tables and user_ver != SCHEMA_USER_VERSION:
+    if existing_tables and user_ver == 7 and "vod_matches" in existing_tables:
+        _migrate_v7_to_v8(conn)
+    elif existing_tables and user_ver != SCHEMA_USER_VERSION:
         conn.close()
         raise SchemaVersionError(
             f"Incompatible DraftVision database schema (user_version={user_ver}, "

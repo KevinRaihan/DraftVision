@@ -197,3 +197,95 @@ def test_open_db_refuses_legacy_schema_and_save_events_raises_on_check_error(tmp
     with pytest.raises(sqlite3.IntegrityError):
         save_events_to_db(conn, "m1", [bad_event])
     conn.close()
+
+
+def test_t0146_migrates_v7_db_from_03729fe_to_v8_preserving_rows(tmp_path):
+    """Opening a v7 (03729fe) DB upgrades schema to v8 so action='unknown' and ITEM_SEEN succeed (T-0146)."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    from draftvision.schema import DDL, SCHEMA_VERSION
+
+    # Construct an exact pre-29cbcfa v7 schema (without 'unknown' and 'ITEM_SEEN').
+    v7_ddl = (
+        DDL.replace("'ITEM_SEEN', ", "")
+        .replace(", 'ITEM_SEEN'", "")
+        .replace("'bought', 'upgraded', 'sold', 'unknown'", "'bought', 'upgraded', 'sold'")
+        .replace(f"DEFAULT '{SCHEMA_VERSION}'", "DEFAULT '0.7.0'")
+    )
+    v7_db = tmp_path / "pre_29cbcfa_v7.db"
+    raw = sqlite3.connect(str(v7_db))
+    raw.executescript(v7_ddl)
+    raw.execute("PRAGMA user_version = 7")
+    raw.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m1', 'm6_world')")
+    raw.execute(
+        "INSERT INTO vod_item_purchases (match_id, side, hud_slot, equip_id, item_name, action, source, vod_time_s, confidence, dedup_key) "
+        "VALUES ('m1', 'blue', 0, 3207, 'Immortality', 'bought', 'toast', 120.0, 0.9, 'keep:item')"
+    )
+    raw.execute(
+        "INSERT INTO vod_events (match_id, event_type, game_clock_s, vod_time_s, side, confidence, dedup_key) "
+        "VALUES ('m1', 'KILL', 60.0, 100.0, 'blue', 0.9, 'keep:kill')"
+    )
+    raw.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        raw.execute(
+            "INSERT INTO vod_item_purchases (match_id, side, hud_slot, equip_id, item_name, action, source, vod_time_s, confidence, dedup_key) "
+            "VALUES ('m1', 'blue', 0, 3207, 'Immortality', 'unknown', 'toast', 125.0, 0.9, 'pre:unknown')"
+        )
+    raw.close()
+
+    conn = open_db(v7_db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_USER_VERSION == 8
+    assert conn.execute("SELECT schema_version FROM vod_matches WHERE match_id='m1'").fetchone()[0] == SCHEMA_VERSION
+    assert conn.execute("SELECT dedup_key FROM vod_item_purchases WHERE match_id='m1'").fetchall()[0][0] == "keep:item"
+    assert conn.execute("SELECT dedup_key FROM vod_events WHERE match_id='m1'").fetchall()[0][0] == "keep:kill"
+    conn.execute(
+        "INSERT INTO vod_item_purchases (match_id, side, hud_slot, equip_id, item_name, action, source, vod_time_s, confidence, dedup_key) "
+        "VALUES ('m1', 'blue', 0, 3207, 'Immortality', 'unknown', 'toast', 125.0, 0.9, 'new:unknown')"
+    )
+    conn.execute(
+        "INSERT INTO vod_events (match_id, event_type, game_clock_s, vod_time_s, side, confidence, dedup_key) "
+        "VALUES ('m1', 'ITEM_SEEN', 65.0, 125.0, 'blue', 0.9, 'new:item_seen')"
+    )
+    conn.commit()
+    conn.close()
+
+    # Also test a DB created directly by commit 03729fe's own schema.py when git history is present.
+    repo_root = Path(__file__).resolve().parents[1]
+    has_rev = subprocess.run(
+        ["git", "-C", str(repo_root), "cat-file", "-e", "03729fe:src/draftvision/schema.py"],
+        capture_output=True,
+    ).returncode == 0
+    if has_rev:
+        old_src = tmp_path / "src_03729fe"
+        old_src.mkdir()
+        arch = subprocess.run(
+            ["git", "-C", str(repo_root), "archive", "03729fe", "src"],
+            capture_output=True,
+            check=True,
+        )
+        subprocess.run(["tar", "-x", "-C", str(old_src)], input=arch.stdout, check=True)
+        db_03729fe = tmp_path / "made_by_03729fe.db"
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import sys; sys.path.insert(0, {str(old_src / 'src')!r}); "
+                f"from draftvision.schema import open_db; "
+                f"c = open_db({str(db_03729fe)!r}); "
+                f"c.execute(\"INSERT INTO vod_matches(match_id) VALUES ('m0')\"); c.commit(); c.close()",
+            ],
+            check=True,
+        )
+        migrated = open_db(db_03729fe)
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 8
+        migrated.execute(
+            "INSERT INTO vod_item_purchases (match_id, side, hud_slot, equip_id, item_name, action, source, vod_time_s, confidence, dedup_key) "
+            "VALUES ('m0', 'blue', 0, 1, 'X', 'unknown', 'toast', 1.0, 0.9, 'k0')"
+        )
+        migrated.execute(
+            "INSERT INTO vod_events (match_id, event_type, game_clock_s, vod_time_s, side, confidence, dedup_key) "
+            "VALUES ('m0', 'ITEM_SEEN', 1.0, 1.0, 'blue', 0.9, 'e0')"
+        )
+        migrated.commit()
+        migrated.close()
