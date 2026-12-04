@@ -150,3 +150,72 @@ def test_re_export_replaces_rows_and_leaves_game_table_untouched(tmp_path):
     assert [tuple(r) for r in verify.execute("SELECT * FROM game ORDER BY game_key")] == game_before
     verify.close()
     src.close()
+
+
+def test_t0144_broadcast_tags_initials_unknown_neutral_contradictions_and_recompute_key(tmp_path):
+    """T-0144: tags/initials join, unknown tags stay neutral, bare regions/1-char veto, export recomputes stale keys, clean team vote."""
+    from draftvision.ocr.draft import DraftResult, DraftSlot, aggregate_draft_sequence
+
+    dp_path = tmp_path / "mlbb_t0144.db"
+    dp = _dp_db(dp_path)
+    blue2 = ["Harith", "Grock", "Fanny", "Pharsa", "Arlott"]
+    red2 = ["Kimmy", "Yu Zhong", "Lancelot", "Chou", "Angela"]
+    dp.execute(
+        "INSERT INTO game VALUES (?, 'MPL ID S16', '2025-11-01', 'ONIC', 'Alter Ego', 1, 1, ?, ?, '[]', '[]')",
+        ("g2", json.dumps(blue2), json.dumps(red2)),
+    )
+    blue3 = ["Wanwan", "Tigreal", "Ling", "Kagura", "Lapu-Lapu"]
+    red3 = ["Beatrix", "Khufra", "Nolan", "Valentina", "Terizla"]
+    dp.execute(
+        "INSERT INTO game VALUES (?, 'MSC 2025', '2025-07-10', 'Selangor Red Giants', 'Team Falcons', 1, 1, ?, ?, '[]', '[]')",
+        ("g3", json.dumps(blue3), json.dumps(red3)),
+    )
+    dp.commit()
+
+    fps1 = draft_fingerprints(BLUE, RED)
+    fps2 = draft_fingerprints(blue2, red2)
+    fps3 = draft_fingerprints(blue3, red3)
+
+    # 1. Broadcast tags, initials, OCR '1D' -> 'ID', and unknown tag neutral.
+    for hints in (("FNOP", "TLID"), ("FNATIC ONIC PH", "TEAM LIQUID 1D"), ("ONIC PH", "LIQUID ID"), ("ZZQX", "TLID")):
+        r = find_draftpicks_game_key(dp, fp_picks=fps1.fp_picks, fp_unordered=fps1.fp_unordered, team_hints=hints)
+        assert r.game_key == "g1", f"Expected g1 for {hints}, got {r}"
+    for hints in (("ONIC", "AE"), ("ONIC ESPORTS", "ALTER EGO ESPORTS"), ("ONIC ID", "ALTER EGO")):
+        r = find_draftpicks_game_key(dp, fp_picks=fps2.fp_picks, fp_unordered=fps2.fp_unordered, team_hints=hints)
+        assert r.game_key == "g2", f"Expected g2 for {hints}, got {r}"
+    # Unseen team initials derived without hardcoding: Selangor Red Giants -> SRG
+    r3 = find_draftpicks_game_key(dp, fp_picks=fps3.fp_picks, fp_unordered=fps3.fp_unordered, team_hints=("SRG", "FLCN"))
+    assert r3.game_key == "g3"
+
+    # 2. Contradictions & invalid bare region/1-char hints veto!
+    for bad in (("RRQ Hoshi", "EVOS"), ("Team Liquid ID", "Alter Ego"), ("I", "L"), ("ID", "PH")):
+        r = find_draftpicks_game_key(dp, fp_picks=fps1.fp_picks, fp_unordered=fps1.fp_unordered, team_hints=bad)
+        assert r.game_key is None, f"Expected None for {bad}, got {r}"
+    dp.close()
+
+    # 3. Export recomputes key even when vod_matches.draftpicks_game_key already held an old key!
+    src = open_db(":memory:")
+    src.execute(
+        "INSERT INTO vod_matches(match_id, fp_picks, fp_unordered, draftpicks_game_key) VALUES ('m_re', ?, ?, 'g1')",
+        (fps1.fp_picks, fps1.fp_unordered),
+    )
+    assert export_to_draftpicks_db(src, dp_path, "m_re").draftpicks_game_key == "g1"
+    # Draft changes to g2 -> stale 'g1' must be replaced by 'g2'!
+    src.execute("UPDATE vod_matches SET fp_picks = ?, fp_unordered = ?", (fps2.fp_picks, fps2.fp_unordered))
+    src.commit()
+    res_g2 = export_to_draftpicks_db(src, dp_path, "m_re")
+    assert res_g2.draftpicks_game_key == "g2" and res_g2.match_method == "fp_picks"
+    # Draft withdrawn -> stale key cleared to None!
+    src.execute("UPDATE vod_matches SET fp_picks = NULL, fp_unordered = NULL")
+    src.commit()
+    res_none = export_to_draftpicks_db(src, dp_path, "m_re")
+    assert res_none.draftpicks_game_key is None
+    src.close()
+
+    # 4. Noisy team name ('n03 AE' at higher confidence) loses to clean 'AE' in aggregate_draft_sequence!
+    empty_b = [DraftSlot("blue", i, None, None, None, None, None) for i in range(5)]
+    empty_r = [DraftSlot("red", i, None, None, None, None, None) for i in range(5)]
+    f1 = DraftResult("ONIC", "n03 AE", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.99)
+    f2 = DraftResult("ONIC", "AE", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.90)
+    agg = aggregate_draft_sequence([(1.0, f1), (2.0, f2)])
+    assert agg.red_team == "AE"

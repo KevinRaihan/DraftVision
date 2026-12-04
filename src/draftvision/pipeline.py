@@ -739,6 +739,7 @@ def analyze_match(
             conn.commit()
 
             # Optional strictly read-only DraftPicks mlbb.db lookup when explicitly passed.
+            # Always recompute and update (including clearing stale keys to NULL when draft no longer matches, T-0144).
             if draftpicks_db and Path(draftpicks_db).exists():
                 m_row = conn.execute(
                     "SELECT fp_picks, fp_full, fp_unordered, blue_team, red_team FROM vod_matches WHERE match_id = ?",
@@ -755,15 +756,16 @@ def analyze_match(
                             tournament_hint=tournament_hint,
                             team_hints=(m_row[3], m_row[4]),
                         )
-                        if bm.game_key is not None:
-                            dp_game_key = bm.game_key
-                            conn.execute(
-                                "UPDATE vod_matches SET draftpicks_game_key = ? WHERE match_id = ?",
-                                (dp_game_key, match_id),
-                            )
-                            conn.commit()
+                        dp_game_key = bm.game_key
                     finally:
                         ro.close()
+                else:
+                    dp_game_key = None
+                conn.execute(
+                    "UPDATE vod_matches SET draftpicks_game_key = ? WHERE match_id = ?",
+                    (dp_game_key, match_id),
+                )
+                conn.commit()
 
             if qa_out is not None:
                 qa_info = render_qa_video(

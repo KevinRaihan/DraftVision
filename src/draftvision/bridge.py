@@ -3,12 +3,183 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from draftvision.schema import DDL, TABLE_NAMES, draft_fingerprints
+
+_REGION_CODES = frozenset(
+    {
+        "id",
+        "ph",
+        "my",
+        "sg",
+        "kh",
+        "mm",
+        "na",
+        "br",
+        "tr",
+        "eu",
+        "cn",
+        "jp",
+        "vn",
+        "th",
+        "la",
+        "latam",
+        "mena",
+        "cis",
+        "sea",
+        "ru",
+    }
+)
+_GENERIC_ORG_WORDS = frozenset({"team", "esports", "esport", "gaming", "pro", "club", "official"})
+
+# Small table of standard broadcast abbreviations that drop vowels or combine brand prefixes.
+_COMMON_TEAM_TAGS: Dict[str, Tuple[str, ...]] = {
+    "ae": ("alter", "ego"),
+    "apbr": ("ap", "bren"),
+    "blck": ("blacklist",),
+    "bren": ("bren",),
+    "btr": ("bigetron",),
+    "c9": ("cloud9",),
+    "dewa": ("dewa",),
+    "echo": ("echo",),
+    "evos": ("evos",),
+    "flcn": ("falcons",),
+    "fnop": ("fnatic", "onic", "ph"),
+    "geek": ("geek", "fam"),
+    "navi": ("natus", "vincere"),
+    "nip": ("ninjas", "pyjamas"),
+    "omg": ("omega",),
+    "onic": ("onic",),
+    "rbl": ("rebellion",),
+    "rora": ("aurora",),
+    "rrq": ("rrq",),
+    "rsg": ("rsg",),
+    "srg": ("selangor", "red", "giants"),
+    "tlid": ("team", "liquid", "id"),
+    "tlph": ("team", "liquid", "ph"),
+    "tnc": ("tnc",),
+    "ts": ("team", "spirit"),
+}
+
+_OCR_NOISE_TOKEN_RE = re.compile(r"^(?:[a-z]+\d+|\d+[a-z]+)$")
+
+
+def _team_tokens(raw: str) -> List[str]:
+    """Tokenize a team name/tag, normalizing obvious OCR lookalikes (e.g. '1D' -> 'id') and dropping noise prefixes."""
+    parts = [p for p in re.split(r"[^A-Za-z0-9]+", raw.strip()) if p]
+    if not parts:
+        return []
+    # Drop mixed-digit noise prefix tokens like 'n03' when real alphabetic tokens are present.
+    alpha_parts = [p for p in parts if not _OCR_NOISE_TOKEN_RE.match(p)]
+    if alpha_parts and any(any(ch.isalpha() for ch in p) for p in alpha_parts):
+        # Keep short digit-letter region lookalikes like '1D' -> 'id', drop lowercase+digits like 'n03'.
+        cleaned_parts: List[str] = []
+        for p in parts:
+            pl = p.lower()
+            if pl == "1d":
+                cleaned_parts.append("id")
+            elif _OCR_NOISE_TOKEN_RE.match(p) and any(ch.islower() for ch in p):
+                continue
+            else:
+                cleaned_parts.append(pl)
+        parts = cleaned_parts
+    else:
+        parts = ["id" if p.lower() == "1d" else p.lower() for p in parts]
+    return parts
+
+
+def _team_generated_tags(team_words: Sequence[str]) -> Set[str]:
+    """Derive broadcast abbreviation tags from a full team name via initials."""
+    tags: Set[str] = set()
+    if len(team_words) >= 2:
+        tags.add("".join(w[0] for w in team_words))
+        non_generic = [w for w in team_words if w not in _GENERIC_ORG_WORDS]
+        if len(non_generic) >= 2:
+            tags.add("".join(w[0] for w in non_generic))
+        # Prefix-2 + initials (e.g. 'Fnatic ONIC PH' -> 'fnop').
+        if len(team_words[0]) >= 2:
+            tags.add(team_words[0][:2] + "".join(w[0] for w in team_words[1:]))
+        # Leading word initials + trailing region code (e.g. 'Team Liquid ID' -> 'tlid').
+        if team_words[-1] in _REGION_CODES and len(team_words) >= 3:
+            tags.add("".join(w[0] for w in team_words[:-1]) + team_words[-1])
+    return {t for t in tags if len(t) >= 2 and t not in _REGION_CODES}
+
+
+def _team_matches_hint(hint: str, team_name: str) -> bool:
+    """Return True if broadcast team hint `hint` refers to DraftPicks full name `team_name` (T-0144)."""
+    h_toks = _team_tokens(hint)
+    t_toks = _team_tokens(team_name)
+    if not h_toks or not t_toks:
+        return False
+
+    h_alnum = "".join(h_toks)
+    if len(h_alnum) < 2:
+        return False
+
+    h_regions = {w for w in h_toks if w in _REGION_CODES}
+    t_regions = {w for w in t_toks if w in _REGION_CODES}
+    h_core = [w for w in h_toks if w not in _REGION_CODES and w not in _GENERIC_ORG_WORDS]
+    t_core = [w for w in t_toks if w not in _REGION_CODES and w not in _GENERIC_ORG_WORDS]
+
+    # Bare region codes ('ID', 'PH') or generic words alone NEVER match a team.
+    if not h_core:
+        return False
+
+    # Contradicting explicit region codes (e.g. 'Team Liquid PH' vs 'Team Liquid ID').
+    if h_regions and t_regions and not (h_regions & t_regions):
+        return False
+
+    # Single-token tag check: exact table expansion or generated initials.
+    if len(h_toks) == 1:
+        tag = h_toks[0]
+        if tag in _COMMON_TEAM_TAGS:
+            exp = _COMMON_TEAM_TAGS[tag]
+            exp_regions = {w for w in exp if w in _REGION_CODES}
+            exp_core = [w for w in exp if w not in _REGION_CODES and w not in _GENERIC_ORG_WORDS]
+            if exp_regions and t_regions and not (exp_regions & t_regions):
+                return False
+            if exp_core and all(w in t_core for w in exp_core):
+                return True
+        if tag in _team_generated_tags(t_toks):
+            return True
+
+    # Token-level core overlap: every core hint token appears in team tokens, or vice versa (for short full names like 'ONIC' vs 'ONIC Esports').
+    h_set = set(h_core)
+    t_set = set(t_core)
+    if h_set and t_set:
+        if h_set <= t_set or t_set <= h_set:
+            return True
+    return False
+
+
+def _hint_should_veto_when_unmatched(hint: str, all_db_teams: Set[str]) -> bool:
+    """Return True if an unmatched hint is a real contradiction (or invalid bare region/1-char noise).
+
+    An unknown 2-5 char broadcast tag not in the tag table and not matching any known team in
+    DraftPicks is treated as neutral so unseen tournament tags do not veto unique fingerprint joins.
+    """
+    h_toks = _team_tokens(hint)
+    if not h_toks:
+        return True
+    h_alnum = "".join(h_toks)
+    if len(h_alnum) < 2:
+        return True
+    h_core = [w for w in h_toks if w not in _REGION_CODES and w not in _GENERIC_ORG_WORDS]
+    if not h_core:
+        return True
+    if len(h_toks) >= 2:
+        return True
+    tag = h_toks[0]
+    if tag in _COMMON_TEAM_TAGS or len(tag) >= 6:
+        return True
+    if any(_team_matches_hint(hint, known) for known in all_db_teams):
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -115,15 +286,29 @@ def find_draftpicks_game_key(
             elif not (fp_picks and fps.fp_picks == fp_picks):
                 swap_hits.append(rec)
 
-    clean_teams = {t.strip().lower() for t in team_hints if t and t.strip()}
+    clean_teams = [t.strip() for t in team_hints if t and t.strip()]
+    all_db_teams: Set[str] = set()
+    if clean_teams:
+        for t1_r, t2_r in dp_conn.execute("SELECT DISTINCT team1, team2 FROM game"):
+            if t1_r:
+                all_db_teams.add(str(t1_r))
+            if t2_r:
+                all_db_teams.add(str(t2_r))
 
     def _vetoed(candidates: List[Tuple[str, Optional[str], Optional[str], str, str]]):
         if not clean_teams:
             return candidates
         kept = []
         for c in candidates:
-            names = (c[3].lower(), c[4].lower())
-            if all(any(th in nm or nm in th for nm in names if nm) for th in clean_teams):
+            names = (c[3], c[4])
+            ok = True
+            for th in clean_teams:
+                if any(_team_matches_hint(th, nm) for nm in names if nm):
+                    continue
+                if _hint_should_veto_when_unmatched(th, all_db_teams):
+                    ok = False
+                    break
+            if ok:
                 kept.append(c)
         return kept
 
@@ -140,7 +325,7 @@ def find_draftpicks_game_key(
         if clean_teams:
             filtered = [
                 c for c in candidates
-                if any(th in c[3].lower() or th in c[4].lower() for th in clean_teams)
+                if any(_team_matches_hint(th, c[3]) or _team_matches_hint(th, c[4]) for th in clean_teams)
             ]
             if len(filtered) == 1:
                 g = filtered[0]
@@ -201,16 +386,16 @@ def export_to_draftpicks_db(
         # Ensure isolated vod_* tables exist without touching native DraftPicks tables or PRAGMA user_version.
         dst_conn.executescript(DDL)
 
-        bridge_match = BridgeMatchResult(match_row["draftpicks_game_key"], "existing", 1) if match_row["draftpicks_game_key"] else BridgeMatchResult(None, None, 0)
-        if bridge_match.game_key is None:
-            bridge_match = find_draftpicks_game_key(
-                dst_conn,
-                fp_picks=match_row["fp_picks"],
-                fp_full=match_row["fp_full"],
-                fp_unordered=match_row["fp_unordered"],
-                tournament_hint=tournament_hint,
-                team_hints=(match_row["blue_team"], match_row["red_team"]),
-            )
+        # Always recompute draftpicks_game_key from current fingerprints/team hints on every export
+        # so corrected or withdrawn drafts never keep a stale cached key (T-0144).
+        bridge_match = find_draftpicks_game_key(
+            dst_conn,
+            fp_picks=match_row["fp_picks"],
+            fp_full=match_row["fp_full"],
+            fp_unordered=match_row["fp_unordered"],
+            tournament_hint=tournament_hint,
+            team_hints=(match_row["blue_team"], match_row["red_team"]),
+        )
 
         rows_exported: Dict[str, int] = {}
 

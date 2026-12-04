@@ -624,8 +624,14 @@ def parse_draft_frame(
         ]
         if not valid:
             return (None, None)
-        name = " ".join(b.text.strip() for b in valid)
-        conf = round(min(b.confidence for b in valid), 4)
+        # Drop mixed lowercase+digit logo-noise tokens (e.g. 'n03' before 'AE') when clean team tokens exist (T-0144).
+        clean_boxes = [
+            b for b in valid
+            if not (re.match(r"^(?:[a-z]+\d+|\d+[a-z]+)$", b.text.strip()) and any(ch.islower() for ch in b.text))
+        ]
+        use_boxes = clean_boxes if clean_boxes else valid
+        name = " ".join(b.text.strip() for b in use_boxes)
+        conf = round(min(b.confidence for b in use_boxes), 4)
         return (name, conf)
 
     blue_team, blue_team_conf = _clean_team(ocr_results.get("blue_team_name", ()))
@@ -753,10 +759,8 @@ def aggregate_draft_sequence(
         raise ValueError("draft_frames must not be empty")
 
     ordered = sorted(draft_frames, key=lambda item: item[0])
-    best_bt: Optional[str] = None
-    best_bt_c: Optional[float] = None
-    best_rt: Optional[str] = None
-    best_rt_c: Optional[float] = None
+    bt_reads: List[Tuple[str, float]] = []
+    rt_reads: List[Tuple[str, float]] = []
 
     ign_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float]]] = {}
     ign_reads: Dict[Tuple[str, int], List[Tuple[str, float]]] = {}
@@ -764,14 +768,10 @@ def aggregate_draft_sequence(
     ban_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float]]] = {}
 
     for ts, dr in ordered:
-        if dr.blue_team is not None and (
-            best_bt is None or (dr.blue_team_confidence or 0.0) >= (best_bt_c or -1.0)
-        ):
-            best_bt, best_bt_c = dr.blue_team, dr.blue_team_confidence
-        if dr.red_team is not None and (
-            best_rt is None or (dr.red_team_confidence or 0.0) >= (best_rt_c or -1.0)
-        ):
-            best_rt, best_rt_c = dr.red_team, dr.red_team_confidence
+        if dr.blue_team is not None and dr.blue_team.strip():
+            bt_reads.append((dr.blue_team.strip(), float(dr.blue_team_confidence or 0.0)))
+        if dr.red_team is not None and dr.red_team.strip():
+            rt_reads.append((dr.red_team.strip(), float(dr.red_team_confidence or 0.0)))
 
         for slot in (*dr.blue_picks, *dr.red_picks):
             key = (slot.side, slot.slot)
@@ -853,6 +853,53 @@ def aggregate_draft_sequence(
         canon = max(best_cluster, key=lambda x: (sum(1 for y in best_cluster if y[0] == x[0]), x[1]))
         canon_conf = canon[1]
         ign_best[key] = (canon[0], round(canon_conf, 4) if canon_conf else None)
+
+    def _vote_team_name(reads: List[Tuple[str, float]]) -> Tuple[Optional[str], Optional[float]]:
+        """Vote team names across frames, preferring clean tokens that repeat over transient logo noise (T-0144)."""
+        if not reads:
+            return (None, None)
+
+        def _is_noisy(name: str) -> bool:
+            toks = name.split()
+            return len(toks) >= 2 and any(
+                re.match(r"^(?:[a-z]+\d+|\d+[a-z]+)$", tok) and any(ch.islower() for ch in tok)
+                for tok in toks
+            )
+
+        clean = [(t, c) for t, c in reads if not _is_noisy(t)]
+        pool = clean if clean else reads
+
+        # Count how many frames each token appears in so transient logo noise (e.g. 'COU AE' vs 'AE')
+        # does not beat the consistent team name even when read with slightly higher single-frame confidence.
+        tok_frames: Dict[str, int] = {}
+        for t, _ in pool:
+            for tok in set(t.upper().split()):
+                tok_frames[tok] = tok_frames.get(tok, 0) + 1
+        max_tok_support = max(tok_frames.values()) if tok_frames else 1
+
+        by_norm: Dict[str, List[Tuple[str, float]]] = {}
+        for t, c in pool:
+            by_norm.setdefault(t.upper(), []).append((t, c))
+
+        def _group_rank(item: Tuple[str, List[Tuple[str, float]]]) -> Tuple[int, int, int, float, float]:
+            norm_name, grp = item
+            toks = norm_name.split()
+            all_consistent = int(all(tok_frames.get(tok, 0) == max_tok_support for tok in toks))
+            min_sup = min(tok_frames.get(tok, 0) for tok in toks) if toks else 0
+            return (
+                all_consistent,
+                len(grp),
+                min_sup,
+                max(c for _, c in grp),
+                sum(c for _, c in grp),
+            )
+
+        _, best_group = max(by_norm.items(), key=_group_rank)
+        winner = max(best_group, key=lambda x: (sum(1 for y in best_group if y[0] == x[0]), x[1]))
+        return (winner[0], round(winner[1], 4) if winner[1] else None)
+
+    best_bt, best_bt_c = _vote_team_name(bt_reads)
+    best_rt, best_rt_c = _vote_team_name(rt_reads)
 
     picks_by_side: Dict[str, List[DraftSlot]] = {"blue": [], "red": []}
     for side in ("blue", "red"):
