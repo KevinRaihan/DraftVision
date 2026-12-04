@@ -27,12 +27,7 @@ vods/
 *.pt
 
 # Moonton third-party artwork (fetched locally, never redistributed)
-assets/
-head/
-thumb/
-items/
-spells/
-emblems/
+data/assets/
 
 # OS / IDE
 .DS_Store

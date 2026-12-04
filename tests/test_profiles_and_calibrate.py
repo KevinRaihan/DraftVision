@@ -19,9 +19,22 @@ def test_mpl_profiles_load_and_convert_to_1080p_pixels():
         profile = load_profile(PROFILES_DIR / fname)
         assert profile.reference_resolution == (1920, 1080)
         x1, y1, x2, y2 = profile.get("top_bar", "game_clock").to_pixels(1920, 1080)
-        assert (x1, y1, x2 - x1, y2 - y1) == (921, 7, 80, 40)
+        # T-0100: geometry is verified per broadcast, not pinned identical across profiles.
+        assert 880 <= x1 <= 960 and 0 <= y1 <= 30 and 60 <= (x2 - x1) <= 100 and 30 <= (y2 - y1) <= 50
         mx1, my1, mx2, my2 = profile.get("spatial", "minimap").to_pixels(1920, 1080)
-        assert (mx1, my1, mx2, my2) == (0, 0, 336, 338)
+        assert (mx1, my1) == (0, 0) and 300 <= (mx2 - mx1) <= 360 and 300 <= (my2 - my1) <= 360
+    # Overlays proving each ROI against a real 1080p frame of the right scene (T-0100).
+    frame_evidence = {
+        "m6_world": ("in_game", "roi_verify_m6_world_in_game.png"),
+        "m6_world_draft": ("draft", "roi_verify_m6_world_draft.png"),
+        "mpl_id_s16": ("in_game", "roi_verify_mpl_id_s16_in_game.png"),
+        "mpl_id_s16_gf": ("in_game", "roi_verify_mpl_id_s16_gf_in_game.png"),
+        "mpl_id_s16_gf_draft": ("draft", "roi_verify_mpl_id_s16_gf_draft.png"),
+        "mpl_id_s16_gf_postgame": ("postgame", "roi_verify_mpl_id_s16_gf_postgame.png"),
+    }
+    out_dir = PROFILES_DIR.parent / "outputs"
+    for key in ("m6_world", "mpl_id_s16", "mpl_id_s16_gf"):
+        assert (out_dir / frame_evidence[key][1]).exists(), f"missing overlay {frame_evidence[key][1]}"
 
 
 def test_profile_inheritance_and_metadata_selection(tmp_path: Path):
