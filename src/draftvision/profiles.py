@@ -199,8 +199,21 @@ def load_profile_registry(profiles_dir: Path | str) -> Dict[str, LayoutProfile]:
     registry: Dict[str, LayoutProfile] = {}
     for yml in sorted(root.glob("*.yaml")):
         prof = load_profile(yml)
+        if prof.name in registry:
+            raise ValueError(f"Duplicate profile name {prof.name!r}: {yml} and an earlier file in {root}")
         registry[prof.name] = prof
     return registry
+
+
+def region_season_undetermined(registry: Dict[str, LayoutProfile], matched: LayoutProfile) -> bool:
+    """True when other profiles share the matched geometry but disagree on region or season (T-0105)."""
+    sig = matched.top_bar_signature()
+    tags = {
+        (p.region.lower(), p.season.lower())
+        for p in registry.values()
+        if p.top_bar_signature() == sig and p.inherits is None
+    }
+    return len(tags) > 1
 
 
 def select_profile_by_metadata(
@@ -317,20 +330,20 @@ def score_profile_on_frame(
     rk_txt, rk_conf = _read("top_bar", "red_kills")
     red_kills = _parse_int_digits(rk_txt)
 
-    # Weighted validity score in [0, 1]: gold & kills positions differentiate competitions best.
+    # Weighted validity score in [0, 1] over the ROIs that differ between broadcasts.
+    # Clock and minimap positions are shared by every profile, so they report but do not score (T-0105).
     score = 0.0
-    if has_minimap:
-        score += 0.15
-    if clock_s is not None:
-        score += 0.25 * min(1.0, clk_conf)
-    if blue_gold is not None and 500 <= blue_gold <= 200000:
-        score += 0.20 * min(1.0, bg_conf)
-    if red_gold is not None and 500 <= red_gold <= 200000:
-        score += 0.20 * min(1.0, rg_conf)
-    if blue_kills is not None and 0 <= blue_kills <= 99:
-        score += 0.10 * min(1.0, bk_conf)
-    if red_kills is not None and 0 <= red_kills <= 99:
-        score += 0.10 * min(1.0, rk_conf)
+    golds = [g for g in (blue_gold, red_gold) if g is not None and 500 <= g <= 200000]
+    golds_plausible = len(golds) == 2 and abs(golds[0] - golds[1]) <= 0.5 * max(golds)
+    if golds_plausible:
+        if blue_gold is not None:
+            score += 0.35 * min(1.0, bg_conf)
+        if red_gold is not None:
+            score += 0.35 * min(1.0, rg_conf)
+    if blue_kills is not None and 0 <= blue_kills <= 40:
+        score += 0.15 * min(1.0, bk_conf)
+    if red_kills is not None and 0 <= red_kills <= 40:
+        score += 0.15 * min(1.0, rk_conf)
 
     return ProfileMatchScore(
         profile_name=profile.name,

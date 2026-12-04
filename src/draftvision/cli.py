@@ -49,6 +49,7 @@ from draftvision.profiles import (
     detect_profile_from_frame,
     load_profile,
     load_profile_registry,
+    region_season_undetermined,
 )
 from draftvision.scene import SceneStateMachine, observe_frame
 from draftvision.schema import TABLE_NAMES, open_db
@@ -363,13 +364,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             season=args.season,
             title=args.title,
         )
+        undetermined = matched is not None and region_season_undetermined(registry, matched)
         print(
             json.dumps(
                 {
                     "matched_profile": matched.name if matched else None,
                     "competition": matched.competition if matched else None,
-                    "region": matched.region if matched else None,
-                    "season": matched.season if matched else None,
+                    "region": None if undetermined else (matched.region if matched else None),
+                    "season": None if undetermined else (matched.season if matched else None),
                     "scores": [asdict(s) for s in scores],
                 },
                 indent=2,
