@@ -205,13 +205,31 @@ def load_profile_registry(profiles_dir: Path | str) -> Dict[str, LayoutProfile]:
     return registry
 
 
-def region_season_undetermined(registry: Dict[str, LayoutProfile], matched: LayoutProfile) -> bool:
-    """True when other profiles share the matched geometry but disagree on region or season (T-0105)."""
+def region_season_undetermined(
+    registry: Dict[str, LayoutProfile],
+    matched: LayoutProfile,
+    *,
+    competition: Optional[str] = None,
+    region: Optional[str] = None,
+    season: Optional[str] = None,
+    title: Optional[str] = None,
+) -> bool:
+    """True when other profiles (including inherited ones) share the matched geometry but disagree on region or season (T-0105, T-0147)."""
+    if any((competition, region, season, title)):
+        meta_pick = select_profile_by_metadata(
+            registry,
+            competition=competition,
+            region=region,
+            season=season,
+            title=title,
+        )
+        if meta_pick is not None and meta_pick.name == matched.name:
+            return False
     sig = matched.top_bar_signature()
     tags = {
         (p.region.lower(), p.season.lower())
         for p in registry.values()
-        if p.top_bar_signature() == sig and p.inherits is None
+        if p.top_bar_signature() == sig
     }
     return len(tags) > 1
 

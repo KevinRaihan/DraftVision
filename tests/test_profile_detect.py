@@ -61,3 +61,41 @@ def test_identical_geometry_reports_region_season_undetermined():
     assert region_season_undetermined(dup, s16) is True
     single = {"m6_world": registry["m6_world"]}
     assert region_season_undetermined(single, registry["m6_world"]) is False
+
+
+def test_t0147_shipped_profiles_report_region_season_undetermined_for_tied_layouts():
+    """Shipped profiles that inherit identical top-bar geometry must flag region/season undetermined (T-0147)."""
+    registry = load_profile_registry(REPO_ROOT / "profiles")
+    # mpl_id_s15 and mpl_ph_s15 inherit mpl_id_s16's identical top_bar geometry.
+    assert region_season_undetermined(registry, registry["mpl_id_s16"]) is True
+    assert region_season_undetermined(registry, registry["mpl_id_s15"]) is True
+    assert region_season_undetermined(registry, registry["mpl_ph_s15"]) is True
+    # Explicit metadata disambiguates the tie.
+    assert region_season_undetermined(registry, registry["mpl_id_s16"], region="ID", season="S16") is False
+    # Unique geometries stay determined.
+    assert region_season_undetermined(registry, registry["mpl_id_s16_gf"]) is False
+    assert region_season_undetermined(registry, registry["m6_world"]) is False
+
+
+@pytest.mark.skipif(not MPL_FRAME.exists(), reason="MPL calibration frame not present")
+def test_t0147_detect_profile_cli_reports_undetermined_on_shipped_profiles():
+    """detect-profile CLI on real S16 frame returns null region/season and undetermined=True with shipped profiles."""
+    import json
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "draftvision.cli", "detect-profile",
+            "--image", str(MPL_FRAME),
+            "--profiles-dir", str(REPO_ROOT / "profiles"),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["matched_profile"] == "mpl_id_s16"
+    assert payload["region"] is None
+    assert payload["season"] is None
+    assert payload["region_season_undetermined"] is True

@@ -118,9 +118,12 @@ def build_ffmpeg_stream_cmd(
     cmd = ["ffmpeg", "-v", "info", "-nostdin"]
     if hwaccel and (hwaccel != "videotoolbox" or platform.system() == "Darwin"):
         cmd.extend(["-hwaccel", hwaccel])
-    if start_s > 0:
-        cmd.extend(["-ss", f"{start_s:.3f}"])
-    cmd.extend(["-copyts", "-i", resolved_source])
+    # Seek slightly before start_s so unindexed containers (e.g. MPEG-TS) land on an
+    # earlier keyframe, and use -start_at_zero so non-zero container start PTS shifts to 0 (T-0147).
+    pre_seek = max(0.0, start_s - 5.0) if start_s > 0 else 0.0
+    if pre_seek > 0:
+        cmd.extend(["-ss", f"{pre_seek:.3f}"])
+    cmd.extend(["-copyts", "-start_at_zero", "-i", resolved_source])
     vf = (
         f"fps={fps},"
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
@@ -131,7 +134,7 @@ def build_ffmpeg_stream_cmd(
     return cmd
 
 
-_PTS_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
+_PTS_RE = re.compile(r"pts_time:(-?[0-9]+(?:\.[0-9]+)?)")
 
 
 def _drain_stderr(proc: subprocess.Popen, pts_queue: "queue.Queue[float]", tail: deque) -> None:
@@ -193,8 +196,11 @@ def stream_frames(
                 vod_time = pts_queue.get(timeout=5.0)
             except queue.Empty:
                 vod_time = start_s + idx / fps
-            if end_s is not None and vod_time >= end_s:
+            if start_s > 0 and vod_time < start_s - 1e-3:
+                continue
+            if end_s is not None and vod_time >= end_s - 1e-3:
                 break
+            vod_time = max(0.0, vod_time)
             image = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
             yield Frame(index=idx, vod_time_s=round(vod_time, 3), image_bgr=image)
             idx += 1

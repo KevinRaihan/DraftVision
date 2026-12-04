@@ -364,7 +364,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             season=args.season,
             title=args.title,
         )
-        undetermined = matched is not None and region_season_undetermined(registry, matched)
+        undetermined = matched is not None and region_season_undetermined(
+            registry,
+            matched,
+            competition=args.competition,
+            region=args.region,
+            season=args.season,
+            title=args.title,
+        )
         print(
             json.dumps(
                 {
@@ -372,6 +379,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "competition": matched.competition if matched else None,
                     "region": None if undetermined else (matched.region if matched else None),
                     "season": None if undetermined else (matched.season if matched else None),
+                    "region_season_undetermined": undetermined,
                     "scores": [asdict(s) for s in scores],
                 },
                 indent=2,
