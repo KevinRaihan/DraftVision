@@ -84,3 +84,49 @@ def test_parse_heroes_spells_and_emblems_payloads():
         {"data": {"giftid": 2, "gifttiers": 2, "emblemskill": {"skillid": 61110, "skillname": "Pull Yourself Together", "skillicon": "https://img/pyt.png", "skilldesc": "CD reduction"}}},
     ])
     assert len(emblems) == 1 and emblems[0].skill_id == 61110 and emblems[0].gift_tiers == 2
+
+
+def test_t0140_sync_catalog_fetches_and_downloads_hero_squarehead(tmp_path: Path):
+    """sync_catalog fetches hero squarehead URLs from /api/heroes/{id} and saves to assets/heroes_square/ (T-0140)."""
+    import json
+    from draftvision.catalog.sync import sync_catalog
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    class _Resp:
+        def __init__(self, payload=None, content=None, ctype="application/json"):
+            self._payload = payload
+            self.content = content or b""
+            self.headers = {"Content-Type": ctype}
+            self.status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    class _Sess:
+        headers = {}
+
+        def get(self, url, params=None, timeout=30):
+            if url.endswith("/api/heroes"):
+                return _Resp({"data": {"records": [{"data": {"hero_id": 43, "hero": {"data": {"name": "Irithel", "head": "https://img/head_43.png"}}}}]}})
+            if url.endswith("/api/heroes/43"):
+                return _Resp({"data": {"records": [{"data": {"head": "https://img/sq_43.png", "hero": {"data": {"squarehead": "https://img/sq_43.png"}}}}]}})
+            if url.endswith("/api/academy/equipment/expanded"):
+                return _Resp({"data": {"records": [{"data": {"equipid": 1301, "equipname": "Boots", "equiptype": "3", "equiptypename": "Movement", "targetequipid": "", "equipicon": "https://img/1301.png"}}]}})
+            if url.endswith("/api/academy/spells"):
+                return _Resp({"data": {"records": []}})
+            if url.endswith("/api/academy/emblems"):
+                return _Resp({"data": {"records": []}})
+            return _Resp(content=png_bytes, ctype="image/png")
+
+    cat_dir = tmp_path / "catalog"
+    assets_dir = tmp_path / "assets"
+    summary = sync_catalog(cat_dir, assets_dir, session=_Sess(), max_workers=2)
+    assert summary["counts"]["heroes"] == 1
+    assert (assets_dir / "heroes" / "irithel.png").exists()
+    assert (assets_dir / "heroes_square" / "irithel.png").exists()
+    saved = json.loads((cat_dir / "catalog.json").read_text())
+    assert saved["heroes"][0]["squarehead_url"] == "https://img/sq_43.png"

@@ -147,10 +147,12 @@ class PortraitTemplateMatcher:
         resolver: HeroResolver,
         *,
         size: int = 48,
+        square_heroes_dir: Optional[Path | str] = None,
     ) -> None:
         self.size = size
         self._templates: List[Tuple[str, np.ndarray]] = []
         self._color_squares: Dict[str, np.ndarray] = {}
+        self._extra_color_squares: Dict[str, List[np.ndarray]] = {}
         self._color_64: Dict[str, np.ndarray] = {}
         self._mask = self._build_circular_mask(size)
         yy, xx = np.ogrid[:64, :64]
@@ -172,6 +174,23 @@ class PortraitTemplateMatcher:
             margin = max(1, int(round(min(hh, ww) * 0.15)))
             self._color_squares[canonical] = img[margin : hh - margin, margin : ww - margin]
             self._color_64[canonical] = cv2.resize(img, (64, 64), interpolation=cv2.INTER_AREA)
+
+        sq_root = Path(square_heroes_dir) if square_heroes_dir is not None else (root.parent / "heroes_square")
+        if sq_root.exists():
+            for png in sorted(sq_root.glob("*.png")):
+                canonical = resolver.resolve(png.stem, allow_fuzzy=False, allow_prefix=False)
+                if not canonical:
+                    continue
+                img = cv2.imread(str(png), cv2.IMREAD_COLOR)
+                if img is None:
+                    continue
+                hh, ww = img.shape[:2]
+                margin = max(1, int(round(min(hh, ww) * 0.15)))
+                sq = img[margin : hh - margin, margin : ww - margin]
+                if canonical in self._color_squares:
+                    self._extra_color_squares.setdefault(canonical, []).append(sq)
+                else:
+                    self._color_squares[canonical] = sq
 
     @staticmethod
     def _build_circular_mask(size: int) -> np.ndarray:
@@ -243,18 +262,19 @@ class PortraitTemplateMatcher:
         )
         scores: Dict[str, float] = {}
         for hero in pool:
-            sq = self._color_squares[hero]
+            hero_squares = [self._color_squares[hero], *self._extra_color_squares.get(hero, ())]
             best_s = -1.0
-            for t0_img in (sq, cv2.flip(sq, 1)):
-                for sz in scales:
-                    if sz > card_s.shape[0] or sz > card_s.shape[1]:
-                        continue
-                    t = cv2.resize(t0_img, (sz, sz), interpolation=cv2.INTER_AREA)
-                    r1 = cv2.matchTemplate(card_s, t, cv2.TM_CCOEFF_NORMED)
-                    r2 = 1.0 - cv2.matchTemplate(card_s, t, cv2.TM_SQDIFF_NORMED)
-                    v = float((0.55 * r1 + 0.45 * r2).max())
-                    if v > best_s:
-                        best_s = v
+            for sq in hero_squares:
+                for t0_img in (sq, cv2.flip(sq, 1)):
+                    for sz in scales:
+                        if sz > card_s.shape[0] or sz > card_s.shape[1]:
+                            continue
+                        t = cv2.resize(t0_img, (sz, sz), interpolation=cv2.INTER_AREA)
+                        r1 = cv2.matchTemplate(card_s, t, cv2.TM_CCOEFF_NORMED)
+                        r2 = 1.0 - cv2.matchTemplate(card_s, t, cv2.TM_SQDIFF_NORMED)
+                        v = float((0.55 * r1 + 0.45 * r2).max())
+                        if v > best_s:
+                            best_s = v
             if best_s > 0.0:
                 scores[hero] = round(min(1.0, best_s), 4)
         return scores

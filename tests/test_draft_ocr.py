@@ -344,3 +344,73 @@ def test_t0146_ign_voting_keeps_all_reads_and_most_frequent_spelling_wins():
         slot0 = agg.blue_picks[0]
         assert slot0.ign == want_ign
         assert slot0.ign_confidence == pytest.approx(want_conf, abs=1e-4)
+
+
+def test_t0140_portrait_matcher_uses_sibling_heroes_square_for_splash_matching(tmp_path: Path):
+    """PortraitTemplateMatcher loads sibling heroes_square/ portraits so splash art matches without lowering cutoff (T-0140)."""
+    import numpy as np
+
+    rng = np.random.default_rng(42)
+    resolver = HeroResolver(["Irithel", "Fredrinn"])
+    heroes_dir = tmp_path / "heroes"
+    sq_dir = tmp_path / "heroes_square"
+    heroes_dir.mkdir()
+    sq_dir.mkdir()
+
+    # Revamped circular head icon differs from broadcast square splash.
+    revamped_head = rng.integers(10, 90, size=(128, 128, 3), dtype=np.uint8)
+    fredrinn_head = rng.integers(120, 220, size=(128, 128, 3), dtype=np.uint8)
+    # Broadcast squarehead portrait matches the lineup card crop!
+    sq_irithel = np.zeros((100, 100, 3), dtype=np.uint8)
+    cv2.circle(sq_irithel, (50, 50), 34, (40, 200, 240), -1)
+    cv2.rectangle(sq_irithel, (20, 22), (80, 42), (200, 60, 180), -1)
+    cv2.circle(sq_irithel, (38, 52), 7, (255, 240, 100), -1)
+    cv2.circle(sq_irithel, (62, 52), 7, (255, 240, 100), -1)
+
+    cv2.imwrite(str(heroes_dir / "irithel.png"), revamped_head)
+    cv2.imwrite(str(heroes_dir / "fredrinn.png"), fredrinn_head)
+
+    # Embed squarehead into a larger synthetic lineup card crop.
+    card = np.full((240, 160, 3), 25, dtype=np.uint8)
+    embedded = cv2.resize(sq_irithel[15:85, 15:85], (116, 116), interpolation=cv2.INTER_LINEAR)
+    card[40:156, 22:138] = embedded
+
+    # Without heroes_square/: revamped head does NOT match cleanly at 0.77 cutoff.
+    m_head_only = PortraitTemplateMatcher(heroes_dir, resolver)
+    h0, _ = m_head_only.match_splash(card, scales=(46, 58, 70))
+    assert h0 is None
+
+    # With sibling heroes_square/: matches Irithel cleanly above 0.77 cutoff!
+    cv2.imwrite(str(sq_dir / "irithel.png"), sq_irithel)
+    m_with_sq = PortraitTemplateMatcher(heroes_dir, resolver)
+    h1, sc1 = m_with_sq.match_splash(card, scales=(46, 58, 70))
+    assert h1 == "Irithel" and sc1 >= 0.85
+
+
+@pytest.mark.local
+def test_t0140_m6_lineup_3segment_clip_binds_all_10_heroes_including_kelra_irithel():
+    """T-0140 local check: 3-segment M6 draft+lineup binds all 10 heroes including Kelra=Irithel with 0 wrong."""
+    from draftvision.ocr.draft import parse_lineup_frame
+    from tests._local import require_local_paths
+
+    m6_345 = REPO_ROOT / "outputs" / "phase3_cal" / "m6_345s.png"
+    sq_dir = REPO_ROOT / "data" / "assets" / "heroes_square"
+    require_local_paths(M6_DRAFT_FRAME, m6_345, CATALOG_PATH, HEROES_DIR, sq_dir / "irithel.png")
+
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    resolver = HeroResolver.from_catalog(CATALOG_PATH)
+    matcher = PortraitTemplateMatcher(HEROES_DIR, resolver)
+    d300 = parse_draft_frame(cv2.imread(str(M6_DRAFT_FRAME)), prof, resolver, matcher=matcher)
+    b_pool = [s.hero for s in d300.blue_picks if s.hero]
+    r_pool = [s.hero for s in d300.red_picks if s.hero]
+    lu = parse_lineup_frame(
+        cv2.imread(str(m6_345)),
+        prof,
+        resolver,
+        matcher=matcher,
+        blue_draft_pool=b_pool,
+        red_draft_pool=r_pool,
+    )
+    assert [s.hero for s in lu.blue_picks] == ["Granger", "Carmilla", "Zhuxin", "Hayabusa", "Hilda"]
+    assert [s.hero for s in lu.red_picks] == ["Edith", "Alpha", "Yve", "Khaleed", "Irithel"]
+    assert lu.red_picks[4].hero_confidence is not None and lu.red_picks[4].hero_confidence >= 0.77

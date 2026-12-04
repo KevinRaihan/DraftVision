@@ -27,6 +27,7 @@ class HeroEntry:
     name: str
     safe_name: str
     head_url: Optional[str]
+    squarehead_url: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -91,7 +92,8 @@ def parse_heroes_payload(records: Sequence[Dict]) -> List[HeroEntry]:
             continue
         seen.add(hid)
         head_url = hero_data.get("head") or None
-        entries.append(HeroEntry(hid, name, safe_slug(name), head_url))
+        squarehead_url = hero_data.get("squarehead") or data.get("head") or None
+        entries.append(HeroEntry(hid, name, safe_slug(name), head_url, squarehead_url))
     entries.sort(key=lambda h: h.hero_id)
     return entries
 
@@ -322,6 +324,33 @@ def _download_one(
     return "downloaded"
 
 
+def _fetch_hero_squarehead_url(
+    session: requests.Session,
+    base_url: str,
+    hero_id: int,
+) -> Optional[str]:
+    """Fetch a hero's square draft portrait URL (`squarehead`) from Rone Arena's hero detail endpoint (T-0140)."""
+    import time
+
+    for attempt in range(2):
+        try:
+            resp = session.get(f"{base_url}/api/heroes/{hero_id}", timeout=DEFAULT_TIMEOUT_S)
+            if resp.status_code == 429 and attempt == 0:
+                time.sleep(1.5)
+                continue
+            resp.raise_for_status()
+            records = resp.json().get("data", {}).get("records") or []
+            if not records:
+                return None
+            d = records[0].get("data") or {}
+            hd = (d.get("hero") or {}).get("data") or {}
+            url = hd.get("squarehead") or d.get("head")
+            return str(url) if url else None
+        except Exception:
+            return None
+    return None
+
+
 def sync_catalog(
     catalog_dir: Path | str,
     assets_dir: Path | str,
@@ -350,6 +379,33 @@ def sync_catalog(
         )
 
         heroes = parse_heroes_payload(hero_records)
+        # Preserve cached squarehead_url values from an existing catalog.json to avoid unnecessary detail calls.
+        existing_sq: Dict[int, str] = {}
+        existing_cat = Path(catalog_dir) / "catalog.json"
+        if existing_cat.exists():
+            try:
+                prev_payload = json.loads(existing_cat.read_text(encoding="utf-8"))
+                for ph in prev_payload.get("heroes") or ():
+                    if ph.get("hero_id") is not None and ph.get("squarehead_url"):
+                        existing_sq[int(ph["hero_id"])] = str(ph["squarehead_url"])
+            except Exception:
+                pass
+        if existing_sq:
+            heroes = [
+                HeroEntry(h.hero_id, h.name, h.safe_name, h.head_url, h.squarehead_url or existing_sq.get(h.hero_id))
+                for h in heroes
+            ]
+        if heroes and any(h.squarehead_url is None for h in heroes):
+            def _enrich_one(h: HeroEntry) -> HeroEntry:
+                if h.squarehead_url is not None:
+                    return h
+                sq_url = _fetch_hero_squarehead_url(sess, base_url, h.hero_id)
+                if not sq_url:
+                    return h
+                return HeroEntry(h.hero_id, h.name, h.safe_name, h.head_url, sq_url)
+
+            with ThreadPoolExecutor(max_workers=min(3, max_workers)) as pool:
+                heroes = list(pool.map(_enrich_one, heroes))
         equipment = parse_equipment_payload(equip_records)
         spells = parse_spells_payload(spell_records)
         emblems = parse_emblems_payload(emblem_records)
@@ -391,6 +447,8 @@ def sync_catalog(
             for h in heroes:
                 if h.head_url:
                     jobs.append((h.head_url, assets_root / "heroes" / f"{h.safe_name}.png"))
+                if h.squarehead_url:
+                    jobs.append((h.squarehead_url, assets_root / "heroes_square" / f"{h.safe_name}.png"))
             for item in equipment:
                 if item.icon_url:
                     jobs.append((item.icon_url, assets_root / "items" / f"{item.equip_id}.png"))
