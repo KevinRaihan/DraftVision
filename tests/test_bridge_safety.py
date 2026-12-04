@@ -219,3 +219,39 @@ def test_t0144_broadcast_tags_initials_unknown_neutral_contradictions_and_recomp
     f2 = DraftResult("ONIC", "AE", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.90)
     agg = aggregate_draft_sequence([(1.0, f1), (2.0, f2)])
     assert agg.red_team == "AE"
+
+
+def test_t0148_team_veto_applies_to_side_unknown_unordered_matches(tmp_path):
+    """Contradicting team hints must also veto side_known=0 (fp_unordered) matches (T-0148)."""
+    dp_path = tmp_path / "mlbb_unord_veto.db"
+    dp = _dp_db(dp_path)
+    blue2 = ["Harith", "Grock", "Fanny", "Pharsa", "Arlott"]
+    red2 = ["Kimmy", "Yu Zhong", "Lancelot", "Chou", "Angela"]
+    dp.execute(
+        "INSERT INTO game VALUES ('g_unord', 'M6', '2024-12-15', 'Team Liquid ID', 'Fnatic ONIC PH', 0, 1, ?, ?, '[]', '[]')",
+        (json.dumps(blue2), json.dumps(red2)),
+    )
+    dp.execute(
+        "INSERT INTO game VALUES ('g_other', 'MPL ID S16', '2025-11-01', 'ONIC', 'Alter Ego', 1, 1, ?, ?, '[]', '[]')",
+        (json.dumps(["Fanny", "Tigreal", "Ling", "Kagura", "Chou"]), json.dumps(["Beatrix", "Khufra", "Nolan", "Valentina", "Terizla"])),
+    )
+    dp.commit()
+
+    # Side-swapped picks -> fp_picks does NOT match, only fp_unordered matches g_unord (side_known=0).
+    swapped_fps = draft_fingerprints(red2, blue2)
+    matched = find_draftpicks_game_key(
+        dp,
+        fp_picks=swapped_fps.fp_picks,
+        fp_unordered=swapped_fps.fp_unordered,
+        team_hints=("TLID", "FNOP"),
+    )
+    assert matched.game_key == "g_unord" and matched.match_method == "fp_unordered"
+
+    vetoed = find_draftpicks_game_key(
+        dp,
+        fp_picks=swapped_fps.fp_picks,
+        fp_unordered=swapped_fps.fp_unordered,
+        team_hints=("ONIC", "Alter Ego"),
+    )
+    assert vetoed.game_key is None
+    dp.close()

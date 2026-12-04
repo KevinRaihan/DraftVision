@@ -17,6 +17,7 @@ from draftvision.detectors.items import (
 )
 from draftvision.profiles import load_profile
 from draftvision.schema import open_db
+from tests._local import require_local_paths
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CATALOG_PATH = REPO_ROOT / "data" / "catalog" / "catalog.json"
@@ -27,10 +28,11 @@ M6_1020 = REPO_ROOT / "outputs" / "item_keyframes" / "m6_1020.jpg"
 
 
 def _load_live_or_skip():
-    assert CATALOG_PATH.exists() and ITEMS_DIR.exists(), "Run draftvision sync-assets first"
+    require_local_paths(CATALOG_PATH, ITEMS_DIR, hint="Run draftvision sync-assets first.")
     return ItemCatalogIndex.from_catalog_json(CATALOG_PATH)
 
 
+@pytest.mark.local
 def test_build_path_diffing_t1_and_t2_boots_immortality_and_strict_match_name():
     cat = _load_live_or_skip()
 
@@ -60,6 +62,7 @@ def test_build_path_diffing_t1_and_t2_boots_immortality_and_strict_match_name():
     assert cat.match_name("Warrior Bootx") is None
 
 
+@pytest.mark.local
 def test_item_template_matcher_empty_gate_offset_search_and_2stage_boots():
     cat = _load_live_or_skip()
     matcher = ItemTemplateMatcher(ITEMS_DIR, cat, size=32)
@@ -78,6 +81,7 @@ def test_item_template_matcher_empty_gate_offset_search_and_2stage_boots():
     assert res.equip_id == 3005 and res.item_name == "Windtalker"
 
 
+@pytest.mark.local
 def test_player_inventory_tracker_guards_partial_slots_midgame_baseline_multicopy_and_reruns():
     cat = _load_live_or_skip()
     tr = PlayerInventoryTracker("blue", 0, cat, hero="Fanny", debounce_frames=2, toast_dedup_window_s=8.0)
@@ -135,11 +139,9 @@ def test_player_inventory_tracker_guards_partial_slots_midgame_baseline_multicop
     conn.close()
 
 
-@pytest.mark.skipif(
-    not (MPL_GF_10200.exists() and MPL_GF_10400.exists() and M6_1020.exists()),
-    reason="Real broadcast item toast frames not present",
-)
+@pytest.mark.local
 def test_real_broadcast_item_toasts_zero_fp_across_live_mpl_and_m6_frames():
+    require_local_paths(MPL_GF_10200, MPL_GF_10400, M6_1020, CATALOG_PATH, ITEMS_DIR)
     cat = _load_live_or_skip()
     matcher = ItemTemplateMatcher(ITEMS_DIR, cat, size=32)
 

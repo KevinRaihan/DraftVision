@@ -19,20 +19,21 @@ from draftvision.detectors.items import (
 )
 from draftvision.profiles import load_profile
 from draftvision.schema import open_db
+from tests._local import require_local_paths
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+CATALOG_PATH = REPO_ROOT / "data" / "catalog" / "catalog.json"
+ITEMS_DIR = REPO_ROOT / "data" / "assets" / "items"
 M6_1200 = REPO_ROOT / "outputs" / "calibrate_m6_postgame" / "frame_1200s.png"
 M6_780 = REPO_ROOT / "outputs" / "item_scan" / "m6_780s.png"
 M6_840 = REPO_ROOT / "outputs" / "item_keyframes" / "m6_840.jpg"
 GF_10200 = REPO_ROOT / "outputs" / "mpl_s16_gf" / "gf_10200.png"
 
-HAVE_FRAMES = all(p.exists() for p in (M6_1200, M6_780, M6_840, GF_10200))
-HAVE_ASSETS = (REPO_ROOT / "data" / "assets" / "items").exists() and (REPO_ROOT / "data" / "catalog" / "catalog.json").exists()
-
 
 def _detector():
-    catalog = ItemCatalogIndex.from_catalog_json(REPO_ROOT / "data" / "catalog" / "catalog.json")
-    matcher = ItemTemplateMatcher(REPO_ROOT / "data" / "assets" / "items", catalog, size=32)
+    require_local_paths(CATALOG_PATH, ITEMS_DIR)
+    catalog = ItemCatalogIndex.from_catalog_json(CATALOG_PATH)
+    matcher = ItemTemplateMatcher(ITEMS_DIR, catalog, size=32)
     profile = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
     return MatchItemToastDetector(profile, matcher), profile, matcher
 
@@ -45,8 +46,9 @@ def _paste(base: np.ndarray, source: np.ndarray, profile, side: str, slot: int) 
     return out
 
 
-@pytest.mark.skipif(not (HAVE_FRAMES and HAVE_ASSETS), reason="real frames or item assets missing")
+@pytest.mark.local
 def test_enlarged_popup_identified_by_zoomed_search():
+    require_local_paths(GF_10200, CATALOG_PATH, ITEMS_DIR)
     _, profile, matcher = _detector()
     frame = cv2.imread(str(GF_10200))
     gf_profile = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16_gf.yaml")
@@ -57,8 +59,9 @@ def test_enlarged_popup_identified_by_zoomed_search():
     assert result.item_name == "Magic Boots"
 
 
-@pytest.mark.skipif(not (HAVE_FRAMES and HAVE_ASSETS), reason="real frames or item assets missing")
+@pytest.mark.local
 def test_unidentifiable_toast_counted_once_and_quiet_frames_not_counted():
+    require_local_paths(M6_1200, M6_840, CATALOG_PATH, ITEMS_DIR)
     detector, profile, _ = _detector()
     base = cv2.imread(str(M6_1200))
     toast_src = cv2.imread(str(M6_840))
@@ -75,8 +78,9 @@ def test_unidentifiable_toast_counted_once_and_quiet_frames_not_counted():
     assert detector.unresolved_toast_count == 1
 
 
-@pytest.mark.skipif(not (HAVE_FRAMES and HAVE_ASSETS), reason="real frames or item assets missing")
+@pytest.mark.local
 def test_identified_toast_emits_event_and_is_not_counted_unresolved():
+    require_local_paths(M6_1200, M6_780, CATALOG_PATH, ITEMS_DIR)
     detector, profile, _ = _detector()
     base = cv2.imread(str(M6_1200))
     toast_src = cv2.imread(str(M6_780))
@@ -91,8 +95,10 @@ def test_identified_toast_emits_event_and_is_not_counted_unresolved():
     assert detector.unresolved_toast_count == 0
 
 
+@pytest.mark.local
 def test_toast_action_is_neutral_until_inventory_says_otherwise():
-    catalog = ItemCatalogIndex.from_catalog_json(REPO_ROOT / "data" / "catalog" / "catalog.json")
+    require_local_paths(CATALOG_PATH)
+    catalog = ItemCatalogIndex.from_catalog_json(CATALOG_PATH)
     tracker = PlayerInventoryTracker("blue", 0, catalog)
     # 3203 Antique... use an item with components: Glowing Wand 3105 builds from components.
     wand = 3105
@@ -113,8 +119,10 @@ def test_toast_action_is_neutral_until_inventory_says_otherwise():
     assert ev.source == "reconciled"
 
 
+@pytest.mark.local
 def test_overlapping_windows_store_one_row_and_corrections_replace():
-    catalog = ItemCatalogIndex.from_catalog_json(REPO_ROOT / "data" / "catalog" / "catalog.json")
+    require_local_paths(CATALOG_PATH)
+    catalog = ItemCatalogIndex.from_catalog_json(CATALOG_PATH)
 
     def toast(clock, equip, conf=0.85):
         t = PlayerInventoryTracker("blue", 0, catalog)
@@ -135,8 +143,10 @@ def test_overlapping_windows_store_one_row_and_corrections_replace():
     conn.close()
 
 
+@pytest.mark.local
 def test_same_key_later_run_keeps_earlier_clock_and_best_confidence():
-    catalog = ItemCatalogIndex.from_catalog_json(REPO_ROOT / "data" / "catalog" / "catalog.json")
+    require_local_paths(CATALOG_PATH)
+    catalog = ItemCatalogIndex.from_catalog_json(CATALOG_PATH)
 
     def toast(clock, conf):
         t = PlayerInventoryTracker("blue", 0, catalog)

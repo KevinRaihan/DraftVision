@@ -17,3 +17,10 @@ uv run draftvision init-db --db data/draftvision.db
 uv run draftvision sync-assets --out data/catalog --assets-dir data/assets
 uv run draftvision calibrate --vod "<local.mp4 or YouTube URL>" --profile profiles/mpl_id_s16.yaml --out outputs/calibrate --timestamps 300
 ```
+
+## Running tests
+
+Tests that depend on gitignored local screenshots (`outputs/`), synced icons/catalog (`data/`), or a local DraftPicks database are marked `@pytest.mark.local`:
+
+- **Fresh clone / CI:** `uv run pytest` runs all clone-safe unit tests and reports missing `local` tests as **skipped** (not run, never passed). Use `uv run pytest -m "not local"` to deselect them explicitly.
+- **Full local verification:** `uv run pytest --require-local` (or `DRAFTVISION_REQUIRE_LOCAL=1 uv run pytest`) requires every local asset to be present and **fails** if any file is missing instead of skipping.

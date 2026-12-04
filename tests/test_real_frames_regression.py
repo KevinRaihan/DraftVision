@@ -26,22 +26,19 @@ from draftvision.profiles import detect_profile_from_frame, load_profile, load_p
 from draftvision.scene import SceneStateMachine, observe_frame
 
 
+from tests._local import require_local_paths
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUTPUTS_DIR = REPO_ROOT / "outputs"
 ASSETS_DIR = REPO_ROOT / "data" / "assets"
 
 
 def _require_path(path: Path) -> Path:
-    if path.exists():
-        return path
-    msg = (
-        f"Missing local real-frame regression fixture: {path}. "
-        "Run calibration frame capture or verify outputs/ and data/assets/ are populated. "
-        "(Set DRAFTVISION_ALLOW_MISSING_REAL_FRAMES=1 to skip in artifact-free CI.)"
+    require_local_paths(
+        path,
+        hint="Run calibration frame capture or verify outputs/ and data/assets/ are populated.",
     )
-    if os.environ.get("DRAFTVISION_ALLOW_MISSING_REAL_FRAMES") == "1":
-        pytest.skip(msg)
-    pytest.fail(msg)
+    return path
 
 
 @pytest.fixture(scope="module")
@@ -62,6 +59,7 @@ def _clock_reader(rapid: RapidOCREngine):
     return _read
 
 
+@pytest.mark.local
 def test_mpl_s16_gf_profile_autodetect_scene_and_hud_real_frames(rapid_engine, profile_registry):
     """T-0125: Real observe_frame + SceneStateMachine (no forced IN_GAME) across all 6 MPL S16 GF frames."""
     gf_dir = _require_path(OUTPUTS_DIR / "mpl_s16_gf")
@@ -111,6 +109,7 @@ def test_mpl_s16_gf_profile_autodetect_scene_and_hud_real_frames(rapid_engine, p
     assert valid_count == 6
 
 
+@pytest.mark.local
 def test_m6_and_mpl_showmatch_live_hud_and_scene_real_frames(rapid_engine):
     """T-0123: Real-frame HUD + Scene regression on M6 World GF G5 and MPL S16 Showmatch."""
     read_clock = _clock_reader(rapid_engine)
@@ -145,6 +144,7 @@ def test_m6_and_mpl_showmatch_live_hud_and_scene_real_frames(rapid_engine):
     assert (hud2700.blue_turrets, hud2700.red_turrets) == (4, 1)
 
 
+@pytest.mark.local
 def test_m6_real_frame_spells_and_item_toasts(rapid_engine):
     """T-0123: Real-frame battle spell + ult + item toast regression."""
     spells_dir = _require_path(ASSETS_DIR / "spells")
@@ -226,6 +226,7 @@ def test_cli_returns_nonzero_when_zero_valid_frames(tmp_path, capsys):
     assert payload["error"]
 
 
+@pytest.mark.local
 def test_t0132_mpl_gf_all_36_counters_and_zero_false_red_turtles_on_live_clips(tmp_path):
     """T-0132: single persistent HUDReader reads >=33/36 MPL GF counters with 0 wrong and 0 invented red Turtles on real clips."""
     from draftvision.pipeline import analyze_match

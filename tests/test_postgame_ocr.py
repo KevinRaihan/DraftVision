@@ -1,3 +1,5 @@
+import pytest
+
 from draftvision.ocr.draft import HeroResolver
 from draftvision.ocr.engines import OCRBox
 from draftvision.ocr.postgame import parse_postgame_lines, reconcile_postgame_with_hud, save_postgame_to_db
@@ -197,19 +199,19 @@ def test_t0120_empty_hero_damage_stays_null_without_shifting_damage_taken_and_po
     conn.close()
 
 
+@pytest.mark.local
 def test_t0120_real_mpl_s16_gf_postgame_screen_10_of_10():
     """T-0120 real-frame proof on MPL ID S16 Grand Finals Game 1 results screen (mpl_11735s.png)."""
     from pathlib import Path
     import cv2
-    import pytest
     from draftvision.ocr.postgame import parse_postgame_frame
     from draftvision.profiles import load_profile
+    from tests._local import require_local_paths
 
     repo = Path(__file__).resolve().parent.parent
     img_path = repo / "outputs" / "phase3_cal" / "mpl_11735s.png"
     cat_path = repo / "data" / "catalog" / "catalog.json"
-    if not (img_path.exists() and cat_path.exists()):
-        pytest.skip("Real MPL S16 GF post-game frame not present")
+    require_local_paths(img_path, cat_path)
 
     prof = load_profile(repo / "profiles" / "mpl_id_s16_gf.yaml")
     resolver = HeroResolver.from_catalog(cat_path)

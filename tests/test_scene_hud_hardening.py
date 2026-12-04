@@ -6,6 +6,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from draftvision.detectors.spells import SpellEvent, save_spell_events_to_db
 from draftvision.events import (
@@ -122,19 +123,24 @@ def test_t0121_single_false_draft_frame_does_not_split_game_and_real_m6_1140_not
         d_draft = fsm.step(SceneObservation(10 + j, 50.0 + j, has_minimap=False, has_draft_ui=True))
     assert d_draft.game_index == 1 and fsm.high_water_clock_s is None
 
-    # Real M6 frame_1140s.png must NEVER trigger detect_draft_banner_heuristic (even if minimap is masked!).
-    if M6_1140.exists() and M6_300.exists():
-        m6 = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
-        img1140 = cv2.imread(str(M6_1140), cv2.IMREAD_COLOR)
-        img300 = cv2.imread(str(M6_300), cv2.IMREAD_COLOR)
-        assert detect_draft_banner_heuristic(img300, m6) is True
-        assert detect_draft_banner_heuristic(img1140, m6) is False
-        # Even if the minimap ROI is blacked out on a live glitch frame, ult pips prevent false DRAFT!
-        masked = img1140.copy()
-        h, w = masked.shape[:2]
-        x1, y1, x2, y2 = m6.get("spatial", "minimap").to_pixels(w, h)
-        masked[y1:y2, x1:x2] = 0
-        assert detect_draft_banner_heuristic(masked, m6) is False
+
+@pytest.mark.local
+def test_t0121_real_m6_1140_not_draft_even_with_masked_minimap():
+    """T-0121 local check: real M6 frame_1140s.png never triggers draft heuristic even if minimap is masked."""
+    from tests._local import require_local_paths
+
+    require_local_paths(M6_1140, M6_300)
+    m6 = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    img1140 = cv2.imread(str(M6_1140), cv2.IMREAD_COLOR)
+    img300 = cv2.imread(str(M6_300), cv2.IMREAD_COLOR)
+    assert detect_draft_banner_heuristic(img300, m6) is True
+    assert detect_draft_banner_heuristic(img1140, m6) is False
+    # Even if the minimap ROI is blacked out on a live glitch frame, ult pips prevent false DRAFT!
+    masked = img1140.copy()
+    h, w = masked.shape[:2]
+    x1, y1, x2, y2 = m6.get("spatial", "minimap").to_pixels(w, h)
+    masked[y1:y2, x1:x2] = 0
+    assert detect_draft_banner_heuristic(masked, m6) is False
 
 
 def test_t0121_poisoned_4frame_clock_anchor_undone_when_true_clock_advances_and_detectors_work():

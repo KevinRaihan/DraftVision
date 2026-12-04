@@ -320,8 +320,11 @@ def test_ult_pip_debounce_and_sqlite_v020_persistence() -> None:
     conn.close()
 
 
-@pytest.mark.skipif(not SPELLS_DIR.exists(), reason="Synced battle spell icons not present")
+@pytest.mark.local
 def test_spell_template_matcher_all_12_canonical_icons() -> None:
+    from tests._local import require_local_paths
+
+    require_local_paths(SPELLS_DIR)
     matcher = SpellTemplateMatcher(SPELLS_DIR)
     assert matcher.template_count == 17  # 12 canonical + 5 Retribution variants
     for spec in BATTLE_SPELLS:
@@ -333,11 +336,11 @@ def test_spell_template_matcher_all_12_canonical_icons() -> None:
         assert res.confidence >= 0.98
 
 
-@pytest.mark.skipif(
-    not (SPELLS_DIR.exists() and M6_FRAME.exists() and MPL_FRAME.exists()),
-    reason="Live calibration frames or spell assets not present",
-)
+@pytest.mark.local
 def test_live_m6_and_mpl_s16_frames_exact_ult_cooldown_and_spell_identity() -> None:
+    from tests._local import require_local_paths
+
+    require_local_paths(SPELLS_DIR, M6_FRAME, MPL_FRAME)
     matcher = SpellTemplateMatcher(SPELLS_DIR)
 
     expectations = [
@@ -394,12 +397,12 @@ def test_live_m6_and_mpl_s16_frames_exact_ult_cooldown_and_spell_identity() -> N
     assert is_countdown_consistent_with_radial(1, "Inspire", 0.0) is True
 
 
-@pytest.mark.skipif(
-    not (SPELLS_DIR.exists() and M6_FRAME.exists()),
-    reason="Live calibration frame or spell assets not present",
-)
+@pytest.mark.local
 def test_t0118_real_m6_720_countdown_digits_arbitrated_by_radial() -> None:
     from draftvision.ocr.engines import RapidOCREngine
+    from tests._local import require_local_paths
+
+    require_local_paths(SPELLS_DIR, M6_FRAME)
 
     profile = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
     tracker = MatchSpellTracker(

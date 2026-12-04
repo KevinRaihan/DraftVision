@@ -34,3 +34,7 @@ packages = ["src/draftvision"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "local: tests requiring gitignored local frames, clips, synced assets, or external databases",
+]

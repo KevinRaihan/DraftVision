@@ -6,14 +6,17 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from draftvision.detectors.spells import (
     MatchSpellTracker,
     PlayerSpellTracker,
+    SpellEvent,
     SpellSlotReading,
     SpellTemplateMatcher,
     save_spell_events_to_db,
 )
+from tests._local import require_local_paths
 from draftvision.ocr.engines import RapidOCREngine
 from draftvision.profiles import load_profile
 from draftvision.schema import open_db
@@ -91,9 +94,10 @@ def test_t0116_one_cast_plus_four_cutaways_and_overlapping_rerun_gives_one_row()
     conn.close()
 
 
+@pytest.mark.local
 def test_t0116_60_percent_darkened_real_frame_and_covered_card_emit_zero_fake_events():
     """T-0116: darkening real M6 frame_720s.png to 60% for 2 frames produces 0 fake casts and 0 fake ults."""
-    assert M6_720.exists() and SPELLS_DIR.exists()
+    require_local_paths(M6_720, SPELLS_DIR)
     prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
     img = cv2.imread(str(M6_720), cv2.IMREAD_COLOR)
     assert img is not None
@@ -197,9 +201,10 @@ def test_t0116_4000_floored_clock_casts_zero_misses_for_both_spell_and_ult():
     assert misses_ult == 0
 
 
+@pytest.mark.local
 def test_t0116_round10_real_frames_m6_1140_and_1200_spells_and_ults():
     """Round 10 audit check: verify real spell & ult detection on M6 1140s and 1200s (beyond tuned 720s)."""
-    assert M6_1140.exists() and M6_1200.exists() and SPELLS_DIR.exists()
+    require_local_paths(M6_1140, M6_1200, SPELLS_DIR)
     prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
     matcher = SpellTemplateMatcher(SPELLS_DIR)
     rapid = RapidOCREngine()
@@ -334,40 +339,42 @@ def test_t0135_g1_covered_card_recovers_on_darker_real_m6_frames_and_t0118_two_a
         )
     assert tr_unres.has_open_unresolved_cooldown is True
 
-    # T-0118: M6 1140s seeded red4 Flicker 109 MUST be kept (radial ~0.9167, previously discarded as 0.4167!).
-    if M6_1140.exists() and M6_1200.exists() and SPELLS_DIR.exists():
-        prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
-        matcher = SpellTemplateMatcher(SPELLS_DIR)
-        rapid = RapidOCREngine()
-        st_seed = MatchSpellTracker(
-            prof,
-            matcher=matcher,
-            read_line_fn=rapid.read_line,
-            seeded_spells={("red", 4): "Flicker", ("red", 3): "Retribution"},
-        )
-        by_s = {(r.side, r.slot): r for r in st_seed.read_frame_slots(cv2.imread(str(M6_1140)))}
-        assert by_s[("red", 4)].remaining_cd_s == 109
-        assert by_s[("red", 4)].radial_remaining_frac is not None and by_s[("red", 4)].radial_remaining_frac >= 0.85
-        assert by_s[("red", 3)].remaining_cd_s == 19
 
-        # T-0135 (G1): M6 1200s (5s) -> darker real M6 770s (30s) must NOT leave any readable player stuck covered!
-        m6_770 = REPO_ROOT / "outputs" / "item_scan" / "m6_770s.png"
-        if m6_770.exists():
-            im1200 = cv2.imread(str(M6_1200))
-            im770 = cv2.imread(str(m6_770))
-            t_g1 = MatchSpellTracker(prof, matcher=matcher)
-            occ = []
-            for k in range(40):
-                im = im1200 if k < 10 else im770
-                rd, _ = t_g1.process_frame(im, scene="IN_GAME", vod_time_s=k * 0.5, game_clock_s=float(300 + k // 2))
-                occ.append(sum(r.occluded for r in rd))
-            assert occ[15:] == [0] * len(occ[15:]), f"Readable player stayed covered: {occ[10:]}"
+@pytest.mark.local
+def test_t0135_real_m6_1140_countdown_and_g1_darker_frame_recovery():
+    """T-0118/T-0135 local check: M6 1140s seeded countdowns kept and darker M6 770s recovers cleanly (G1)."""
+    m6_770 = REPO_ROOT / "outputs" / "item_scan" / "m6_770s.png"
+    require_local_paths(M6_1140, M6_1200, m6_770, SPELLS_DIR)
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    matcher = SpellTemplateMatcher(SPELLS_DIR)
+    rapid = RapidOCREngine()
+    st_seed = MatchSpellTracker(
+        prof,
+        matcher=matcher,
+        read_line_fn=rapid.read_line,
+        seeded_spells={("red", 4): "Flicker", ("red", 3): "Retribution"},
+    )
+    by_s = {(r.side, r.slot): r for r in st_seed.read_frame_slots(cv2.imread(str(M6_1140)))}
+    assert by_s[("red", 4)].remaining_cd_s == 109
+    assert by_s[("red", 4)].radial_remaining_frac is not None and by_s[("red", 4)].radial_remaining_frac >= 0.85
+    assert by_s[("red", 3)].remaining_cd_s == 19
+
+    # T-0135 (G1): M6 1200s (5s) -> darker real M6 770s (30s) must NOT leave any readable player stuck covered!
+    im1200 = cv2.imread(str(M6_1200))
+    im770 = cv2.imread(str(m6_770))
+    t_g1 = MatchSpellTracker(prof, matcher=matcher)
+    occ = []
+    for k in range(40):
+        im = im1200 if k < 10 else im770
+        rd, _ = t_g1.process_frame(im, scene="IN_GAME", vod_time_s=k * 0.5, game_clock_s=float(300 + k // 2))
+        occ.append(sum(r.occluded for r in rd))
+    assert occ[15:] == [0] * len(occ[15:]), f"Readable player stayed covered: {occ[10:]}"
 
 
+@pytest.mark.local
 def test_t0135_cli_e2e_single_cast_with_unreadable_clock_and_overlapping_reruns_stays_one_row(tmp_path):
     """T-0135 (cli_e2e): real analyze-spells CLI on 2fps clip with unreadable clock + rerun + overlap stores 1 row."""
-    if not (M6_1200.exists() and SPELLS_DIR.exists()):
-        return
+    require_local_paths(M6_1200, SPELLS_DIR)
     import contextlib
     import io
     import json
@@ -445,15 +452,14 @@ def test_t0135_cli_e2e_single_cast_with_unreadable_clock_and_overlapping_reruns_
     assert float(rows[0][4]) >= 0.70
 
 
+@pytest.mark.local
 def test_t0143_broadcast_panels_and_wipes_never_invent_casts_on_real_clips():
     """T-0143: broadcast panels & full-screen wipes over player cards emit 0 invented casts while keeping true casts."""
-    import pytest
     from draftvision.video import stream_frames
 
     gf_clip = REPO_ROOT / "outputs" / "clips" / "mpl_s16_gf_10390_10420.mp4"
     m6_clip = REPO_ROOT / "outputs" / "clips" / "m6_g5_700_790.mp4"
-    if not (gf_clip.exists() and m6_clip.exists() and SPELLS_DIR.exists()):
-        pytest.skip("real clips or spell assets not present")
+    require_local_paths(gf_clip, m6_clip, SPELLS_DIR)
 
     matcher = SpellTemplateMatcher(SPELLS_DIR)
 
@@ -494,3 +500,153 @@ def test_t0143_broadcast_panels_and_wipes_never_invent_casts_on_real_clips():
         assert invented == [], f"M6 panel/wipe invented cast at {side}{slot} t={bad_t}: {invented}"
     assert any(e.side == "red" and e.hud_slot == 0 and e.event_type == "ULT_USED" and abs(e.vod_time_s - 11.0) <= 1.0 for e in m6_evs)
     assert any(e.side == "red" and e.hud_slot == 1 and e.event_type == "ULT_USED" and abs(e.vod_time_s - 25.0) <= 1.0 for e in m6_evs)
+
+
+def test_t0148_db_covering_row_dedups_and_enriches_overlapping_cast():
+    """A later overlapping-window cast inside an already-stored cooldown merges onto the covering DB row (T-0148)."""
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m_cov', 'm6_world')")
+    ev1 = SpellEvent(
+        side="blue",
+        slot=None,
+        hud_slot=0,
+        hero=None,
+        spell_name="Flicker",
+        event_type="SPELL_USED",
+        vod_time_s=200.0,
+        game_clock_s=100.0,
+        t_cast_s=100.0,
+        t_cast_min_s=99.0,
+        t_cast_max_s=101.0,
+        observed_cd_s=120.0,
+        estimated_ready_s=220.0,
+        cooldown_source="observed_edge",
+        confidence=0.92,
+        game_index=0,
+    )
+    ev2 = SpellEvent(
+        side="blue",
+        slot=2,
+        hud_slot=0,
+        hero="Carmilla",
+        spell_name="Flicker",
+        event_type="SPELL_USED",
+        vod_time_s=240.0,
+        game_clock_s=140.0,
+        t_cast_s=140.0,
+        t_cast_min_s=139.0,
+        t_cast_max_s=141.0,
+        observed_cd_s=None,
+        estimated_ready_s=None,
+        cooldown_source="observed_edge",
+        confidence=0.88,
+        game_index=0,
+    )
+    save_spell_events_to_db(conn, "m_cov", [ev1])
+    save_spell_events_to_db(conn, "m_cov", [ev2])
+    rows = conn.execute(
+        "SELECT slot, hero, t_cast_s, estimated_ready_s FROM vod_spell_events WHERE match_id='m_cov'"
+    ).fetchall()
+    conn.close()
+    assert len(rows) == 1
+    assert tuple(rows[0]) == (2, "Carmilla", 100.0, 220.0)
+
+
+def test_t0148_two_agreeing_countdowns_reject_decreasing_disagreement():
+    """Decreasing readings whose implied ready times differ by > ready_tol_s must NOT confirm (T-0148)."""
+    tr = PlayerSpellTracker("blue", 0, spell_name="Flicker")
+    for t in (10.0, 11.0):
+        tr.update(_r(on_cd=False), scene="IN_GAME", vod_time_s=t, game_clock_s=t)
+    # Emit open cast with unread countdown first.
+    evs = []
+    evs.extend(tr.update(_r(on_cd=True, rem=None), scene="IN_GAME", vod_time_s=12.0, game_clock_s=12.0))
+    evs.extend(tr.update(_r(on_cd=True, rem=None), scene="IN_GAME", vod_time_s=13.0, game_clock_s=13.0))
+    assert len(evs) == 1 and evs[0].estimated_ready_s is None
+    # 100 at t=14 -> ready=114; 70 at t=15 -> ready=85 (decreasing, so neither is pruned, but |85-114|=29 > 2s!).
+    tr.update(_r(on_cd=True, rem=100), scene="IN_GAME", vod_time_s=14.0, game_clock_s=14.0)
+    tr.update(_r(on_cd=True, rem=70), scene="IN_GAME", vod_time_s=15.0, game_clock_s=15.0)
+    assert evs[0].estimated_ready_s is None
+    # Next frame 69 at t=16 -> ready=85 (agrees with 70 at t=15 within 2s) -> fills open cast!
+    tr.update(_r(on_cd=True, rem=69), scene="IN_GAME", vod_time_s=16.0, game_clock_s=16.0)
+    assert evs[0].estimated_ready_s == 85.0
+
+
+def test_t0148_unresolved_cooldown_cycle_increments_count_on_close():
+    """Finishing an unknown-spell cooldown cycle (>=2 frames on CD) increments unresolved_cooldown_count (T-0148)."""
+    tr = PlayerSpellTracker("red", 1, spell_name=None)
+    for t in (20.0, 21.0, 22.0):
+        tr.update(
+            SpellSlotReading("red", 1, None, None, 0.0, True, 2.2, 80.0, None, 0.0, False, 0.0),
+            scene="IN_GAME",
+            vod_time_s=t,
+            game_clock_s=t,
+        )
+    assert tr.has_open_unresolved_cooldown is True
+    assert tr.unresolved_cooldown_count == 0
+    # Spell returns to ready -> closes the open unresolved cycle and increments counter.
+    for t in (23.0, 24.0):
+        tr.update(
+            SpellSlotReading("red", 1, None, None, 0.0, False, 1.0, 120.0, None, 0.0, False, 0.0),
+            scene="IN_GAME",
+            vod_time_s=t,
+            game_clock_s=t,
+        )
+    assert tr.has_open_unresolved_cooldown is False
+    assert tr.unresolved_cooldown_count == 1
+
+
+def test_t0148_covered_card_blocks_fake_cast_and_recovers_for_real_cast():
+    """Covering a live player card marks it occluded with 0 fake casts, and uncovering recovers detection (T-0148)."""
+    from draftvision.detectors.spells import get_player_strip_boxes
+
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    rng = np.random.default_rng(7)
+    base = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+    # Give every player strip textured portrait/name regions, green ult pips, and bright icons.
+    boxes = get_player_strip_boxes(prof, 1920, 1080)
+    for side in ("blue", "red"):
+        for slot in range(5):
+            px1, py1, px2, py2 = boxes[f"{side}_ult_pips"][slot]
+            sx1, sy1, sx2, sy2 = boxes[f"{side}_spell_icons"][slot]
+            # Textured card region around portrait + name strip.
+            cx1 = max(0, min(px1, sx1) - 80)
+            cx2 = min(1920, max(px2, sx2) + 80)
+            cy1 = max(0, min(py1, sy1) - 35)
+            cy2 = min(1080, max(py2, sy2) + 45)
+            base[cy1:cy2, cx1:cx2] = rng.integers(50, 210, size=(cy2 - cy1, cx2 - cx1, 3), dtype=np.uint8)
+            # Bright green ult pip.
+            base[py1:py2, px1:px2] = (30, 230, 30)
+            # Bright spell icon.
+            base[sy1:sy2, sx1:sx2] = (180, 190, 200)
+
+    tracker = MatchSpellTracker(prof, seeded_spells={("blue", 0): "Flicker"})
+    for t in range(4):
+        rd, evs = tracker.process_frame(base, scene="IN_GAME", vod_time_s=float(t), game_clock_s=100.0 + t)
+        assert evs == []
+        assert all(not r.occluded for r in rd)
+
+    # Cover blue 0 card with a solid broadcast panel (destroys ult pip too) -> occluded=True, 0 fake events!
+    covered = base.copy()
+    px1, py1, px2, py2 = boxes["blue_ult_pips"][0]
+    sx1, sy1, sx2, sy2 = boxes["blue_spell_icons"][0]
+    covered[max(0, sy1 - 40) : sy2 + 50, max(0, sx1 - 60) : sx2 + 120] = (140, 90, 60)
+    for k in range(5):
+        rd, evs = tracker.process_frame(covered, scene="IN_GAME", vod_time_s=10.0 + k, game_clock_s=110.0 + k)
+        b0 = next(r for r in rd if r.side == "blue" and r.slot == 0)
+        assert b0.occluded is True
+        assert evs == []
+
+    # Uncover at 88% brightness -> blue 0 recovers immediately (occluded=False), and dropping ult pip emits ULT_USED!
+    recovered = np.clip(base.astype(np.float32) * 0.88, 0, 255).astype(np.uint8)
+    for k in range(2):
+        rd_rec, evs_rec = tracker.process_frame(recovered, scene="IN_GAME", vod_time_s=20.0 + k, game_clock_s=120.0 + k)
+        assert next(r for r in rd_rec if r.side == "blue" and r.slot == 0).occluded is False
+        assert evs_rec == []
+
+    ult_down = recovered.copy()
+    ult_down[py1:py2, px1:px2] = (35, 35, 35)
+    emitted = []
+    for k in range(3):
+        _, evs = tracker.process_frame(ult_down, scene="IN_GAME", vod_time_s=22.0 + k, game_clock_s=122.0 + k)
+        emitted.extend(evs)
+    assert any(e.side == "blue" and e.hud_slot == 0 and e.event_type == "ULT_USED" for e in emitted)

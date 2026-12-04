@@ -19,8 +19,11 @@ MPL_FRAME = REPO_ROOT / "outputs" / "calibrate_mpl_s16" / "frame_2700s.png"
 M6_FRAME = REPO_ROOT / "outputs" / "calibrate_m6_g5" / "frame_720s.png"
 
 
-@pytest.mark.skipif(not MPL_FRAME.exists(), reason="MPL calibration frame not present")
+@pytest.mark.local
 def test_m6_only_registry_rejects_real_mpl_frame(tmp_path):
+    from tests._local import require_local_paths
+
+    require_local_paths(MPL_FRAME)
     m6 = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
     (tmp_path / "m6_world.yaml").write_text((REPO_ROOT / "profiles" / "m6_world.yaml").read_text())
     registry = load_profile_registry(tmp_path)
@@ -31,8 +34,11 @@ def test_m6_only_registry_rejects_real_mpl_frame(tmp_path):
     assert scores[0].score < 0.65
 
 
-@pytest.mark.skipif(not MPL_FRAME.exists() or not M6_FRAME.exists(), reason="calibration frames not present")
+@pytest.mark.local
 def test_full_registry_picks_right_layout_per_frame():
+    from tests._local import require_local_paths
+
+    require_local_paths(MPL_FRAME, M6_FRAME)
     registry = load_profile_registry(REPO_ROOT / "profiles")
     mpl_frame = cv2.imread(str(MPL_FRAME))
     matched_mpl, _ = detect_profile_from_frame(mpl_frame, registry)
@@ -77,12 +83,15 @@ def test_t0147_shipped_profiles_report_region_season_undetermined_for_tied_layou
     assert region_season_undetermined(registry, registry["m6_world"]) is False
 
 
-@pytest.mark.skipif(not MPL_FRAME.exists(), reason="MPL calibration frame not present")
+@pytest.mark.local
 def test_t0147_detect_profile_cli_reports_undetermined_on_shipped_profiles():
     """detect-profile CLI on real S16 frame returns null region/season and undetermined=True with shipped profiles."""
     import json
     import subprocess
     import sys
+    from tests._local import require_local_paths
+
+    require_local_paths(MPL_FRAME)
 
     proc = subprocess.run(
         [

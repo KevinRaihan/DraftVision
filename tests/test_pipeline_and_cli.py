@@ -116,8 +116,17 @@ def test_ocr_draft_cli_persists_to_db_and_analyze_match_fails_on_blank_video(tmp
     assert payload["error"]
 
 
-@pytest.mark.skipif(not M6_CLIP.exists(), reason="Real M6 clip not present")
+@pytest.mark.local
 def test_analyze_match_single_pass_auto_profile_on_real_m6_clip(tmp_path, capsys):
+    from tests._local import require_local_paths
+
+    require_local_paths(
+        M6_CLIP,
+        REPO_ROOT / "data" / "catalog" / "catalog.json",
+        REPO_ROOT / "data" / "assets" / "heroes",
+        REPO_ROOT / "data" / "assets" / "spells",
+        REPO_ROOT / "data" / "assets" / "items",
+    )
     db_path = tmp_path / "single_pass.db"
     rc = cli_main(
         [
@@ -161,14 +170,15 @@ def test_analyze_match_single_pass_auto_profile_on_real_m6_clip(tmp_path, capsys
     conn.close()
 
 
+@pytest.mark.local
 def test_ocr_draft_and_postgame_attach_to_existing_match_without_source_url_conflict(tmp_path: Path, capsys) -> None:
     """Attaching ocr-draft or ocr-postgame screenshots to an existing VOD match_id keeps original source_url."""
     from draftvision.ocr.hud import ensure_match_row
+    from tests._local import require_local_paths
 
     mpl_pg = REPO_ROOT / "outputs" / "phase3_cal" / "mpl_11735s.png"
     m6_draft = REPO_ROOT / "outputs" / "calibrate_m6_g5" / "frame_300s.png"
-    if not mpl_pg.exists() or not m6_draft.exists():
-        pytest.skip("local screenshot fixtures not present")
+    require_local_paths(mpl_pg, m6_draft, REPO_ROOT / "data" / "catalog" / "catalog.json")
 
     db_path = tmp_path / "attach.db"
     conn = open_db(db_path)
@@ -270,9 +280,11 @@ def test_aggregate_draft_sequence_dedups_same_side_postswap_move() -> None:
     assert agg.red_picks[3].hero == "Khaleed"
 
 
+@pytest.mark.local
 def test_t0136_analyze_match_real_mpl_draft_results_and_m6_lineup_all_10_heroes(tmp_path: Path, capsys) -> None:
     """T-0136 + T-0133 end-to-end CLI proof on real MPL GF and M6 draft + lineup + gameplay + results clips."""
     import subprocess
+    from tests._local import require_local_paths
 
     mpl_files = [
         REPO_ROOT / "outputs" / "phase3_cal" / "mpl_10040s.png",
@@ -286,8 +298,12 @@ def test_t0136_analyze_match_real_mpl_draft_results_and_m6_lineup_all_10_heroes(
         REPO_ROOT / "outputs" / "phase3_cal" / "m6_345s.png",
         REPO_ROOT / "outputs" / "calibrate_m6_g5" / "frame_720s.png",
     ]
-    if not all(p.exists() for p in (*mpl_files, *m6_files)):
-        pytest.skip("local real calibration frames missing")
+    require_local_paths(
+        *mpl_files,
+        *m6_files,
+        REPO_ROOT / "data" / "catalog" / "catalog.json",
+        REPO_ROOT / "data" / "assets" / "heroes",
+    )
 
     def _build_clip(out_mp4: Path, segments: list[tuple[Path, int]]) -> None:
         ins: list[str] = []

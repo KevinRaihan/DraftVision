@@ -58,9 +58,41 @@ def test_match_side_hud_cards_returns_null_when_uncertain_or_ambiguous():
     assert res[("red", 2)].hero == "Chou"
 
 
+def test_t0148_merge_hud_slot_mapping_never_double_uses_canonical_slot(monkeypatch):
+    """merge_hud_slot_mapping must not assign an already-bound canonical_slot to a second HUD card (T-0148)."""
+    import numpy as np
+    from draftvision import hud_slots
+    from draftvision.hud_slots import HudSlotBinding, HudSlotMap, merge_hud_slot_mapping
+
+    profile = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    draft_players = [
+        DraftPlayerRef("blue", i, f"P{i}", f"Hero{i}") for i in range(5)
+    ]
+    existing = HudSlotMap(
+        bindings={
+            ("blue", 0): HudSlotBinding("blue", 0, 2, "P2", "Hero2", "P2", 0.95),
+        }
+    )
+    fresh = HudSlotMap(
+        bindings={
+            ("blue", 0): HudSlotBinding("blue", 0, None, None, None, None, 0.0),
+            ("blue", 1): HudSlotBinding("blue", 1, 2, "P2", "Hero2", "P2", 0.91),
+            ("blue", 2): HudSlotBinding("blue", 2, 4, "P4", "Hero4", "P4", 0.93),
+        }
+    )
+    monkeypatch.setattr(hud_slots, "resolve_hud_slot_mapping", lambda *a, **kw: fresh)
+    merged = merge_hud_slot_mapping(existing, np.zeros((1080, 1920, 3), dtype=np.uint8), profile, draft_players)
+    assert merged.canonical_slot("blue", 0) == 2
+    assert merged.canonical_slot("blue", 1) is None
+    assert merged.canonical_slot("blue", 2) == 4
+
+
+@pytest.mark.local
 def test_m6_draft_to_hud_slot_mapping_resolves_reversed_red_and_wires_spells_and_items():
     """T-0117 real-frame proof: M6 Red HUD is reversed vs Draft; spells & items bind to canonical draft slot."""
-    assert M6_DRAFT_FRAME.exists() and M6_LIVE_FRAME.exists() and CATALOG_PATH.exists()
+    from tests._local import require_local_paths
+
+    require_local_paths(M6_DRAFT_FRAME, M6_LIVE_FRAME, M6_TOAST_FRAME, CATALOG_PATH, ITEMS_DIR)
     profile = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
     resolver = HeroResolver.from_catalog(CATALOG_PATH)
 
@@ -143,15 +175,18 @@ def test_m6_draft_to_hud_slot_mapping_resolves_reversed_red_and_wires_spells_and
     conn.close()
 
 
+@pytest.mark.local
 def test_t0133_preswap_hero_kept_apart_null_slot_without_draft_hud_key_dedup_and_retry(tmp_path: Path, capsys) -> None:
     """T-0133: draft_hero != hero, slot=NULL without draft, hud_slot dedup key prevents duplicates, retry recovers covered cards."""
     from draftvision import cli
     from draftvision.hud_slots import HudSlotMap, merge_hud_slot_mapping
     from draftvision.ocr.draft import PortraitTemplateMatcher
+    from tests._local import require_local_paths
 
     m6_760 = REPO_ROOT / "outputs" / "item_scan" / "m6_760s.png"
-    if not (M6_DRAFT_FRAME.exists() and M6_LIVE_FRAME.exists() and M6_TOAST_FRAME.exists() and m6_760.exists()):
-        pytest.skip("local M6 fixtures not present")
+    require_local_paths(
+        M6_DRAFT_FRAME, M6_LIVE_FRAME, M6_TOAST_FRAME, m6_760, CATALOG_PATH, REPO_ROOT / "data" / "assets" / "heroes"
+    )
 
     profile = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
     resolver = HeroResolver.from_catalog(CATALOG_PATH)

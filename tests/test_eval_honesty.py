@@ -98,9 +98,12 @@ def test_unread_scoreboard_snapshots_count_as_misses():
     assert (r.hud_snapshots_read, r.hud_snapshots_total) == (1, 10)
 
 
-@pytest.mark.skipif(not (GF_CLIP.exists() and GF_TRUTH.exists()), reason="real clip or truth manifest not present")
+@pytest.mark.local
 def test_real_gf_clip_invented_turret_is_scored(tmp_path):
     import draftvision.cli as dv_cli
+    from tests._local import require_local_paths
+
+    require_local_paths(GF_CLIP, GF_TRUTH)
 
     db_file = tmp_path / "gf.db"
     rc = dv_cli.main(

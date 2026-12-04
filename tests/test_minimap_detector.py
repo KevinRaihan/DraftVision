@@ -132,11 +132,11 @@ def test_minimap_visibility_states_analytics_and_sqlite_persistence() -> None:
     conn.close()
 
 
-@pytest.mark.skipif(
-    not (HEROES_DIR.exists() and M6_FRAME.exists() and MPL_ALL18_FRAME.exists()),
-    reason="Synced heroes or live calibration frames not present",
-)
+@pytest.mark.local
 def test_live_m6_hero_tracking_and_mpl_all18_turret_detection() -> None:
+    from tests._local import require_local_paths
+
+    require_local_paths(HEROES_DIR, M6_FRAME, MPL_ALL18_FRAME)
     m6_prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
     m6_im = cv2.imread(str(M6_FRAME), cv2.IMREAD_COLOR)
     assert m6_im is not None
@@ -169,13 +169,13 @@ def test_live_m6_hero_tracking_and_mpl_all18_turret_detection() -> None:
     assert standing >= 16, f"Expected >=16/18 turrets standing at 01:20, got {standing}"
 
 
-@pytest.mark.skipif(
-    not (M6_FRAME.exists() and MPL_ALL18_FRAME.exists()),
-    reason="Real M6 or MPL calibration frames missing",
-)
+@pytest.mark.local
 def test_phase2_skin_exact_hud_portraits_and_live_hud_death_detection():
     """Phase 2: HUD portrait circle death detection + skin-exact minimap tracking with zero base hero assets."""
     from draftvision.detectors.minimap import inspect_hud_portraits
+    from tests._local import require_local_paths
+
+    require_local_paths(M6_FRAME, MPL_ALL18_FRAME)
 
     m6_prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
     m6_im = cv2.imread(str(M6_FRAME), cv2.IMREAD_COLOR)
@@ -224,53 +224,60 @@ def test_t0127_jungles_rerun_preservation_midgame_turrets_swapped_roster_and_zer
     assert (row["visibility"], row["x"], row["y"], row["confidence"]) == ("visible", 0.42, 0.55, 0.91)
     conn.close()
 
-    # 3. Mid-game start reports accurate standing/destroyed counts with ZERO invented TURRET_DESTROYED events.
+
+@pytest.mark.local
+def test_t0127_real_frames_midgame_turrets_swapped_roster_and_zero_phantoms() -> None:
+    """T-0127 local real-frame checks: mid-game turrets, swapped-side roster rejection, and zero phantoms."""
+    from tests._local import require_local_paths
+
     mpl_11200 = REPO_ROOT / "outputs" / "mpl_s16_gf" / "gf_11200.png"
-    if mpl_11200.exists():
-        mpl_prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16.yaml")
-        im = cv2.imread(str(mpl_11200), cv2.IMREAD_COLOR)
-        tr = MinimapHeroTracker(mpl_prof, HEROES_DIR)
-        emitted = []
-        for k in range(5):
-            _, evs = tr.process_frame(im, scene="IN_GAME", is_valid=True, vod_time_s=float(11200 + k), game_clock_s=float(1080 + k))
-            emitted.extend(evs)
-        assert emitted == []
-        assert 9 - tr.turrets.standing_count("red") == 3
-        assert 9 - tr.turrets.standing_count("blue") == 7
+    m6_1200 = REPO_ROOT / "outputs" / "calibrate_m6_postgame" / "frame_1200s.png"
+    require_local_paths(mpl_11200, MPL_ALL18_FRAME, m6_1200, HEROES_DIR)
+
+    # 3. Mid-game start reports accurate standing/destroyed counts with ZERO invented TURRET_DESTROYED events.
+    mpl_prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16.yaml")
+    im = cv2.imread(str(mpl_11200), cv2.IMREAD_COLOR)
+    tr = MinimapHeroTracker(mpl_prof, HEROES_DIR)
+    emitted = []
+    for k in range(5):
+        _, evs = tr.process_frame(im, scene="IN_GAME", is_valid=True, vod_time_s=float(11200 + k), game_clock_s=float(1080 + k))
+        emitted.extend(evs)
+    assert emitted == []
+    assert 9 - tr.turrets.standing_count("red") == 3
+    assert 9 - tr.turrets.standing_count("blue") == 7
 
     # 4. Swapped-side explicit roster is rejected on MPL GF 10200 (0 wrong-side detections).
-    if MPL_ALL18_FRAME.exists() and HEROES_DIR.exists():
-        mpl_prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16.yaml")
-        im = cv2.imread(str(MPL_ALL18_FRAME), cv2.IMREAD_COLOR)
-        swapped = MinimapHeroTracker(
-            mpl_prof,
-            HEROES_DIR,
-            blue_heroes=["Yu Zhong", "Hayabusa", "Kimmy", "Khaleed", "Granger"],
-            red_heroes=["Uranus", "Lancelot", "Pharsa", "Grock", "Harith"],
-        )
-        pts, _ = swapped.process_frame(im, scene="IN_GAME", is_valid=True, vod_time_s=10200.0, game_clock_s=80.0)
-        assert sum(1 for p in pts if p.visibility == "visible") == 0
+    im_all18 = cv2.imread(str(MPL_ALL18_FRAME), cv2.IMREAD_COLOR)
+    swapped = MinimapHeroTracker(
+        mpl_prof,
+        HEROES_DIR,
+        blue_heroes=["Yu Zhong", "Hayabusa", "Kimmy", "Khaleed", "Granger"],
+        red_heroes=["Uranus", "Lancelot", "Pharsa", "Grock", "Harith"],
+    )
+    pts, _ = swapped.process_frame(im_all18, scene="IN_GAME", is_valid=True, vod_time_s=10200.0, game_clock_s=80.0)
+    assert sum(1 for p in pts if p.visibility == "visible") == 0
 
-    # 5. Real M6 frames that previously produced phantom terrain matches (720s, 1140s, 1200s): 0 phantoms!
-    m6_1200 = REPO_ROOT / "outputs" / "m6_postgame" / "frame_1200s.png"
-    if m6_1200.exists() and HEROES_DIR.exists():
-        m6_prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
-        im12 = cv2.imread(str(m6_1200), cv2.IMREAD_COLOR)
-        tr = MinimapHeroTracker(
-            m6_prof,
-            HEROES_DIR,
-            blue_heroes=["Granger", "Carmilla", "Zhuxin", "Hayabusa", "Hilda"],
-            red_heroes=["Irithel", "Khaleed", "Yve", "Alpha", "Edith"],
-        )
-        pts, _ = tr.process_frame(im12, scene="IN_GAME", is_valid=True, vod_time_s=1200.0, game_clock_s=852.0)
-        by_h = {p.hero: p for p in pts}
-        # Previously phantom Carmilla at (0.122, 0.595) and phantom Zhuxin at (0.610, 0.607): neither may appear there!
-        assert not (by_h["Zhuxin"].visibility == "visible" and by_h["Zhuxin"].x is not None and by_h["Zhuxin"].x > 0.50)
-        assert not (by_h["Carmilla"].visibility == "visible" and by_h["Carmilla"].y is not None and by_h["Carmilla"].y < 0.65)
+    # 5. Real M6 1200s frame that previously produced phantom terrain matches: 0 phantoms!
+    m6_prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    im12 = cv2.imread(str(m6_1200), cv2.IMREAD_COLOR)
+    tr12 = MinimapHeroTracker(
+        m6_prof,
+        HEROES_DIR,
+        blue_heroes=["Granger", "Carmilla", "Zhuxin", "Hayabusa", "Hilda"],
+        red_heroes=["Irithel", "Khaleed", "Yve", "Alpha", "Edith"],
+    )
+    pts12, _ = tr12.process_frame(im12, scene="IN_GAME", is_valid=True, vod_time_s=1200.0, game_clock_s=852.0)
+    by_h = {p.hero: p for p in pts12}
+    # Previously phantom Carmilla at (0.122, 0.595) and phantom Zhuxin at (0.610, 0.607): neither may appear there!
+    assert not (by_h["Zhuxin"].visibility == "visible" and by_h["Zhuxin"].x is not None and by_h["Zhuxin"].x > 0.50)
+    assert not (by_h["Carmilla"].visibility == "visible" and by_h["Carmilla"].y is not None and by_h["Carmilla"].y < 0.65)
 
 
-@pytest.mark.skipif(not M6_FRAME.exists(), reason="M6 calibration frame not present")
+@pytest.mark.local
 def test_unseen_heroes_reported_and_pit_read_from_icons() -> None:
+    from tests._local import require_local_paths
+
+    require_local_paths(M6_FRAME, HEROES_DIR)
     tracker = MinimapHeroTracker(
         load_profile(REPO_ROOT / "profiles" / "m6_world.yaml"),
         HEROES_DIR,
@@ -350,28 +357,32 @@ def test_t0142_covered_turret_never_false_destroys_real_conf_and_split_parts_rec
     assert len(rows2) == 1 and json.loads(rows2[0][1])["turret_id"] == "blue_bot_outer"
     conn.close()
 
-    # 2. Real M6 clip at 2 fps: first 35s (clock 5:55..6:30) has blue_bot_outer covered at 6:08 but still standing ->
-    # 0 false destructions; real losses at ~6:45 have reading-derived confidence < 1.0 and never double-fire!
-    clip = REPO_ROOT / "outputs" / "clips" / "m6_g5_700_790.mp4"
-    if clip.exists() and HEROES_DIR.exists():
-        from draftvision.video import stream_frames
 
-        prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
-        mt = MinimapHeroTracker(prof, HEROES_DIR)
-        early_evs = []
-        all_evs = []
-        for f in stream_frames(str(clip), fps=2.0, start_s=0.0, duration_s=75.0):
-            _, evs = mt.process_frame(
-                f.image_bgr,
-                vod_time_s=f.vod_time_s,
-                scene="IN_GAME",
-                is_valid=True,
-                game_clock_s=355.0 + f.vod_time_s,
-            )
-            all_evs.extend(evs)
-            if f.vod_time_s <= 35.0:
-                early_evs.extend(evs)
-        assert early_evs == [], f"False turret destruction while standing: {early_evs}"
-        assert len(all_evs) == len({e.dedup_key for e in all_evs}), f"Duplicate turret loss: {all_evs}"
-        assert len(all_evs) >= 2
-        assert all(ev.confidence is not None and 0.0 < ev.confidence < 1.0 for ev in all_evs)
+@pytest.mark.local
+def test_t0142_real_m6_clip_covered_turret_never_false_destroys_and_real_conf() -> None:
+    """T-0142 local clip check: covered standing turret emits 0 false losses and real losses use reading-derived conf."""
+    from draftvision.video import stream_frames
+    from tests._local import require_local_paths
+
+    clip = REPO_ROOT / "outputs" / "clips" / "m6_g5_700_790.mp4"
+    require_local_paths(clip, HEROES_DIR)
+
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    mt = MinimapHeroTracker(prof, HEROES_DIR)
+    early_evs = []
+    all_evs = []
+    for f in stream_frames(str(clip), fps=2.0, start_s=0.0, duration_s=75.0):
+        _, evs = mt.process_frame(
+            f.image_bgr,
+            vod_time_s=f.vod_time_s,
+            scene="IN_GAME",
+            is_valid=True,
+            game_clock_s=355.0 + f.vod_time_s,
+        )
+        all_evs.extend(evs)
+        if f.vod_time_s <= 35.0:
+            early_evs.extend(evs)
+    assert early_evs == [], f"False turret destruction while standing: {early_evs}"
+    assert len(all_evs) == len({e.dedup_key for e in all_evs}), f"Duplicate turret loss: {all_evs}"
+    assert len(all_evs) >= 2
+    assert all(ev.confidence is not None and 0.0 < ev.confidence < 1.0 for ev in all_evs)

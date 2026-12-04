@@ -49,8 +49,11 @@ def test_fixed_font_digit_matcher_requires_consensus_and_rejects_dissimilar_glyp
     assert matcher.read("m6:counters", crop_7) == (None, 0.0)
 
 
-@pytest.mark.skipif(not M6_FRAME_1200.exists(), reason="M6 1200s calibration frame not present")
+@pytest.mark.local
 def test_frame_1200s_red_turret_never_reads_1_even_from_empty_bank():
+    from tests._local import require_local_paths
+
+    require_local_paths(M6_FRAME_1200)
     prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
     im = cv2.imread(str(M6_FRAME_1200), cv2.IMREAD_COLOR)
     assert im is not None
@@ -208,11 +211,13 @@ def test_first_counter_reading_never_invents_preclip_events_and_subsequent_rises
     assert [e for e in extract_core_events(baseline) if e.event_type == "TURRET_DESTROYED"] == []
 
 
+@pytest.mark.local
 def test_t0141_reused_hud_reader_reads_red_turret_and_lord_zero_across_real_m6_clip():
     """T-0141: one reused HUDReader must keep reading red_turret=0 and red_lord=0 after learning blue's '0'."""
+    from tests._local import require_local_paths
+
     clip = REPO_ROOT / "outputs" / "clips" / "m6_g5_700_790.mp4"
-    if not clip.exists():
-        pytest.skip("real M6 clip not present")
+    require_local_paths(clip)
     from draftvision.video import stream_frames
 
     prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")

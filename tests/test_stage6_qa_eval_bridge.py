@@ -217,8 +217,11 @@ def test_draftpicks_bridge_fingerprint_join_ambiguity_and_isolated_export(tmp_pa
     verify.close()
 
 
-@pytest.mark.skipif(not LIVE_DRAFTPICKS_DB.exists(), reason="Local DraftPicks mlbb.db not present")
+@pytest.mark.local
 def test_live_readonly_fingerprint_join_against_real_draftpicks_mlbb_db() -> None:
+    from tests._local import require_local_paths
+
+    require_local_paths(LIVE_DRAFTPICKS_DB)
     conn = sqlite3.connect(f"file:{LIVE_DRAFTPICKS_DB}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     blue = ["Granger", "Carmilla", "Zhuxin", "Hayabusa", "Hilda"]

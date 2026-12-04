@@ -377,7 +377,7 @@ def merge_hud_slot_mapping(
             if cand is not None and cand.canonical_slot is not None and cand.canonical_slot not in used_canonical:
                 merged[(side, hud_slot)] = cand
                 used_canonical.add(cand.canonical_slot)
-            elif cur is None and cand is not None:
+            elif cur is None and cand is not None and cand.canonical_slot is None:
                 merged[(side, hud_slot)] = cand
     return HudSlotMap(bindings=merged)
 

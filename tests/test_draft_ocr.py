@@ -145,11 +145,11 @@ def test_ban_collision_guard_and_idempotent_save_draft_to_db():
     conn.close()
 
 
-@pytest.mark.skipif(
-    not (M6_DRAFT_FRAME.exists() and CATALOG_PATH.exists() and HEROES_DIR.exists()),
-    reason="M6 draft calibration frame or catalog assets missing",
-)
+@pytest.mark.local
 def test_m6_draft_frame_300s_ban_threshold_rejects_false_lesley():
+    from tests._local import require_local_paths
+
+    require_local_paths(M6_DRAFT_FRAME, CATALOG_PATH, HEROES_DIR)
     prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
     resolver = HeroResolver.from_catalog(CATALOG_PATH)
     matcher = PortraitTemplateMatcher(HEROES_DIR, resolver)

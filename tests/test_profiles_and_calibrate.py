@@ -23,18 +23,22 @@ def test_mpl_profiles_load_and_convert_to_1080p_pixels():
         assert 880 <= x1 <= 960 and 0 <= y1 <= 30 and 60 <= (x2 - x1) <= 100 and 30 <= (y2 - y1) <= 50
         mx1, my1, mx2, my2 = profile.get("spatial", "minimap").to_pixels(1920, 1080)
         assert (mx1, my1) == (0, 0) and 300 <= (mx2 - mx1) <= 360 and 300 <= (my2 - my1) <= 360
+
+
+@pytest.mark.local
+def test_mpl_profile_overlay_evidence_files_present():
+    from tests._local import require_local_paths
+
     # Overlays proving each ROI against a real 1080p frame of the right scene (T-0100).
-    frame_evidence = {
-        "m6_world": "roi_verify_m6_world_in_game.png",
-        "mpl_id_s16": "roi_verify_mpl_id_s16_in_game.png",
-        "mpl_id_s16_gf": "roi_verify_mpl_id_s16_gf_in_game.png",
-    }
     out_dir = PROFILES_DIR.parent / "outputs"
-    if not out_dir.exists():
-        return
-    for key in ("m6_world", "mpl_id_s16", "mpl_id_s16_gf"):
-        overlay = frame_evidence[key]
-        assert (out_dir / overlay).exists(), f"missing overlay {overlay}"
+    overlays = [
+        out_dir / "roi_verify_m6_world_in_game.png",
+        out_dir / "roi_verify_mpl_id_s16_in_game.png",
+        out_dir / "roi_verify_mpl_id_s16_gf_in_game.png",
+    ]
+    require_local_paths(*overlays, hint="Generate ROI overlay evidence PNGs under outputs/.")
+    for path in overlays:
+        assert path.exists()
 
 
 def test_profile_inheritance_and_metadata_selection(tmp_path: Path):
