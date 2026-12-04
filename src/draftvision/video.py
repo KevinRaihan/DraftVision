@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import json
 import platform
+import queue
+import re
 import subprocess
+import threading
+from collections import deque
 from dataclasses import dataclass
 from typing import Iterator, Optional
 
 import numpy as np
 
 from draftvision.calibrate import is_remote_url, resolve_stream_url
+
+
+class VideoStreamError(RuntimeError):
+    """ffmpeg failed on the source: missing file, corrupt stream, or decoder error."""
 
 
 @dataclass(frozen=True)
@@ -94,7 +102,12 @@ def build_ffmpeg_stream_cmd(
     height: int = 1080,
     hwaccel: Optional[str] = "videotoolbox",
 ) -> list[str]:
-    """Build the ffmpeg command streaming raw bgr24 frames to stdout."""
+    """Build the ffmpeg command streaming raw bgr24 frames to stdout.
+
+    The scale keeps the source aspect ratio and pads to the analysis size, so
+    non-16:9 sources are letterboxed instead of stretched (T-0106). showinfo
+    puts each output frame's real PTS on stderr for timestamping.
+    """
     if fps <= 0:
         raise ValueError(f"fps must be positive, got {fps}")
     if start_s < 0:
@@ -102,23 +115,34 @@ def build_ffmpeg_stream_cmd(
     if duration_s is not None and duration_s <= 0:
         raise ValueError(f"duration_s must be positive, got {duration_s}")
 
-    cmd = ["ffmpeg", "-v", "error", "-nostdin"]
+    cmd = ["ffmpeg", "-v", "info", "-nostdin"]
     if hwaccel and (hwaccel != "videotoolbox" or platform.system() == "Darwin"):
         cmd.extend(["-hwaccel", hwaccel])
     if start_s > 0:
         cmd.extend(["-ss", f"{start_s:.3f}"])
-    cmd.extend(["-i", resolved_source])
-    if duration_s is not None:
-        cmd.extend(["-t", f"{duration_s:.3f}"])
-    cmd.extend(
-        [
-            "-vf", f"fps={fps},scale={width}:{height}",
-            "-f", "rawvideo",
-            "-pix_fmt", "bgr24",
-            "pipe:1",
-        ]
+    cmd.extend(["-copyts", "-i", resolved_source])
+    vf = (
+        f"fps={fps},"
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
+        f"showinfo"
     )
+    cmd.extend(["-vf", vf, "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
     return cmd
+
+
+_PTS_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
+
+
+def _drain_stderr(proc: subprocess.Popen, pts_queue: "queue.Queue[float]", tail: deque) -> None:
+    assert proc.stderr is not None
+    for line in proc.stderr:
+        text = line.decode("utf-8", "replace").rstrip()
+        tail.append(text)
+        if "Parsed_showinfo" in text:
+            m = _PTS_RE.search(text)
+            if m:
+                pts_queue.put(float(m.group(1)))
 
 
 def stream_frames(
@@ -151,14 +175,28 @@ def stream_frames(
         bufsize=frame_bytes * 2,
     )
     assert proc.stdout is not None
+    pts_queue: "queue.Queue[float]" = queue.Queue()
+    tail: deque = deque(maxlen=40)
+    reader = threading.Thread(target=_drain_stderr, args=(proc, pts_queue, tail), daemon=True)
+    reader.start()
+    exhausted = False
+    end_s = None if duration_s is None else start_s + duration_s
     try:
         idx = 0
         while max_frames is None or idx < max_frames:
             raw = _read_exact(proc.stdout, frame_bytes)
             if raw is None:
+                exhausted = True
+                break
+            vod_time: Optional[float] = None
+            try:
+                vod_time = pts_queue.get(timeout=5.0)
+            except queue.Empty:
+                vod_time = start_s + idx / fps
+            if end_s is not None and vod_time >= end_s:
                 break
             image = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
-            yield Frame(index=idx, vod_time_s=round(start_s + idx / fps, 3), image_bgr=image)
+            yield Frame(index=idx, vod_time_s=round(vod_time, 3), image_bgr=image)
             idx += 1
     finally:
         if proc.stdout:
@@ -170,5 +208,11 @@ def stream_frames(
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=3)
+        reader.join(timeout=3)
         if proc.stderr:
             proc.stderr.close()
+        if exhausted:
+            rc = proc.returncode if proc.returncode is not None else proc.wait(timeout=5)
+            if rc != 0:
+                detail = "\n".join(list(tail)[-12:]) or "no stderr output"
+                raise VideoStreamError(f"ffmpeg exited {rc} on {source}: {detail}")

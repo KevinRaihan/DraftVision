@@ -8,7 +8,12 @@ from draftvision.video import build_ffmpeg_stream_cmd, probe_video, stream_frame
 
 def test_build_ffmpeg_stream_cmd_validates_inputs():
     cmd = build_ffmpeg_stream_cmd("clip.mp4", fps=2.0, start_s=5.0, duration_s=10.0)
-    assert "-vf" in cmd and "fps=2.0,scale=1920:1080" in cmd
+    assert "-vf" in cmd
+    vf = cmd[cmd.index("-vf") + 1]
+    # T-0106: scale preserves aspect ratio, pad restores the analysis size, showinfo carries real PTS.
+    assert vf.startswith("fps=2.0,scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080")
+    assert vf.endswith("showinfo")
+    assert "-copyts" in cmd and "-t" not in cmd
     assert "bgr24" in cmd and "pipe:1" in cmd
 
     with pytest.raises(ValueError):
