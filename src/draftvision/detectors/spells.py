@@ -1262,6 +1262,8 @@ class MatchSpellTracker:
         self._frame_luma_samples: List[float] = []
         self._card_luma_samples: Dict[Tuple[str, int], List[float]] = {}
         self._card_covered_lumas: Dict[Tuple[str, int], List[float]] = {}
+        self._card_portrait_refs: Dict[Tuple[str, int], np.ndarray] = {}
+        self._card_name_refs: Dict[Tuple[str, int], np.ndarray] = {}
         self.players: Dict[Tuple[str, int], PlayerSpellTracker] = {}
         heroes_map = heroes or {}
         spells_map = seeded_spells or {}
@@ -1287,6 +1289,8 @@ class MatchSpellTracker:
         self._frame_luma_samples.clear()
         self._card_luma_samples.clear()
         self._card_covered_lumas.clear()
+        self._card_portrait_refs.clear()
+        self._card_name_refs.clear()
         for tracker in self.players.values():
             tracker.reset_game(game_index=self.game_index)
 
@@ -1321,42 +1325,97 @@ class MatchSpellTracker:
             self._frame_luma_samples.pop(0)
         return False
 
-    def _card_surround_occluded(self, frame_bgr: np.ndarray, side: str, slot: int, sx1: int, sy1: int, sx2: int, sy2: int) -> bool:
-        """Detect a single card covered by a dark banner/solid overlay without staying stuck on darker terrain (T-0135)."""
+    @staticmethod
+    def _card_identity_crops(
+        frame_bgr: np.ndarray,
+        side: str,
+        px1: int,
+        py1: int,
+        px2: int,
+        py2: int,
+        sx1: int,
+        sy1: int,
+        sx2: int,
+        sy2: int,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Extract a player card's own portrait crop and name-strip crop (T-0143)."""
         h, w = frame_bgr.shape[:2]
-        # Sample a small card band adjacent to the spell icon (away from screen edge)
+        cy = (sy1 + sy2) // 2
+        r = max(14, (sy2 - sy1) // 2)
+        cx = (px2 + sx1) // 2 if side == "blue" else (sx2 + px1) // 2
+        p_crop = frame_bgr[max(0, cy - r) : min(h, cy + r), max(0, cx - r) : min(w, cx + r)]
+        ny2 = max(1, py1 - 2)
+        ny1 = max(0, ny2 - 22)
+        nx1, nx2 = (max(0, px1), min(w, sx2)) if side == "blue" else (max(0, sx1), min(w, px2))
+        n_crop = frame_bgr[ny1:ny2, nx1:nx2]
+        return (p_crop, n_crop)
+
+    @staticmethod
+    def _norm_corr(a: np.ndarray, b: np.ndarray) -> float:
+        if a.size == 0 or b.size == 0 or a.shape != b.shape:
+            return 0.0
+        af = a.astype(np.float32).ravel()
+        bf = b.astype(np.float32).ravel()
+        af = af - float(af.mean())
+        bf = bf - float(bf.mean())
+        denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
+        return float(np.dot(af, bf) / denom) if denom > 1e-6 else 0.0
+
+    def _card_identity_visible(
+        self,
+        frame_bgr: np.ndarray,
+        side: str,
+        slot: int,
+        px1: int,
+        py1: int,
+        px2: int,
+        py2: int,
+        sx1: int,
+        sy1: int,
+        sx2: int,
+        sy2: int,
+        *,
+        can_learn_ref: bool,
+    ) -> bool:
+        """Return True only when this card's own portrait or name strip is recognised as visible (T-0143)."""
+        p_crop, n_crop = self._card_identity_crops(frame_bgr, side, px1, py1, px2, py2, sx1, sy1, sx2, sy2)
+        if p_crop.size == 0 or n_crop.size == 0:
+            return True
+        p_gray = cv2.cvtColor(p_crop, cv2.COLOR_BGR2GRAY)
+        n_gray = cv2.cvtColor(n_crop, cv2.COLOR_BGR2GRAY)
+        # Solid flat black/empty card region is never a visible player card.
+        if float(p_gray.std()) < 4.5 and float(p_gray.mean()) < 22.0:
+            return False
+
+        key = (side, slot)
+        p_ref = self._card_portrait_refs.get(key)
+        n_ref = self._card_name_refs.get(key)
+        if p_ref is None or n_ref is None:
+            if can_learn_ref and float(p_gray.std()) >= 12.0 and float(p_gray.mean()) >= 25.0:
+                self._card_portrait_refs[key] = p_crop.astype(np.float32)
+                self._card_name_refs[key] = n_gray.astype(np.float32)
+            return True
+
+        p_ncc = self._norm_corr(p_crop, p_ref)
+        n_ncc = self._norm_corr(n_gray, n_ref)
+        # Name strip stays visible whether alive or dead (~0.95+); portrait stays visible when alive (~0.75+).
+        # Broadcast panels (Turtle spawned, Item panels, First Item Priority) and wipes drop BOTH below 0.30.
+        visible = (n_ncc >= 0.55) or (p_ncc >= 0.58 and n_ncc >= 0.35)
+        if visible and can_learn_ref and p_ncc >= 0.70 and n_ncc >= 0.70:
+            self._card_portrait_refs[key] = 0.90 * p_ref + 0.10 * p_crop.astype(np.float32)
+            self._card_name_refs[key] = 0.90 * n_ref + 0.10 * n_gray.astype(np.float32)
+        return visible
+
+    def _card_surround_occluded(self, frame_bgr: np.ndarray, side: str, slot: int, sx1: int, sy1: int, sx2: int, sy2: int) -> bool:
+        """Fallback flat-black cover check before per-card portrait/name references are established."""
+        h, w = frame_bgr.shape[:2]
         band_x1 = max(0, sx2 + 4) if side == "blue" else max(0, sx1 - 44)
         band_x2 = min(w, sx2 + 44) if side == "blue" else max(1, sx1 - 4)
         band = frame_bgr[max(0, sy1 - 8) : min(h, sy2 + 8), band_x1:band_x2]
         if band.size == 0:
             return False
         gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
-        mean_luma = float(gray.mean())
-        std_luma = float(gray.std())
-        key = (side, slot)
-        samples = self._card_luma_samples.setdefault(key, [])
-        cov_lumas = self._card_covered_lumas.setdefault(key, [])
-        # Solid flat black/dark cover (e.g. opaque overlay box) stays occluded indefinitely.
-        if std_luma < 3.5 and mean_luma < 22.0:
-            cov_lumas.clear()
-            return True
-        if len(samples) >= 2:
-            base = float(np.median(samples[-15:]))
-            drop_thresh = 0.60 if std_luma < 14.0 else 0.55
-            if base >= 30.0 and mean_luma < base * drop_thresh:
-                # T-0135 (S2): If the darkened adjacent region holds steady for 4 frames (~2s),
-                # re-baseline so readable players NEVER stay stuck "covered" for 30s on dark terrain!
-                cov_lumas.append(mean_luma)
-                if len(cov_lumas) >= 4 and float(np.std(cov_lumas[-4:])) < 10.0:
-                    samples[:] = cov_lumas[-4:]
-                    cov_lumas.clear()
-                    return False
-                return True
-        cov_lumas.clear()
-        samples.append(mean_luma)
-        if len(samples) > 20:
-            samples.pop(0)
-        return False
+        return float(gray.std()) < 3.5 and float(gray.mean()) < 22.0
 
     def read_frame_slots(self, frame_bgr: np.ndarray) -> List[SpellSlotReading]:
         """Inspect all 10 player ult pips and battle spell icons in one BGR frame."""
@@ -1401,8 +1460,32 @@ class MatchSpellTracker:
                     ready_v_baseline=tracker.ready_v_baseline,
                 )
 
-                # Guard against solid-black cutaway/fade frames OR single covered cards (T-0116).
-                card_covered = self._card_surround_occluded(frame_bgr, side, slot, sx1, sy1, sx2, sy2)
+                # Match spell icon early so we only lock card portrait/name reference on clearly live cards
+                # (either green ult pip OR recognized battle spell icon, ready or on-cooldown).
+                pre_match = (
+                    self.matcher.match(spell_crop, on_cooldown=on_cd)
+                    if self.matcher is not None
+                    else SpellMatch(tracker.spell_name, None, 1.0 if tracker.spell_name else 0.0, 1.0)
+                )
+                can_learn_card = bool(ult_ready or pre_match.spell_name is not None)
+                card_visible = self._card_identity_visible(
+                    frame_bgr,
+                    side,
+                    slot,
+                    px1,
+                    py1,
+                    px2,
+                    py2,
+                    sx1,
+                    sy1,
+                    sx2,
+                    sy2,
+                    can_learn_ref=can_learn_card,
+                )
+                # Guard against solid-black cutaway/fade frames OR broadcast panels/wipes covering this card (T-0116/T-0143).
+                card_covered = (not card_visible) or self._card_surround_occluded(
+                    frame_bgr, side, slot, sx1, sy1, sx2, sy2
+                )
                 occluded = (v_mean < 12.0 and not ult_ready) or card_covered
                 if occluded:
                     readings.append(
@@ -1424,11 +1507,7 @@ class MatchSpellTracker:
                     )
                     continue
 
-                match = (
-                    self.matcher.match(spell_crop, on_cooldown=on_cd)
-                    if self.matcher is not None
-                    else SpellMatch(tracker.spell_name, None, 1.0 if tracker.spell_name else 0.0, 1.0)
-                )
+                match = pre_match
                 effective_spell = tracker.spell_name or match.spell_name
                 max_cd = int(SPELLS_BY_NAME[effective_spell].base_cd_s) if effective_spell in SPELLS_BY_NAME else 120
 
@@ -1506,7 +1585,8 @@ class MatchSpellTracker:
             and r.ult_ready is False
             and self.players[(r.side, r.slot)].ult_state == "READY"
         )
-        if sim_spell_drops >= 4 or sim_ult_drops >= 4:
+        sim_occluded = sum(1 for r in readings if r.occluded)
+        if sim_spell_drops >= 4 or sim_ult_drops >= 4 or sim_occluded >= 5:
             return [
                 SpellSlotReading(
                     side=r.side,

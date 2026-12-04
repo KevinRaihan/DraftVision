@@ -443,3 +443,54 @@ def test_t0135_cli_e2e_single_cast_with_unreadable_clock_and_overlapping_reruns_
     assert rows[0][0] == "Flicker"
     assert rows[0][2] is not None and abs(float(rows[0][2]) - 974.0) <= 2.0
     assert float(rows[0][4]) >= 0.70
+
+
+def test_t0143_broadcast_panels_and_wipes_never_invent_casts_on_real_clips():
+    """T-0143: broadcast panels & full-screen wipes over player cards emit 0 invented casts while keeping true casts."""
+    import pytest
+    from draftvision.video import stream_frames
+
+    gf_clip = REPO_ROOT / "outputs" / "clips" / "mpl_s16_gf_10390_10420.mp4"
+    m6_clip = REPO_ROOT / "outputs" / "clips" / "m6_g5_700_790.mp4"
+    if not (gf_clip.exists() and m6_clip.exists() and SPELLS_DIR.exists()):
+        pytest.skip("real clips or spell assets not present")
+
+    matcher = SpellTemplateMatcher(SPELLS_DIR)
+
+    # 1. MPL GF 10390-10420 at 2 fps: TURTLE SPAWNED panel (red0 ~14s), Kairi item panel (blue1 ~18.5s),
+    # Arfy item panel (red4 ~26.5s) -> ZERO invented casts; true ults (red4 ~7.5s, blue0 ~24.5s) preserved!
+    gf_prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16_gf.yaml")
+    gf_tr = MatchSpellTracker(gf_prof, matcher=matcher)
+    gf_evs = []
+    for f in stream_frames(str(gf_clip), fps=2.0):
+        _, evs = gf_tr.process_frame(
+            f.image_bgr, scene="IN_GAME", vod_time_s=f.vod_time_s, game_clock_s=270.0 + f.vod_time_s
+        )
+        gf_evs.extend(evs)
+    for side, slot, bad_t in (("red", 0, 14.0), ("blue", 1, 18.5), ("red", 4, 26.5)):
+        invented = [
+            e for e in gf_evs
+            if e.side == side and e.hud_slot == slot and e.event_type != "SPELL_READY" and abs(e.vod_time_s - bad_t) <= 1.0
+        ]
+        assert invented == [], f"GF panel invented cast at {side}{slot} t={bad_t}: {invented}"
+    assert any(e.side == "red" and e.hud_slot == 4 and e.event_type == "ULT_USED" and abs(e.vod_time_s - 7.5) <= 1.0 for e in gf_evs)
+    assert any(e.side == "blue" and e.hud_slot == 0 and e.event_type == "ULT_USED" and abs(e.vod_time_s - 24.5) <= 1.0 for e in gf_evs)
+
+    # 2. M6 700-790 at 2 fps: FIRST ITEM PRIORITY panel (red1 ~11.5s) and full-screen wipe (red0/red1 ~61s) ->
+    # ZERO invented casts; true ults (red0 ~11s, blue0 ~12.5s, red1 ~25s) preserved!
+    m6_prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    m6_tr = MatchSpellTracker(m6_prof, matcher=matcher)
+    m6_evs = []
+    for f in stream_frames(str(m6_clip), fps=2.0, start_s=0.0, duration_s=68.0):
+        _, evs = m6_tr.process_frame(
+            f.image_bgr, scene="IN_GAME", vod_time_s=f.vod_time_s, game_clock_s=355.0 + f.vod_time_s
+        )
+        m6_evs.extend(evs)
+    for side, slot, bad_t in (("red", 1, 11.5), ("red", 0, 61.0), ("red", 1, 61.0)):
+        invented = [
+            e for e in m6_evs
+            if e.side == side and e.hud_slot == slot and e.event_type != "SPELL_READY" and abs(e.vod_time_s - bad_t) <= 1.0
+        ]
+        assert invented == [], f"M6 panel/wipe invented cast at {side}{slot} t={bad_t}: {invented}"
+    assert any(e.side == "red" and e.hud_slot == 0 and e.event_type == "ULT_USED" and abs(e.vod_time_s - 11.0) <= 1.0 for e in m6_evs)
+    assert any(e.side == "red" and e.hud_slot == 1 and e.event_type == "ULT_USED" and abs(e.vod_time_s - 25.0) <= 1.0 for e in m6_evs)
