@@ -298,3 +298,80 @@ def test_unseen_heroes_reported_and_pit_read_from_icons() -> None:
     assert setup["blue_setup_heroes"] == 1 and setup["red_setup_heroes"] == 0
     without = compute_spatial_analytics(tracks, objective_events=[turtle_ev])
     assert without["objective_setups"][0]["blue_setup_heroes"] is None
+
+
+def test_t0142_covered_turret_never_false_destroys_real_conf_and_split_parts_reconcile() -> None:
+    """T-0142: covered standing turret emits 0 false losses, conf < 1.0, and split-run fallback rows reconcile cleanly."""
+    import json
+    from draftvision.events import rebuild_derived_events, save_events_to_db
+    from draftvision.ocr.hud import HUDFrameReading, save_hud_frames_to_db
+    from draftvision.pipeline import reconcile_turret_events_in_db
+
+    # 1. Split-run reconciliation: Part 1 saves fallback minimap turret rows (no HUD turret read),
+    # then Part 2 arrives with HUD turret counters -> reconciled to 1 enriched HUD row, NOT 2!
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m_split', 'm6_world')")
+    save_events_to_db(
+        conn,
+        "m_split",
+        [
+            VodEvent(
+                "TURRET_DESTROYED",
+                405.5,
+                50.5,
+                side="red",
+                confidence=0.74,
+                dedup_key="turret_destroyed:blue_bot_outer",
+                payload={"turret_id": "blue_bot_outer", "owner_side": "blue", "lane": "bot", "tier": "outer"},
+            )
+        ],
+    )
+    hud_frames = [
+        HUDFrameReading(
+            i, float(i), "IN_GAME", True, 400.0 + i, 0.95, 3, 5, 0.95, 16000, 19000, 0.95,
+            0, 0 if i < 3 else 1, 0.95, 1, 1, 0.95, 0, 0, 0.95,
+        )
+        for i in range(8)
+    ]
+    save_hud_frames_to_db(conn, "m_split", hud_frames)
+    rebuild_derived_events(conn, "m_split")
+    reconcile_turret_events_in_db(conn, "m_split", [])
+    rows = conn.execute(
+        "SELECT dedup_key, payload_json FROM vod_events WHERE match_id='m_split' AND event_type='TURRET_DESTROYED'"
+    ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == "turret_destroyed:red:1"
+    assert json.loads(rows[0][1])["turret_id"] == "blue_bot_outer"
+    # Rebuilding HUD events again preserves the turret_id metadata from Part 1!
+    rebuild_derived_events(conn, "m_split")
+    rows2 = conn.execute(
+        "SELECT dedup_key, payload_json FROM vod_events WHERE match_id='m_split' AND event_type='TURRET_DESTROYED'"
+    ).fetchall()
+    assert len(rows2) == 1 and json.loads(rows2[0][1])["turret_id"] == "blue_bot_outer"
+    conn.close()
+
+    # 2. Real M6 clip at 2 fps: first 35s (clock 5:55..6:30) has blue_bot_outer covered at 6:08 but still standing ->
+    # 0 false destructions; real losses at ~6:45 have reading-derived confidence < 1.0 and never double-fire!
+    clip = REPO_ROOT / "outputs" / "clips" / "m6_g5_700_790.mp4"
+    if clip.exists() and HEROES_DIR.exists():
+        from draftvision.video import stream_frames
+
+        prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+        mt = MinimapHeroTracker(prof, HEROES_DIR)
+        early_evs = []
+        all_evs = []
+        for f in stream_frames(str(clip), fps=2.0, start_s=0.0, duration_s=75.0):
+            _, evs = mt.process_frame(
+                f.image_bgr,
+                vod_time_s=f.vod_time_s,
+                scene="IN_GAME",
+                is_valid=True,
+                game_clock_s=355.0 + f.vod_time_s,
+            )
+            all_evs.extend(evs)
+            if f.vod_time_s <= 35.0:
+                early_evs.extend(evs)
+        assert early_evs == [], f"False turret destruction while standing: {early_evs}"
+        assert len(all_evs) == len({e.dedup_key for e in all_evs}), f"Duplicate turret loss: {all_evs}"
+        assert len(all_evs) >= 2
+        assert all(ev.confidence is not None and 0.0 < ev.confidence < 1.0 for ev in all_evs)

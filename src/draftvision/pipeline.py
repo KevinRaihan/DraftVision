@@ -136,6 +136,115 @@ def _resolve_profile(
     return matched
 
 
+def reconcile_turret_events_in_db(
+    conn: sqlite3.Connection,
+    match_id: str,
+    minimap_turret_events: Sequence[VodEvent],
+) -> None:
+    """Reconcile new and previously stored minimap turret losses against HUD-confirmed TURRET_DESTROYED rows (T-0142)."""
+    has_hud_turrets = {
+        "blue": conn.execute(
+            "SELECT 1 FROM vod_hud_frames WHERE match_id = ? AND is_valid = 1 AND blue_turrets IS NOT NULL LIMIT 1",
+            (match_id,),
+        ).fetchone()
+        is not None,
+        "red": conn.execute(
+            "SELECT 1 FROM vod_hud_frames WHERE match_id = ? AND is_valid = 1 AND red_turrets IS NOT NULL LIMIT 1",
+            (match_id,),
+        ).fetchone()
+        is not None,
+    }
+    stored_mm_rows = conn.execute(
+        """
+        SELECT event_id, side, game_clock_s, vod_time_s, confidence, dedup_key, payload_json
+        FROM vod_events
+        WHERE match_id = ?
+          AND event_type = 'TURRET_DESTROYED'
+          AND (
+              dedup_key LIKE 'turret\\_destroyed:blue\\_%' ESCAPE '\\'
+              OR dedup_key LIKE 'turret\\_destroyed:red\\_%' ESCAPE '\\'
+              OR dedup_key LIKE 'g%:turret\\_destroyed:blue\\_%' ESCAPE '\\'
+              OR dedup_key LIKE 'g%:turret\\_destroyed:red\\_%' ESCAPE '\\'
+          )
+        """,
+        (match_id,),
+    ).fetchall()
+    if not minimap_turret_events and not stored_mm_rows:
+        return
+
+    fallback_turrets: List[VodEvent] = []
+    for side in ("blue", "red"):
+        side_mm: List[VodEvent] = [ev for ev in minimap_turret_events if ev.side == side]
+        stale_mm_ids: List[int] = []
+        for srow in stored_mm_rows:
+            if srow[1] == side:
+                stale_mm_ids.append(int(srow[0]))
+                side_mm.append(
+                    VodEvent(
+                        event_type="TURRET_DESTROYED",
+                        game_clock_s=srow[2],
+                        vod_time_s=float(srow[3]),
+                        side=srow[1],
+                        confidence=srow[4],
+                        dedup_key=str(srow[5]),
+                        payload=json.loads(srow[6]) if srow[6] else None,
+                    )
+                )
+        if not side_mm:
+            continue
+        if not has_hud_turrets[side]:
+            fallback_turrets.extend(ev for ev in minimap_turret_events if ev.side == side)
+            continue
+        hud_rows = conn.execute(
+            """
+            SELECT event_id, game_clock_s, payload_json
+            FROM vod_events
+            WHERE match_id = ?
+              AND event_type = 'TURRET_DESTROYED'
+              AND side = ?
+              AND NOT (
+                  dedup_key LIKE 'turret\\_destroyed:blue\\_%' ESCAPE '\\'
+                  OR dedup_key LIKE 'turret\\_destroyed:red\\_%' ESCAPE '\\'
+                  OR dedup_key LIKE 'g%:turret\\_destroyed:blue\\_%' ESCAPE '\\'
+                  OR dedup_key LIKE 'g%:turret\\_destroyed:red\\_%' ESCAPE '\\'
+              )
+            ORDER BY game_clock_s ASC
+            """,
+            (match_id, side),
+        ).fetchall()
+        used_mm: set[int] = set()
+        for row in hud_rows:
+            h_id, h_clk, h_pay = row[0], row[1], row[2]
+            if h_clk is None:
+                continue
+            best_idx = None
+            best_dt = 25.0
+            for idx, mev in enumerate(side_mm):
+                if idx in used_mm or mev.game_clock_s is None:
+                    continue
+                dt = abs(float(mev.game_clock_s) - float(h_clk))
+                if dt <= best_dt:
+                    best_dt = dt
+                    best_idx = idx
+            if best_idx is not None:
+                used_mm.add(best_idx)
+                mev = side_mm[best_idx]
+                merged_pay = json.loads(h_pay) if h_pay else {}
+                if mev.payload:
+                    merged_pay.update(
+                        {k: v for k, v in mev.payload.items() if k in ("turret_id", "owner_side", "lane", "tier")}
+                    )
+                conn.execute(
+                    "UPDATE vod_events SET payload_json = ? WHERE event_id = ?",
+                    (json.dumps(merged_pay, sort_keys=True), h_id),
+                )
+        for stale_id in stale_mm_ids:
+            conn.execute("DELETE FROM vod_events WHERE event_id = ?", (stale_id,))
+        conn.commit()
+    if fallback_turrets:
+        save_events_to_db(conn, match_id, fallback_turrets)
+
+
 def analyze_match(
     vod: str,
     *,
@@ -608,60 +717,7 @@ def analyze_match(
                 save_item_purchases_to_db(conn, match_id, all_item_events, vod_span=(start_s, span_hi))
             if all_minimap_tracks:
                 save_minimap_tracks_to_db(conn, match_id, all_minimap_tracks)
-            if all_turret_events:
-                # T-0127 (M5, B3, B4): When HUD turret counters were read for a taker side, enrich
-                # the HUD-confirmed TURRET_DESTROYED rows with minimap turret_id/lane/tier instead of
-                # inserting duplicate rows or inventing destructions when the HUD counter did not rise.
-                has_hud_turrets = {
-                    "blue": any(f.is_valid and f.blue_turrets is not None for f in smoothed),
-                    "red": any(f.is_valid and f.red_turrets is not None for f in smoothed),
-                }
-                fallback_turrets: List[VodEvent] = []
-                for side in ("blue", "red"):
-                    side_mm = [ev for ev in all_turret_events if ev.side == side]
-                    if not side_mm:
-                        continue
-                    if not has_hud_turrets[side]:
-                        fallback_turrets.extend(side_mm)
-                        continue
-                    hud_rows = conn.execute(
-                        """
-                        SELECT event_id, game_clock_s, payload_json
-                        FROM vod_events
-                        WHERE match_id = ? AND event_type = 'TURRET_DESTROYED' AND side = ?
-                        ORDER BY game_clock_s ASC
-                        """,
-                        (match_id, side),
-                    ).fetchall()
-                    used_mm: set[int] = set()
-                    for row in hud_rows:
-                        h_id, h_clk, h_pay = row[0], row[1], row[2]
-                        if h_clk is None:
-                            continue
-                        best_idx = None
-                        best_dt = 25.0
-                        for idx, mev in enumerate(side_mm):
-                            if idx in used_mm or mev.game_clock_s is None:
-                                continue
-                            dt = abs(float(mev.game_clock_s) - float(h_clk))
-                            if dt <= best_dt:
-                                best_dt = dt
-                                best_idx = idx
-                        if best_idx is not None:
-                            used_mm.add(best_idx)
-                            mev = side_mm[best_idx]
-                            merged_pay = json.loads(h_pay) if h_pay else {}
-                            if mev.payload:
-                                merged_pay.update(
-                                    {k: v for k, v in mev.payload.items() if k in ("turret_id", "owner_side", "lane", "tier")}
-                                )
-                            conn.execute(
-                                "UPDATE vod_events SET payload_json = ? WHERE event_id = ?",
-                                (json.dumps(merged_pay, sort_keys=True), h_id),
-                            )
-                    conn.commit()
-                if fallback_turrets:
-                    save_events_to_db(conn, match_id, fallback_turrets)
+            reconcile_turret_events_in_db(conn, match_id, all_turret_events)
             if postgame_result is not None:
                 save_postgame_to_db(conn, match_id, postgame_result)
 

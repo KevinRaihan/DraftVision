@@ -143,8 +143,33 @@ def detect_turret_standing(
     return (frac >= min_color_frac, round(frac, 4))
 
 
+def _patch_clear_terrain_frac(
+    minimap_bgr: np.ndarray,
+    anchor: TurretAnchor,
+    *,
+    patch_radius_px: int = 9,
+) -> float:
+    """Measure the fraction of a turret patch that shows clear, unobstructed minimap lane terrain (T-0142).
+
+    When a hero icon, skill effect, ping, or minion cluster sits on top of a standing turret,
+    both the turret's team color AND the clear lane terrain fraction drop near zero.
+    A genuinely destroyed turret exposes plain low-saturation, mid-brightness lane terrain.
+    """
+    h, w = minimap_bgr.shape[:2]
+    cx = int(round(anchor.x * w))
+    cy = int(round(anchor.y * h))
+    x1, y1 = max(0, cx - patch_radius_px), max(0, cy - patch_radius_px)
+    x2, y2 = min(w, cx + patch_radius_px + 1), min(h, cy + patch_radius_px + 1)
+    patch = minimap_bgr[y1:y2, x1:x2]
+    if patch.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    clear = (hsv[:, :, 1] < 115) & (hsv[:, :, 2] < 175) & (hsv[:, :, 2] > 25)
+    return round(float(clear.mean()), 4)
+
+
 class TurretWatcher:
-    """Watches all 18 Land of Dawn turrets with 3-state tracking (`unknown` / `standing` / `destroyed`) (T-0127)."""
+    """Watches all 18 Land of Dawn turrets with 3-state tracking (`unknown` / `standing` / `destroyed`) (T-0127/T-0142)."""
 
     def __init__(
         self,
@@ -152,16 +177,20 @@ class TurretWatcher:
         anchors: Sequence[TurretAnchor] = TURRET_ANCHORS,
         destroy_confirm_frames: int = 4,
         alive_confirm_frames: int = 3,
+        min_clear_terrain_frac: float = 0.50,
     ) -> None:
         self.anchors = tuple(anchors)
         self.destroy_confirm_frames = max(1, destroy_confirm_frames)
         self.alive_confirm_frames = max(1, alive_confirm_frames)
+        self.min_clear_terrain_frac = min_clear_terrain_frac
         # Explicit state per turret: 'unknown' | 'standing' | 'destroyed' | 'destroyed_prior'.
         self.state: Dict[str, str] = {a.turret_id: "unknown" for a in self.anchors}
         self.alive: Dict[str, bool] = {a.turret_id: True for a in self.anchors}
         self._seen_alive: Dict[str, bool] = {a.turret_id: False for a in self.anchors}
         self._alive_streak: Dict[str, int] = {a.turret_id: 0 for a in self.anchors}
         self._missing_streak: Dict[str, int] = {a.turret_id: 0 for a in self.anchors}
+        self._standing_fracs: Dict[str, List[float]] = {a.turret_id: [] for a in self.anchors}
+        self._missing_clear_fracs: Dict[str, List[float]] = {a.turret_id: [] for a in self.anchors}
         self.events: List[VodEvent] = []
 
     def standing_count(self, owner_side: str) -> int:
@@ -187,13 +216,15 @@ class TurretWatcher:
         game_clock_s: Optional[float],
         hero_positions: Sequence[Tuple[float, float]] = (),
     ) -> List[VodEvent]:
-        """Inspect all 18 turret anchors; require multi-frame alive confirmation and hold state during hero occlusion."""
+        """Inspect all 18 turret anchors; require multi-frame alive confirmation and clear-terrain confirmation on loss."""
         if not is_valid or scene not in GAMEPLAY_SCENES or minimap_bgr is None or minimap_bgr.size == 0:
             return []
 
         emitted: List[VodEvent] = []
         for anchor in self.anchors:
             tid = anchor.turret_id
+            if self.state[tid] == "destroyed":
+                continue
             # If a hero minimap icon is sitting on or near the turret, hold state rather than falsely toggling it.
             if any(math.hypot(hx - anchor.x, hy - anchor.y) <= 0.085 for hx, hy in hero_positions):
                 continue
@@ -202,6 +233,10 @@ class TurretWatcher:
             if is_up:
                 self._alive_streak[tid] += 1
                 self._missing_streak[tid] = 0
+                self._missing_clear_fracs[tid].clear()
+                self._standing_fracs[tid].append(frac)
+                if len(self._standing_fracs[tid]) > 20:
+                    self._standing_fracs[tid].pop(0)
                 if self._alive_streak[tid] >= self.alive_confirm_frames:
                     self._seen_alive[tid] = True
                     self.state[tid] = "standing"
@@ -212,7 +247,14 @@ class TurretWatcher:
             if self.state[tid] in ("destroyed", "destroyed_prior"):
                 continue
 
+            # T-0142: When the turret color disappears, verify clear unobstructed lane terrain is visible
+            # (not a hero icon, ping, or spell animation covering a still-standing turret!).
+            clear_frac = _patch_clear_terrain_frac(minimap_bgr, anchor)
+            if clear_frac < self.min_clear_terrain_frac:
+                continue
+
             self._missing_streak[tid] += 1
+            self._missing_clear_fracs[tid].append(clear_frac)
             if not self._seen_alive[tid]:
                 # Never confirmed alive in this window -> after `destroy_confirm_frames`, classify as
                 # already destroyed prior to this clip (accurate standing_count, ZERO fabricated events!).
@@ -224,12 +266,18 @@ class TurretWatcher:
             if self._missing_streak[tid] >= self.destroy_confirm_frames:
                 self.state[tid] = "destroyed"
                 self.alive[tid] = False
+                # Real reading-derived confidence (no fixed 1.0 or 0.75 floor, ADR-0007 / T-0142).
+                standing_base = float(np.median(self._standing_fracs[tid])) if self._standing_fracs[tid] else 0.12
+                drop_ratio = max(0.0, min(1.0, 1.0 - (frac / max(standing_base, 1e-6))))
+                clear_mean = float(np.mean(self._missing_clear_fracs[tid][-self.destroy_confirm_frames :]))
+                standing_strength = 0.5 + 0.5 * min(1.0, standing_base)
+                conf = round(max(0.0, min(0.99, clear_mean * drop_ratio * standing_strength)), 4)
                 ev = VodEvent(
                     event_type="TURRET_DESTROYED",
                     game_clock_s=game_clock_s,
                     vod_time_s=vod_time_s,
                     side=anchor.taker_side,
-                    confidence=round(min(1.0, max(0.75, 1.0 - frac)), 4),
+                    confidence=conf,
                     dedup_key=f"turret_destroyed:{tid}",
                     payload={
                         "turret_id": tid,

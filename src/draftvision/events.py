@@ -474,6 +474,19 @@ def rebuild_derived_events(
     )
     placeholders = ", ".join("?" for _ in DERIVED_HUD_EVENT_TYPES)
     with conn:
+        # Preserve any minimap turret_id/owner_side/lane/tier metadata already attached to HUD TURRET_DESTROYED rows
+        # so overlapping part reruns never lose turret enrichment from an earlier part (T-0142).
+        prev_turret_meta: Dict[str, Dict] = {}
+        for dkey, pjson in conn.execute(
+            "SELECT dedup_key, payload_json FROM vod_events WHERE match_id = ? AND event_type = 'TURRET_DESTROYED'",
+            (match_id,),
+        ):
+            if pjson:
+                parsed = json.loads(pjson)
+                meta = {k: parsed[k] for k in ("turret_id", "owner_side", "lane", "tier") if k in parsed}
+                if meta:
+                    prev_turret_meta[str(dkey)] = meta
+
         # T-0134 (W4): Persist smoothed counters & run-independent game_index back to vod_hud_frames
         # while keeping raw_counters_json untouched for future windowed reruns.
         if smooth:
@@ -497,5 +510,26 @@ def rebuild_derived_events(
             """,
             (match_id, *DERIVED_HUD_EVENT_TYPES),
         )
-        save_events_to_db(conn, match_id, events, commit=False)
-    return events
+        merged_events: List[VodEvent] = []
+        for ev in events:
+            if ev.event_type == "TURRET_DESTROYED" and ev.dedup_key in prev_turret_meta:
+                merged_pay = dict(ev.payload or {})
+                merged_pay.update(prev_turret_meta[ev.dedup_key])
+                merged_events.append(
+                    VodEvent(
+                        event_type=ev.event_type,
+                        game_clock_s=ev.game_clock_s,
+                        vod_time_s=ev.vod_time_s,
+                        side=ev.side,
+                        actor_slot=ev.actor_slot,
+                        actor_hero=ev.actor_hero,
+                        target_hero=ev.target_hero,
+                        confidence=ev.confidence,
+                        dedup_key=ev.dedup_key,
+                        payload=merged_pay,
+                    )
+                )
+            else:
+                merged_events.append(ev)
+        save_events_to_db(conn, match_id, merged_events, commit=False)
+    return merged_events
