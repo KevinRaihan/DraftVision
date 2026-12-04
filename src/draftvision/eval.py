@@ -102,6 +102,11 @@ def _match_events_1to1(
                 if err <= time_tolerance_s and err < best_err:
                     best_err = err
                     best_idx = idx
+            elif g_t is not None and p_t is None and p.get("clock_min_s") is not None:
+                # Event timed only as an unread window matches truth inside that window (T-0128 follow-up).
+                if float(p["clock_min_s"]) - 1.0 <= g_t <= float(p["clock_max_s"]) + 1.0:
+                    best_err = 0.0
+                    best_idx = idx
             elif g_t is None and p_t is None:
                 best_err = 0.0
                 best_idx = idx
@@ -204,12 +209,20 @@ def evaluate_match_against_gt(
     # Draft rows live in vod_events but are scored by the draft section, not as events (T-0129).
     pred_by_type: Dict[str, List[Dict]] = {}
     for r in conn.execute(
-        "SELECT event_type, side, game_clock_s, actor_hero, actor_slot FROM vod_events "
+        "SELECT event_type, side, game_clock_s, actor_hero, actor_slot, payload_json FROM vod_events "
         "WHERE match_id = ? AND event_type NOT IN ('DRAFT_PICK', 'DRAFT_BAN')",
         (match_id,),
     ):
+        payload = json.loads(r["payload_json"]) if r["payload_json"] else {}
         pred_by_type.setdefault(r["event_type"], []).append(
-            {"side": r["side"], "game_clock_s": r["game_clock_s"], "label": r["actor_hero"], "slot": r["actor_slot"]}
+            {
+                "side": r["side"],
+                "game_clock_s": r["game_clock_s"],
+                "label": r["actor_hero"],
+                "slot": r["actor_slot"],
+                "clock_min_s": payload.get("clock_min_s"),
+                "clock_max_s": payload.get("clock_max_s"),
+            }
         )
     for r in conn.execute(
         "SELECT event_type, side, game_clock_s, t_cast_s, spell_name, COALESCE(hud_slot, slot) AS eff_slot, hero "

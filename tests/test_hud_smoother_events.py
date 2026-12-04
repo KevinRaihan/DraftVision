@@ -175,3 +175,62 @@ def test_restored_core_events_and_smoother_guards():
     assert fb.side == "blue" and fb.game_clock_s == 90.0
     p_ev = next(e for e in evs if e.event_type == "PAUSE")
     assert p_ev.vod_time_s == 46.0
+
+
+def test_turret_rise_inside_unread_gap_is_windowed_not_point():
+    frames = [
+        HUDFrameReading(i, float(i), "IN_GAME", True, float(355 + i), 0.95, 3, 5, 0.9, 16000, 19000, 0.9,
+                        None, None, 0.9, 1, 1, 0.9, 0, 0, 0.9)
+        for i in range(8)
+    ] + [
+        HUDFrameReading(8, 8.0, "IN_GAME", True, 403.0, 0.95, 5, 6, 0.9, 18000, 20000, 0.9,
+                        1, 1, 0.9, 1, 1, 0.9, 0, 0, 0.9),
+        HUDFrameReading(9, 9.0, "IN_GAME", True, 406.0, 0.95, 5, 6, 0.9, 18000, 20000, 0.9,
+                        1, 2, 0.9, 1, 1, 0.9, 0, 0, 0.9),
+    ]
+    events = extract_core_events(frames)
+    red_turrets = [e for e in events if e.event_type == "TURRET_DESTROYED" and e.side == "red"]
+    assert len(red_turrets) == 2
+    gap, second = red_turrets
+    assert gap.game_clock_s is None
+    assert gap.payload["uncertain_window"] is True
+    assert gap.payload["clock_min_s"] == 355.0 and gap.payload["clock_max_s"] == 403.0
+    assert second.game_clock_s == 406.0
+    # A rise seen only at the first readable value after a long unread window counts fully in the window.
+    both = [
+        HUDFrameReading(i, float(i), "IN_GAME", True, float(355 + i), 0.95, 3, 5, 0.9, 16000, 19000, 0.9,
+                        None, None, 0.9, 1, 1, 0.9, 0, 0, 0.9)
+        for i in range(8)
+    ] + [
+        HUDFrameReading(8, 8.0, "IN_GAME", True, 403.0, 0.95, 5, 6, 0.9, 18000, 20000, 0.9,
+                        1, 2, 0.9, 1, 1, 0.9, 0, 0, 0.9),
+    ]
+    gaps = [
+        e for e in extract_core_events(both)
+        if e.event_type == "TURRET_DESTROYED" and e.side == "red"
+    ]
+    assert len(gaps) == 2 and all(e.game_clock_s is None for e in gaps)
+    # A first read at the run start is a baseline, never a gap rise (clip m6 1010: red=3 first frame).
+    baseline = [
+        HUDFrameReading(i, float(i), "IN_GAME", True, float(665 + i), 0.95, 9, 10, 0.9, 30000, 33000, 0.9,
+                        1, 3, 0.9, 2, 1, 0.9, 0, 1, 0.9)
+        for i in range(4)
+    ]
+    assert [e for e in extract_core_events(baseline) if e.event_type == "TURRET_DESTROYED"] == []
+
+
+def test_eval_matches_window_timed_events_by_containment():
+    from draftvision.eval import _match_events_1to1
+
+    gt = [{"event_type": "TURRET_DESTROYED", "side": "red", "game_clock_s": 400.0}]
+    pred = [
+        {
+            "side": "red",
+            "game_clock_s": None,
+            "clock_min_s": 355.0,
+            "clock_max_s": 403.0,
+        }
+    ]
+    assert _match_events_1to1(gt, pred)[0] == 1
+    outside = [{"event_type": "TURRET_DESTROYED", "side": "red", "game_clock_s": 410.0}]
+    assert _match_events_1to1(outside, pred) == (0, 1, 1, None)
