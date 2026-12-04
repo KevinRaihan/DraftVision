@@ -9,6 +9,7 @@ from draftvision.ocr.draft import (
     HeroResolver,
     PortraitTemplateMatcher,
     _null_colliding_bans,
+    aggregate_draft_sequence,
     parse_card_ocr_boxes,
     parse_draft_frame,
     save_draft_to_db,
@@ -274,3 +275,43 @@ def test_save_draft_keeps_higher_confidence_nulls_cross_frame_conflicts_and_pers
     ).fetchall()
     assert chou_ban == []
     conn.close()
+
+
+def test_aggregate_votes_one_canonical_ign_spelling():
+    """Re-read variants of one IGN collapse to a single spelling; fragments lose to full names (T-0136 gap)."""
+    def slot(ign, conf):
+        return DraftSlot("blue", 1, ign, "Carmilla", conf, 0.9)
+
+    frames = [
+        DraftResult("TLID", "FNOP", [DraftSlot("blue", 0, "AeronnShikii", "Granger", 0.9, 0.9), slot("Widy", 1.0),
+                                      DraftSlot("blue", 2, None, None, None, None), DraftSlot("blue", 3, None, None, None, None),
+                                      DraftSlot("blue", 4, None, None, None, None)],
+                    [DraftSlot("red", i, None, None, None, None) for i in range(5)],
+                    [None] * 5, [None] * 5, None, None),
+        DraftResult("TLID", "FNOP", [DraftSlot("blue", 0, "AeronnShikii", "Granger", 0.9, 0.9), slot("Wickla", 0.5),
+                                      DraftSlot("blue", 2, None, None, None, None), DraftSlot("blue", 3, None, None, None, None),
+                                      DraftSlot("blue", 4, None, None, None, None)],
+                    [DraftSlot("red", i, None, None, None, None) for i in range(5)],
+                    [None] * 5, [None] * 5, None, None),
+        DraftResult("TLID", "FNOP", [DraftSlot("blue", 0, "AeronnShikii", "Granger", 0.9, 0.9), slot("usa", 1.0),
+                                      DraftSlot("blue", 2, None, None, None, None), DraftSlot("blue", 3, None, None, None, None),
+                                      DraftSlot("blue", 4, None, None, None, None)],
+                    [DraftSlot("red", i, None, None, None, None) for i in range(5)],
+                    [None] * 5, [None] * 5, None, None),
+    ]
+    agg = aggregate_draft_sequence([(100.0 + i, d) for i, d in enumerate(frames)])
+    assert agg.blue_picks[1].ign == "Widy"
+
+    def slot2(ign, conf):
+        return DraftSlot("blue", 1, ign, "Uranus", conf, 0.9)
+
+    close_variants = [
+        DraftResult("ONIC", "AE", [slot2("Lutpiii", 0.5)], [DraftSlot("red", 0, None, None, None, None)],
+                    [None] * 5, [None] * 5, None, None),
+        DraftResult("ONIC", "AE", [slot2("Lutpili", 1.0)], [DraftSlot("red", 0, None, None, None, None)],
+                    [None] * 5, [None] * 5, None, None),
+        DraftResult("ONIC", "AE", [slot2("Lutpiii", 0.5)], [DraftSlot("red", 0, None, None, None, None)],
+                    [None] * 5, [None] * 5, None, None),
+    ]
+    agg2 = aggregate_draft_sequence([(200.0 + i, d) for i, d in enumerate(close_variants)])
+    assert agg2.blue_picks[1].ign == "Lutpiii"

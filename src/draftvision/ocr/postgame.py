@@ -170,7 +170,7 @@ def _parse_single_player_tokens(
         return PostGamePlayerRow(side=side, slot=slot)
 
     mirror = layout == "mirrored_cards" and side == "red"
-    ordered = sorted(tokens, key=lambda b: (_rel_x(b, half_origin, half_width, mirror=mirror), b.bbox[1]))
+    ordered = sorted(tokens, key=lambda b: (_rel_x(b, half_origin, half_width, mirror=mirror), b.bbox[1], b.text))
     field_confs: Dict[str, float] = {}
 
     kills = deaths = assists = None
@@ -293,7 +293,7 @@ def _parse_single_player_tokens(
     if len(text_tokens) >= 2:
         if layout == "mirrored_cards":
             # In MPL mirrored post-game cards, the hero label sits ABOVE the player IGN.
-            by_y = sorted(text_tokens, key=lambda b: (b.bbox[1], b.bbox[1] + b.bbox[3]))
+            by_y = sorted(text_tokens, key=lambda b: (b.bbox[1], b.bbox[1] + b.bbox[3], b.text))
             hero_box, ign_box = by_y[0], by_y[1]
             ign = _clean_card_label(ign_box.text)
             field_confs["ign"] = round(ign_box.confidence, 4)

@@ -474,7 +474,7 @@ def parse_card_ocr_boxes(
 
     # Sort by bottom edge (y + h) because overlapping IGN and hero-label OCR boxes on some
     # overlays share y1 ~= 0 while the hero label consistently extends lower in the footer.
-    ordered = sorted(clean, key=lambda b: (b.bbox[1] + b.bbox[3], b.bbox[1]))
+    ordered = sorted(clean, key=lambda b: (b.bbox[1] + b.bbox[3], b.bbox[1], b.text))
     if len(ordered) >= 2:
         hero_box = ordered[-1]
         ign_box = ordered[-2]
@@ -658,7 +658,7 @@ def parse_draft_frame(
                     if b.text.strip() and any(ch.isalpha() for ch in b.text)
                 ]
                 if footer_boxes:
-                    best_ib = max(footer_boxes, key=lambda b: (len(b.text.strip()), b.confidence))
+                    best_ib = max(footer_boxes, key=lambda b: (len(b.text.strip()), b.confidence, b.text.strip()))
                     ign = best_ib.text.strip()
                     ign_conf = round(best_ib.confidence, 4)
             else:
@@ -745,7 +745,10 @@ def aggregate_draft_sequence(
       changes across frames so post-swap final countdown frames override pre-swap picks, while
       filling any unread (`None`) slots from earlier reads.
     - Runs duplicate-pick and ban-collision guards and recomputes canonical fingerprints.
+    - Player IGNs are voted to one canonical spelling per slot across the sequence (T-0136 gap).
     """
+    from draftvision.hud_slots import ign_similarity as _ign_sim
+
     if not draft_frames:
         raise ValueError("draft_frames must not be empty")
 
@@ -756,6 +759,7 @@ def aggregate_draft_sequence(
     best_rt_c: Optional[float] = None
 
     ign_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float]]] = {}
+    ign_reads: Dict[Tuple[str, int], List[Tuple[str, float]]] = {}
     hero_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float], Optional[str], float]] = {}
     ban_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float]]] = {}
 
@@ -772,18 +776,9 @@ def aggregate_draft_sequence(
         for slot in (*dr.blue_picks, *dr.red_picks):
             key = (slot.side, slot.slot)
             if slot.ign is not None:
-                cur_ign, cur_ic = ign_best.get(key, (None, None))
-                # Never overwrite a plausible multi-char IGN with a short lowercase hero-label fragment (e.g. 'usa').
-                is_short_fragment = (
-                    cur_ign is not None
-                    and len(cur_ign.strip()) >= 5
-                    and len(slot.ign.strip()) <= 3
-                    and slot.ign.strip().islower()
-                )
-                if not is_short_fragment and (
-                    cur_ign is None or (slot.ign_confidence or 0.0) > (cur_ic or -1.0)
-                ):
-                    ign_best[key] = (slot.ign, slot.ign_confidence)
+                reads = ign_reads.setdefault(key, [])
+                if all(_ign_sim(slot.ign, r[0]) < 0.9 for r in reads):
+                    reads.append((slot.ign.strip(), float(slot.ign_confidence or 0.0)))
             if slot.hero is not None:
                 cur_h, cur_hc, cur_mk, cur_ts = hero_best.get(key, (None, None, None, -1.0))
                 new_hc = slot.hero_confidence or 0.0
@@ -827,6 +822,37 @@ def aggregate_draft_sequence(
                 for idx, t in occ:
                     if t < max_ts:
                         hero_best.pop((side, idx), None)
+
+    # One canonical spelling per player: cluster lookalike reads and keep the variant
+    # with the highest total confidence, so draft, lineup and results agree (T-0136 gap).
+    for key, reads in ign_reads.items():
+        if not reads:
+            continue
+        # A short lowercase fragment (hero-label overflow like 'usa') never outvotes a full IGN.
+        full = [
+            (t, c)
+            for t, c in reads
+            if len(re.sub(r"[^A-Za-z0-9]", "", t)) >= 4 or not t.strip().islower()
+        ]
+        candidates = full if full else reads
+        clusters: List[List[Tuple[str, float]]] = []
+        for text, conf in candidates:
+            target = next((c for c in clusters if _ign_sim(text, c[0][0]) >= 0.9), None)
+            if target is None:
+                clusters.append([(text, conf)])
+            else:
+                target.append((text, conf))
+        best_cluster = max(
+            clusters,
+            key=lambda c: (
+                len(c),
+                max(x[1] for x in c),
+                sum(x[1] for x in c),
+            ),
+        )
+        canon = max(best_cluster, key=lambda x: (sum(1 for y in best_cluster if y[0] == x[0]), x[1]))
+        canon_conf = canon[1]
+        ign_best[key] = (canon[0], round(canon_conf, 4) if canon_conf else None)
 
     picks_by_side: Dict[str, List[DraftSlot]] = {"blue": [], "red": []}
     for side in ("blue", "red"):
@@ -940,7 +966,7 @@ def parse_lineup_frame(
             ign = None
             ign_conf = None
             if ign_boxes:
-                best_b = max(ign_boxes, key=lambda b: (len(b.text.strip()), b.confidence))
+                best_b = max(ign_boxes, key=lambda b: (len(b.text.strip()), b.confidence, b.text.strip()))
                 ign = best_b.text.strip()
                 ign_conf = round(best_b.confidence, 4)
             hero, hero_conf = matched_heroes[idx]
