@@ -109,10 +109,20 @@ def test_minimap_visibility_states_analytics_and_sqlite_persistence() -> None:
         pts_occ[0],
     ]
     turtle_ev = VodEvent("TURTLE_TAKEN", 120.0, 20.0, side="blue", confidence=0.95, dedup_key="turtle_taken:blue:1")
-    analytics = compute_spatial_analytics(sample_tracks, objective_events=[turtle_ev], grid_size=16)
+    analytics = compute_spatial_analytics(
+        sample_tracks,
+        objective_events=[turtle_ev],
+        pit_observations=[(115.0, "turtle", (0.35, 0.33))],
+        grid_size=16,
+    )
     assert analytics["players"]["blue_3"]["roam_share"] == 1.0
     assert analytics["objective_setups"][0]["blue_setup_heroes"] == 1
     assert analytics["objective_setups"][0]["red_setup_heroes"] == 1
+    # T-0128: without an observed pit the setup counts are NULL, not zero.
+    blind = compute_spatial_analytics(sample_tracks, objective_events=[turtle_ev], grid_size=16)
+    assert blind["objective_setups"][0]["blue_setup_heroes"] is None
+    assert blind["objective_setups"][0]["red_setup_heroes"] is None
+    assert blind["objective_setups"][0]["pit"] is None
 
     conn = open_db(":memory:")
     conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m1', 'm6_world')")
@@ -257,3 +267,34 @@ def test_t0127_jungles_rerun_preservation_midgame_turrets_swapped_roster_and_zer
         # Previously phantom Carmilla at (0.122, 0.595) and phantom Zhuxin at (0.610, 0.607): neither may appear there!
         assert not (by_h["Zhuxin"].visibility == "visible" and by_h["Zhuxin"].x is not None and by_h["Zhuxin"].x > 0.50)
         assert not (by_h["Carmilla"].visibility == "visible" and by_h["Carmilla"].y is not None and by_h["Carmilla"].y < 0.65)
+
+
+@pytest.mark.skipif(not M6_FRAME.exists(), reason="M6 calibration frame not present")
+def test_unseen_heroes_reported_and_pit_read_from_icons() -> None:
+    tracker = MinimapHeroTracker(
+        load_profile(REPO_ROOT / "profiles" / "m6_world.yaml"),
+        HEROES_DIR,
+        blue_heroes=["Granger", "Carmilla", "Zhuxin", "Hayabusa", "Hilda"],
+        red_heroes=["Irithel", "Khaleed", "Yve", "Alpha", "Edith"],
+    )
+    assert len(tracker.unseen_heroes()) == 10
+    pts, _ = tracker.process_frame(
+        cv2.imread(str(M6_FRAME)), scene="IN_GAME", is_valid=True, vod_time_s=720.0, game_clock_s=372.0
+    )
+    seen = {p.hero for p in pts if p.visibility == "visible"}
+    unseen = set(tracker.unseen_heroes())
+    assert unseen and seen.isdisjoint(unseen)
+
+    turtle_ev = VodEvent("TURTLE_TAKEN", 400.0, 20.0, side="blue", confidence=0.9, dedup_key="t1")
+    tracks = [
+        MinimapTrackPoint(1, 10.0, 390.0, "blue", 0, "Granger", 0.36, 0.34, "visible", 390.0, 0.9, "turtle_pit"),
+        MinimapTrackPoint(1, 10.0, 390.0, "red", 0, "Irithel", 0.66, 0.66, "visible", 390.0, 0.9, "lord_pit"),
+    ]
+    with_pit = compute_spatial_analytics(
+        tracks, objective_events=[turtle_ev], pit_observations=[(380.0, "turtle", (0.35, 0.33))]
+    )
+    setup = with_pit["objective_setups"][0]
+    assert setup["pit"] == [0.35, 0.33]
+    assert setup["blue_setup_heroes"] == 1 and setup["red_setup_heroes"] == 0
+    without = compute_spatial_analytics(tracks, objective_events=[turtle_ev])
+    assert without["objective_setups"][0]["blue_setup_heroes"] is None

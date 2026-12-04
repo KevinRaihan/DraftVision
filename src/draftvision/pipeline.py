@@ -100,6 +100,8 @@ class MatchAnalysisSummary:
     elapsed_s: float
     unresolved_cooldowns: int = 0
     unresolved_toasts: int = 0
+    minimap_analytics: Optional[Dict[str, object]] = None
+    heroes_unseen: Optional[List[str]] = None
     error: Optional[str] = None
 
     def as_dict(self) -> Dict:
@@ -247,6 +249,7 @@ def analyze_match(
     all_item_events: List[ItemPurchaseEvent] = []
     all_minimap_tracks: List[MinimapTrackPoint] = []
     all_turret_events: List[VodEvent] = []
+    core_events: List[VodEvent] = []
     draft_results: List[Tuple[float, DraftResult]] = []
     lineup_result: Optional[Tuple[float, DraftResult]] = None
     postgame_result: Optional[PostGameResult] = None
@@ -731,6 +734,17 @@ def analyze_match(
         )
         qa_written = str(qa_info["out_path"])
 
+    minimap_analytics: Optional[Dict[str, object]] = None
+    heroes_unseen: Optional[List[str]] = None
+    if minimap_tracker is not None:
+        heroes_unseen = minimap_tracker.unseen_heroes()
+        objective_events = [e for e in core_events if e.event_type in ("TURTLE_TAKEN", "LORD_TAKEN")]
+        minimap_analytics = compute_spatial_analytics(
+            all_minimap_tracks,
+            objective_events=objective_events,
+            pit_observations=minimap_tracker.objective_pit_history(),
+        )
+
     return MatchAnalysisSummary(
         match_id=match_id,
         profile=profile.name,
@@ -750,5 +764,7 @@ def analyze_match(
         elapsed_s=round(time.perf_counter() - t0, 2),
         unresolved_cooldowns=spell_tracker.count_unresolved_cooldowns() if spell_tracker is not None else 0,
         unresolved_toasts=item_detector.unresolved_toast_count if item_detector is not None else 0,
+        minimap_analytics=minimap_analytics,
+        heroes_unseen=heroes_unseen,
         error=None,
     )

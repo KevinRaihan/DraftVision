@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -429,7 +430,51 @@ class MinimapHeroTracker:
             (side, slot): _HeroKalman2D() for side in ("blue", "red") for slot in range(5)
         }
         self._last_seen: Dict[Tuple[str, int], Tuple[float, float, float]] = {}
+        self._visible_counts: Counter = Counter()
+        self._pit_history: List[Tuple[float, str, Tuple[float, float]]] = []
         self.turrets = TurretWatcher(destroy_confirm_frames=turret_destroy_frames)
+
+    def objective_pit_history(self) -> List[Tuple[float, str, Tuple[float, float]]]:
+        """Observed `(game_clock_s, kind, (x, y))` of turtle/lord icons read from the minimap."""
+        return list(self._pit_history)
+
+    def unseen_heroes(self) -> List[str]:
+        """Roster heroes with zero visible minimap sightings in this run (T-0128)."""
+        out = []
+        for (side, slot), hero in sorted(self.roster.items()):
+            if hero and self._visible_counts[(side, slot)] == 0:
+                out.append(hero)
+        return out
+
+    def _observe_objective_pits(self, mm: np.ndarray, game_clock_s: float) -> None:
+        """Record which river pit shows a turtle or lord icon this frame (T-0128)."""
+        hsv = cv2.cvtColor(mm, cv2.COLOR_BGR2HSV)
+        h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        mh, mw = mm.shape[:2]
+        r = max(6, int(0.09 * min(mh, mw)))
+        bands = {
+            "lord": (s >= 80) & (v >= 120) & (h >= 116) & (h <= 160),
+            "turtle": (s >= 120) & (v >= 150) & (h >= 15) & (h <= 35),
+        }
+        thresholds = {"lord": 40, "turtle": 20}
+        for kind, mask in bands.items():
+            best = None
+            for px, py in ((0.35, 0.33), (0.65, 0.67)):
+                cx, cy = int(px * mw), int(py * mh)
+                win = mask[max(0, cy - r):cy + r, max(0, cx - r):cx + r]
+                count = int(win.sum())
+                if count < thresholds[kind]:
+                    continue
+                ys, xs = np.nonzero(win)
+                fx = (max(0, cx - r) + xs.mean()) / mw
+                fy = (max(0, cy - r) + ys.mean()) / mh
+                if best is None or count > best[0]:
+                    best = (count, (round(float(fx), 4), round(float(fy), 4)))
+            if best is not None:
+                last = self._pit_history[-1] if self._pit_history else None
+                if last is not None and last[1] == kind and abs(last[0] - game_clock_s) < 1.0:
+                    continue
+                self._pit_history.append((game_clock_s, kind, best[1]))
 
     def _register_hud_portraits(
         self,
@@ -437,44 +482,46 @@ class MinimapHeroTracker:
         *,
         slot_map=None,
     ) -> None:
-        """Build skin-exact in-match minimap templates directly from alive HUD side-strip portraits."""
+        """Build skin-exact in-match minimap templates from the alive HUD side-strip portraits.
+
+        Templates come from the HUD cards of the same game (T-0128): broadcast portraits are the
+        truth for this match, so a single catalog agreement per named side suffices to confirm the
+        roster is not swapped; sides without roster names adopt portraits unconditionally and
+        report slots without hero names.
+        """
         use_map = slot_map is not None and slot_map.resolved_count() > 0
 
-        # T-0127: When an explicit roster was supplied WITHOUT a verified slot_map, verify that
-        # the side's HUD portraits agree with at least 2 catalog templates on that side before
-        # adopting HUD templates (prevents swapped/random bogus rosters from adopting live portraits).
-        allowed_sides: Set[str] = {"blue", "red"}
-        if not use_map:
-            for side in ("blue", "red"):
-                explicit_tmpls = [
-                    self._templates[(side, s)]
-                    for s in range(5)
-                    if (side, s) in self._templates
-                ]
-                side_ports = [
-                    cv2.resize(crop, (self.icon_size, self.icon_size), interpolation=cv2.INTER_AREA)
-                    for (s_name, _), crop in alive_portraits.items()
-                    if s_name == side
-                ]
-                if len(explicit_tmpls) >= 3 and len(side_ports) >= 3:
-                    agreed = 0
-                    for tmpl in explicit_tmpls:
-                        best_pair = max(
-                            (
-                                float(cv2.matchTemplate(port, tmpl, cv2.TM_CCOEFF_NORMED, mask=self._hud_mask3)[0, 0]),
-                                1.0 - float(cv2.matchTemplate(port, tmpl, cv2.TM_SQDIFF_NORMED, mask=self._hud_mask3)[0, 0]),
-                            )
-                            for port in side_ports
-                        )
-                        if (
-                            np.isfinite(best_pair[0])
-                            and np.isfinite(best_pair[1])
-                            and best_pair[0] >= 0.42
-                            and best_pair[1] >= 0.50
-                        ):
-                            agreed += 1
-                    if agreed < 2:
-                        allowed_sides.discard(side)
+        allowed_sides: Set[str] = set()
+        for side in ("blue", "red"):
+            side_ports = [
+                cv2.resize(crop, (self.icon_size, self.icon_size), interpolation=cv2.INTER_AREA)
+                for (s_name, _), crop in alive_portraits.items()
+                if s_name == side
+            ]
+            if len(side_ports) < 2:
+                continue
+            explicit_tmpls = [self._templates[(side, s)] for s in range(5) if (side, s) in self._templates]
+            if not explicit_tmpls:
+                allowed_sides.add(side)
+                continue
+            agreed = 0
+            for tmpl in explicit_tmpls:
+                best_pair = max(
+                    (
+                        float(cv2.matchTemplate(port, tmpl, cv2.TM_CCOEFF_NORMED, mask=self._hud_mask3)[0, 0]),
+                        1.0 - float(cv2.matchTemplate(port, tmpl, cv2.TM_SQDIFF_NORMED, mask=self._hud_mask3)[0, 0]),
+                    )
+                    for port in side_ports
+                )
+                if (
+                    np.isfinite(best_pair[0])
+                    and np.isfinite(best_pair[1])
+                    and best_pair[0] >= 0.42
+                    and best_pair[1] >= 0.50
+                ):
+                    agreed += 1
+            if agreed >= 1:
+                allowed_sides.add(side)
 
         for (side, hud_slot), crop in alive_portraits.items():
             if side not in allowed_sides:
@@ -692,6 +739,7 @@ class MinimapHeroTracker:
                 dead_set.add((side, hud_slot))
 
         mm = self._extract_minimap(frame_bgr)
+        self._observe_objective_pits(mm, game_clock_s)
         hsv = cv2.cvtColor(mm, cv2.COLOR_BGR2HSV)
         blue_ring = (hsv[:, :, 0] >= 90) & (hsv[:, :, 0] <= 115) & (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 120)
         red_ring = ((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 160)) & (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 120)
@@ -793,6 +841,9 @@ class MinimapHeroTracker:
             game_clock_s=game_clock_s,
             hero_positions=visible_coords,
         )
+        for pt in tracks:
+            if pt.visibility == "visible":
+                self._visible_counts[(pt.side, pt.slot)] += 1
         return (tracks, turret_events)
 
 
@@ -800,10 +851,16 @@ def compute_spatial_analytics(
     tracks: Sequence[MinimapTrackPoint],
     *,
     objective_events: Sequence[VodEvent] = (),
+    pit_observations: Sequence[Tuple[float, str, Tuple[float, float]]] = (),
     grid_size: int = 16,
     setup_window_s: float = 20.0,
 ) -> Dict[str, object]:
-    """Compute per-hero lane/jungle/roam dwell shares, `grid_size x grid_size` heatmaps, and objective setups."""
+    """Compute per-hero lane/jungle/roam dwell shares, `grid_size x grid_size` heatmaps, and objective setups.
+
+    Setup counts use the pit the objective icon was seen at (T-0128). When no icon was
+    observed for that objective, or no hero was visible in the setup window, the counts
+    are NULL rather than 0 (ADR-0007).
+    """
     per_player: Dict[str, Dict[str, object]] = {}
     visible_by_key: Dict[Tuple[str, int], List[MinimapTrackPoint]] = {}
     for pt in tracks:
@@ -837,29 +894,46 @@ def compute_spatial_analytics(
         }
 
     objective_setups: List[Dict[str, object]] = []
+    observations = sorted(pit_observations, key=lambda o: o[0])
     for ev in objective_events:
         if ev.event_type not in ("TURTLE_TAKEN", "LORD_TAKEN") or ev.game_clock_s is None:
             continue
-        pit = (0.35, 0.33) if ev.event_type == "TURTLE_TAKEN" else (0.65, 0.67)
+        kind = "turtle" if ev.event_type == "TURTLE_TAKEN" else "lord"
+        pit: Optional[Tuple[float, float]] = None
+        for obs_clock, obs_kind, obs_pit in observations:
+            if obs_kind == kind and obs_clock <= ev.game_clock_s:
+                pit = obs_pit
         t_hi = ev.game_clock_s
         t_lo = max(0.0, t_hi - setup_window_s)
-        blue_present: Set[int] = set()
-        red_present: Set[int] = set()
-        for pt in tracks:
-            if pt.visibility != "visible" or pt.game_clock_s is None or pt.x is None or pt.y is None:
-                continue
-            if t_lo <= pt.game_clock_s <= t_hi and math.hypot(pt.x - pit[0], pt.y - pit[1]) <= 0.18:
-                if pt.side == "blue":
-                    blue_present.add(pt.slot)
-                else:
-                    red_present.add(pt.slot)
+        window_pts = [
+            pt
+            for pt in tracks
+            if pt.visibility == "visible"
+            and pt.game_clock_s is not None
+            and t_lo <= pt.game_clock_s <= t_hi
+        ]
+        blue_present: Optional[Set[int]] = set()
+        red_present: Optional[Set[int]] = set()
+        if pit is None or not window_pts:
+            blue_present = None
+            red_present = None
+        else:
+            for pt in window_pts:
+                if pt.x is None or pt.y is None:
+                    continue
+                if math.hypot(pt.x - pit[0], pt.y - pit[1]) <= 0.18:
+                    if pt.side == "blue":
+                        blue_present.add(pt.slot)
+                    else:
+                        red_present.add(pt.slot)
         objective_setups.append(
             {
                 "event_type": ev.event_type,
                 "taker_side": ev.side,
                 "game_clock_s": ev.game_clock_s,
-                "blue_setup_heroes": len(blue_present),
-                "red_setup_heroes": len(red_present),
+                "pit": list(pit) if pit is not None else None,
+                "blue_setup_heroes": len(blue_present) if blue_present is not None else None,
+                "red_setup_heroes": len(red_present) if red_present is not None else None,
             }
         )
 

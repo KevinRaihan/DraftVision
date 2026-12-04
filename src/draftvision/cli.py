@@ -38,7 +38,7 @@ from draftvision.detectors.spells import (
     SpellTemplateMatcher,
     save_spell_events_to_db,
 )
-from draftvision.events import extract_core_events, rebuild_derived_events, save_events_to_db
+from draftvision.events import VodEvent, extract_core_events, rebuild_derived_events, save_events_to_db
 from draftvision.ocr.draft import HeroResolver, PortraitTemplateMatcher, parse_draft_frame, save_draft_to_db
 from draftvision.ocr.engines import RapidOCREngine, parse_game_clock
 from draftvision.ocr.hud import HUDReader, ensure_match_row, save_hud_frames_to_db
@@ -646,7 +646,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             all_tracks.extend(pts)
             all_turret_events.extend(tevs)
 
-        analytics = compute_spatial_analytics(all_tracks)
+        objective_events: List[VodEvent] = []
         if args.db and args.match_id and valid_frames > 0:
             conn = open_db(args.db)
             ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
@@ -654,8 +654,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                 slot_map.save_to_db(conn, args.match_id)
             save_minimap_tracks_to_db(conn, args.match_id, all_tracks)
             save_events_to_db(conn, args.match_id, all_turret_events)
+            for row in conn.execute(
+                "SELECT event_type, game_clock_s, side, confidence, dedup_key FROM vod_events "
+                "WHERE match_id = ? AND event_type IN ('TURTLE_TAKEN', 'LORD_TAKEN')",
+                (args.match_id,),
+            ):
+                objective_events.append(
+                    VodEvent(
+                        event_type=row["event_type"],
+                        game_clock_s=row["game_clock_s"],
+                        vod_time_s=0.0,
+                        side=row["side"],
+                        confidence=row["confidence"] or 0.0,
+                        dedup_key=row["dedup_key"],
+                    )
+                )
             conn.close()
 
+        analytics = compute_spatial_analytics(
+            all_tracks,
+            objective_events=objective_events,
+            pit_observations=tracker.objective_pit_history(),
+        )
         print(
             json.dumps(
                 {
@@ -664,6 +684,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "valid_frames": valid_frames,
                     "tracks": len(all_tracks),
                     "visible_tracks": sum(1 for t in all_tracks if t.visibility == "visible"),
+                    "heroes_unseen": tracker.unseen_heroes(),
                     "blue_turrets_standing": tracker.turrets.standing_count("blue"),
                     "red_turrets_standing": tracker.turrets.standing_count("red"),
                     "turret_events": [e.as_dict() for e in all_turret_events],
