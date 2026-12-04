@@ -177,46 +177,56 @@ def test_restored_core_events_and_smoother_guards():
     assert p_ev.vod_time_s == 46.0
 
 
-def test_turret_rise_inside_unread_gap_is_windowed_not_point():
+def test_first_counter_reading_never_invents_preclip_events_and_subsequent_rises_still_emit():
+    """T-0141: a counter's first readable value is ALWAYS a baseline (even after an unread start), never an invented event."""
+    # Counters unread for 8 s, then first read as blue=1, red=4 turrets, red=1 lord, blue=2 turtles -> 0 pre-clip events;
+    # subsequent real rise red_turrets 4 -> 5 at t=672 DOES emit 1 event!
     frames = [
-        HUDFrameReading(i, float(i), "IN_GAME", True, float(355 + i), 0.95, 3, 5, 0.9, 16000, 19000, 0.9,
-                        None, None, 0.9, 1, 1, 0.9, 0, 0, 0.9)
+        HUDFrameReading(i, float(i), "IN_GAME", True, float(665 + i), 0.95, 9, 10, 0.9, 30000, 33000, 0.9,
+                        None, None, None, None, None, None, None, None, None)
         for i in range(8)
     ] + [
-        HUDFrameReading(8, 8.0, "IN_GAME", True, 403.0, 0.95, 5, 6, 0.9, 18000, 20000, 0.9,
-                        1, 1, 0.9, 1, 1, 0.9, 0, 0, 0.9),
-        HUDFrameReading(9, 9.0, "IN_GAME", True, 406.0, 0.95, 5, 6, 0.9, 18000, 20000, 0.9,
-                        1, 2, 0.9, 1, 1, 0.9, 0, 0, 0.9),
+        HUDFrameReading(8, 8.0, "IN_GAME", True, 671.0, 0.95, 9, 10, 0.9, 30000, 33000, 0.9,
+                        1, 4, 0.99, 2, 1, 0.99, 0, 1, 0.96),
+        HUDFrameReading(9, 9.0, "IN_GAME", True, 672.0, 0.95, 9, 10, 0.9, 30000, 33000, 0.9,
+                        1, 5, 0.95, 2, 1, 0.99, 0, 1, 0.96),
     ]
     events = extract_core_events(frames)
-    red_turrets = [e for e in events if e.event_type == "TURRET_DESTROYED" and e.side == "red"]
-    assert len(red_turrets) == 2
-    gap, second = red_turrets
-    assert gap.game_clock_s is None
-    assert gap.payload["uncertain_window"] is True
-    assert gap.payload["clock_min_s"] == 355.0 and gap.payload["clock_max_s"] == 403.0
-    assert second.game_clock_s == 406.0
-    # A rise seen only at the first readable value after a long unread window counts fully in the window.
-    both = [
-        HUDFrameReading(i, float(i), "IN_GAME", True, float(355 + i), 0.95, 3, 5, 0.9, 16000, 19000, 0.9,
-                        None, None, 0.9, 1, 1, 0.9, 0, 0, 0.9)
-        for i in range(8)
-    ] + [
-        HUDFrameReading(8, 8.0, "IN_GAME", True, 403.0, 0.95, 5, 6, 0.9, 18000, 20000, 0.9,
-                        1, 2, 0.9, 1, 1, 0.9, 0, 0, 0.9),
-    ]
-    gaps = [
-        e for e in extract_core_events(both)
-        if e.event_type == "TURRET_DESTROYED" and e.side == "red"
-    ]
-    assert len(gaps) == 2 and all(e.game_clock_s is None for e in gaps)
-    # A first read at the run start is a baseline, never a gap rise (clip m6 1010: red=3 first frame).
+    obj_events = [e for e in events if e.event_type in ("TURRET_DESTROYED", "TURTLE_TAKEN", "LORD_TAKEN")]
+    assert len(obj_events) == 1
+    assert obj_events[0].event_type == "TURRET_DESTROYED"
+    assert obj_events[0].side == "red"
+    assert obj_events[0].game_clock_s == 672.0
+    assert obj_events[0].payload["count"] == 5
+
+    # Baseline right at start also emits nothing.
     baseline = [
         HUDFrameReading(i, float(i), "IN_GAME", True, float(665 + i), 0.95, 9, 10, 0.9, 30000, 33000, 0.9,
                         1, 3, 0.9, 2, 1, 0.9, 0, 1, 0.9)
         for i in range(4)
     ]
     assert [e for e in extract_core_events(baseline) if e.event_type == "TURRET_DESTROYED"] == []
+
+
+def test_t0141_reused_hud_reader_reads_red_turret_and_lord_zero_across_real_m6_clip():
+    """T-0141: one reused HUDReader must keep reading red_turret=0 and red_lord=0 after learning blue's '0'."""
+    clip = REPO_ROOT / "outputs" / "clips" / "m6_g5_700_790.mp4"
+    if not clip.exists():
+        pytest.skip("real M6 clip not present")
+    from draftvision.video import stream_frames
+
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    reader = HUDReader(prof)
+    frames = list(stream_frames(str(clip), fps=2.0, start_s=0.0, duration_s=10.0))
+    assert len(frames) >= 10
+    results = []
+    for f in frames:
+        dec = SceneDecision(f.index, f.vod_time_s, "IN_GAME", True, 355.0 + f.vod_time_s, 0.98, 355.0 + f.vod_time_s, "live")
+        r = reader.read_frame(f.image_bgr, dec)
+        results.append((r.red_turrets, r.red_lords))
+    # Every sampled frame in the first 10s of m6_g5_700_790 has red_turrets=0 and red_lords=0.
+    assert results[0] == (0, 0)
+    assert all(pair == (0, 0) for pair in results), f"Reused reader dropped 0s: {results}"
 
 
 def test_eval_matches_window_timed_events_by_containment():

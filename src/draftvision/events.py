@@ -85,7 +85,6 @@ def extract_core_events(
         }
         counter_last_clock: Dict[str, Optional[float]] = {k: None for k in prev_counters}
         counter_had_cutaway: Dict[str, bool] = {k: False for k in prev_counters}
-        run_first_clock: Optional[float] = None
         kill_records: List[Dict] = []
         gold_points: List[Dict] = []
 
@@ -123,8 +122,6 @@ def extract_core_events(
                 for c_key in counter_had_cutaway:
                     counter_had_cutaway[c_key] = True
                 continue
-            if run_first_clock is None and f.game_clock_s is not None:
-                run_first_clock = f.game_clock_s
 
             gold_diff = (
                 (f.blue_gold - f.red_gold)
@@ -298,29 +295,6 @@ def extract_core_events(
                                 payload=obj_payload,
                             )
                         )
-                elif prev is None and val > 0 and f.game_clock_s is not None and run_first_clock is not None:
-                    # First readable counter value arrives well after the run started: the rises
-                    # happened inside an unread window. Count them with the window as their time,
-                    # never a point estimate (ADR-0007).
-                    if (f.game_clock_s - run_first_clock) > cutaway_gap_s:
-                        for count_num in range(1, val + 1):
-                            gap_payload: Dict = {"count": count_num, "gold_diff": gold_diff}
-                            if ev_type == "TURRET_DESTROYED":
-                                gap_payload["side_role"] = "taker"
-                            gap_payload["clock_min_s"] = run_first_clock
-                            gap_payload["clock_max_s"] = f.game_clock_s
-                            gap_payload["uncertain_window"] = True
-                            events.append(
-                                VodEvent(
-                                    event_type=ev_type,
-                                    game_clock_s=None,
-                                    vod_time_s=f.vod_time_s,
-                                    side=side,
-                                    confidence=conf,
-                                    dedup_key=f"{prefix}{ev_type.lower()}:{side}:{count_num}",
-                                    payload=gap_payload,
-                                )
-                            )
                 prev_counters[col] = val
                 if f.game_clock_s is not None:
                     counter_last_clock[col] = f.game_clock_s

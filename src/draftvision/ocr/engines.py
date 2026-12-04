@@ -121,12 +121,34 @@ class FixedFontDigitMatcher:
         a_mask: np.ndarray,
         b_norm: np.ndarray,
         b_mask: np.ndarray,
+        *,
+        max_dx: int = 0,
+        max_dy: int = 0,
     ) -> Tuple[float, float]:
-        n_pix = float(self.glyph_size[0] * self.glyph_size[1])
-        ncc = float((a_norm * b_norm).sum() / n_pix)
-        inter = float((a_mask * b_mask).sum())
-        union = float(((a_mask + b_mask) > 0.0).sum()) + 1e-6
-        return (ncc, inter / union)
+        h, w = a_norm.shape
+        n_pix = float(h * w)
+        if max_dx == 0 and max_dy == 0:
+            ncc = float((a_norm * b_norm).sum() / n_pix)
+            inter = float((a_mask * b_mask).sum())
+            union = float(((a_mask + b_mask) > 0.0).sum()) + 1e-6
+            return (ncc, inter / union)
+        best_ncc = -1.0
+        best_iou = 0.0
+        a_pos = float((a_mask > 0.0).sum())
+        b_pos = float((b_mask > 0.0).sum())
+        for dy in range(-max_dy, max_dy + 1):
+            y0a, y1a = max(0, dy), min(h, h + dy)
+            y0b, y1b = max(0, -dy), min(h, h - dy)
+            for dx in range(-max_dx, max_dx + 1):
+                x0a, x1a = max(0, dx), min(w, w + dx)
+                x0b, x1b = max(0, -dx), min(w, w - dx)
+                ncc = float((a_norm[y0a:y1a, x0a:x1a] * b_norm[y0b:y1b, x0b:x1b]).sum() / n_pix)
+                inter = float((a_mask[y0a:y1a, x0a:x1a] * b_mask[y0b:y1b, x0b:x1b]).sum())
+                union = (a_pos + b_pos - inter) + 1e-6
+                if ncc > best_ncc:
+                    best_ncc = ncc
+                    best_iou = inter / union
+        return (best_ncc, best_iou)
 
     def has_template(self, roi_key: str, ch: str) -> bool:
         return ch in self._templates.get(roi_key, {})
@@ -169,7 +191,8 @@ class FixedFontDigitMatcher:
                 continue
             norm, mask = self._encode_glyph(g_img)
             t_norm, t_mask, _ = bank[ch]
-            ncc, iou = self._pair_similarity(norm, mask, t_norm, t_mask)
+            # Allow ±2px horizontal / ±1px vertical tolerance for subpixel kerning shifts across blue/red HUD fields (T-0141).
+            ncc, iou = self._pair_similarity(norm, mask, t_norm, t_mask, max_dx=2, max_dy=1)
             if ncc < min_score or iou < min_iou:
                 return False
         return True
