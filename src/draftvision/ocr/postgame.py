@@ -22,7 +22,6 @@ _PCT_RE = re.compile(r"(\d{1,3})\s*%")
 _MVP_SCORE_RE = re.compile(r"\b(\d{1,2}\.\d)\b")
 _GOLD_K_RE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*[kK]\b")
 _INT_STAT_RE = re.compile(r"\b(\d{1,3}(?:,\d{3})+|\d{4,6})\b")
-_ROLE_EDGE_NOISE_RE = re.compile(r"^(?:[•·€§ẠA-Z]\s+)|(?:\s+[€§A-Z])$")
 
 # Non-overlapping per-column x-bands within each team's half of the 5v5 stats table (T-0120).
 # Gold strictly ends before 0.68; MVP starts at 0.70; each damage column has its own band so an
@@ -109,17 +108,25 @@ def _in_band(rx: float, band: Optional[Tuple[float, float]]) -> bool:
     return band[0] <= rx <= band[1]
 
 
-_ROLE_EDGE_NOISE_RE = re.compile(r"^(?:[•·€§¶ẠA-Z]\s+|\d{1,2}\s+)|(?:\s+(?:[€§¶→&'A-Z]|T/))$")
+_ROLE_EDGE_NOISE_RE = re.compile(
+    r"^(?:[•·€§¶Ạ→>=\-*/_\"'A-Z]\s+|(?:[A-Z]{1,2}\d+|\d{1,3})\s+)"
+    r"|(?:\s+(?:[€§¶→&'\"/*\-=_A-Z]|[A-Z]{1,2}\d+|\d{1,3}|FA|T/)|[\"/*\-=_]+)$"
+)
 
 
 def _clean_card_label(text: str) -> str:
-    """Strip single-character role-icon and level OCR artifacts around post-game hero/IGN labels."""
+    """Strip role-icon symbols, digit/code artifacts, and level OCR noise around post-game hero/IGN labels."""
     s = text.strip()
-    s = re.sub(r"^[•·€§¶@]+\s*", "", s)
-    s = re.sub(r"\s*[•·€§¶→&'@]+$", "", s)
-    # Strip isolated 1-letter role badge / level prefix/suffix separated by whitespace (e.g. 'C Lutpiii', '21 Kiboy', 'alekk Z').
-    for _ in range(2):
-        s = _ROLE_EDGE_NOISE_RE.sub("", s).strip()
+    s = re.sub(r"^[^A-Za-z0-9]+\s*", "", s)
+    s = re.sub(r"\s*[^A-Za-z0-9]+$", "", s)
+    # Strip isolated leading/trailing role-badge or level artifacts (e.g. 'F1 IDOK', 'FZ1 BRUSKO', 'XORN 21', 'YUMS FA').
+    for _ in range(3):
+        nxt = _ROLE_EDGE_NOISE_RE.sub("", s).strip()
+        nxt = re.sub(r"^[^A-Za-z0-9]+\s*", "", nxt)
+        nxt = re.sub(r"\s*[^A-Za-z0-9]+$", "", nxt)
+        if not nxt or nxt == s:
+            break
+        s = nxt
     return s
 
 
@@ -589,6 +596,7 @@ def parse_postgame_frame(
         rows: List[PostGamePlayerRow] = []
         rapid_lazy = rapid_engine
         kda_band = eff_bands.get("kda")
+        gold_band = eff_bands.get("gold")
         for side in ("blue", "red"):
             mirror = side == "red"
             for slot in range(5):
@@ -633,6 +641,53 @@ def parse_postgame_frame(
                                 kills=gk,
                                 deaths=gd,
                                 assists=ga,
+                                field_confidences=new_fc,
+                                confidence=round(min(new_fc.values()), 4),
+                            )
+                            break
+                # Condensed-font K-gold fallback: when Apple Vision misreads K-gold (e.g. Cyrillic '4.ЗК'),
+                # re-read the cropped gold box with RapidOCR without inventing any digits (T-0170).
+                if row.gold is None and gold_band is not None:
+                    for b in r_boxes:
+                        rx = _rel_x(b, 0.0, float(r_img.shape[1]), mirror=mirror)
+                        txt = b.text.strip()
+                        if not _in_band(rx, gold_band):
+                            continue
+                        if "/" in txt or "%" in txt or txt.upper() in ("KDA", "GOLD") or txt.upper().startswith("LV"):
+                            continue
+                        if len(txt) < 2 or len(txt) > 10:
+                            continue
+                        bx, by, bw, bh = [int(round(v)) for v in b.bbox]
+                        pad = 6
+                        gcrop = r_img[
+                            max(0, by - pad) : min(r_img.shape[0], by + bh + pad),
+                            max(0, bx - pad) : min(r_img.shape[1], bx + bw + pad),
+                        ]
+                        if gcrop.size == 0:
+                            continue
+                        if rapid_lazy is None:
+                            rapid_lazy = RapidOCREngine()
+                        r_txt, r_conf = rapid_lazy.read_line(gcrop)
+                        if not r_txt:
+                            continue
+                        r_txt_s = r_txt.strip()
+                        g_val: Optional[int] = None
+                        if _GOLD_K_RE.search(r_txt_s):
+                            g_cand = parse_gold_value(r_txt_s)
+                            if g_cand is not None and 500 <= g_cand <= 50000:
+                                g_val = g_cand
+                        else:
+                            im = _INT_STAT_RE.search(r_txt_s)
+                            if im:
+                                g_int = int(im.group(1).replace(",", ""))
+                                if 1000 <= g_int <= 40000:
+                                    g_val = g_int
+                        if g_val is not None:
+                            new_fc = dict(row.field_confidences)
+                            new_fc["gold"] = round(float(r_conf), 4)
+                            row = replace(
+                                row,
+                                gold=g_val,
                                 field_confidences=new_fc,
                                 confidence=round(min(new_fc.values()), 4),
                             )
@@ -712,6 +767,7 @@ def _resolve_postgame_row_slots(
     by_side_hud: Dict[str, Dict[int, int]] = {"blue": {}, "red": {}}
     by_side_slot_to_hud: Dict[str, Dict[int, int]] = {"blue": {}, "red": {}}
     by_side_slots: Dict[str, List[int]] = {"blue": [], "red": []}
+    by_side_identified: Dict[str, set[int]] = {"blue": set(), "red": set()}
     for side, slot, hud_slot, ign, hero, draft_hero in existing:
         s_idx = int(slot)
         by_side_slots.setdefault(side, []).append(s_idx)
@@ -722,6 +778,8 @@ def _resolve_postgame_row_slots(
         eff_h = hero or draft_hero
         if eff_h:
             by_side_hero.setdefault(side, {})[eff_h] = s_idx
+        if any(v is not None for v in (ign, hero, draft_hero, hud_slot)):
+            by_side_identified.setdefault(side, set()).add(s_idx)
 
     mapping: Dict[Tuple[str, int], Tuple[Optional[int], Optional[str]]] = {}
     used: Dict[str, set[int]] = {"blue": set(), "red": set()}
@@ -732,7 +790,9 @@ def _resolve_postgame_row_slots(
     for row in rows:
         side = row.side
         cands = by_side_ign.get(side, [])
-        if not cands:
+        # When no existing vod_players row on this side has any identity (e.g. no draft / blank placeholders),
+        # keep post-game row slots directly rather than discarding every row (T-0170).
+        if not cands or not by_side_identified.get(side):
             mapping[(side, row.slot)] = (row.slot, row.ign)
             used[side].add(row.slot)
             continue
@@ -784,6 +844,21 @@ def _resolve_postgame_row_slots(
             used[side].add(c_slot)
             canon_ign = next((ig for sl, ig in cands if sl == c_slot), row.ign)
             mapping[(side, row.slot)] = (c_slot, canon_ign)
+        elif unused_slots and all(sl not in by_side_identified.get(side, set()) for sl in unused_slots):
+            # All remaining unused slots are blank placeholders (no named/hero identity to swap),
+            # so bind each remaining post-game row to its matching or next blank slot (T-0170).
+            free_pool = list(unused_slots)
+            for row in still_unmatched:
+                if row.slot in free_pool:
+                    c_slot = row.slot
+                    free_pool.remove(c_slot)
+                elif free_pool:
+                    c_slot = free_pool.pop(0)
+                else:
+                    mapping[(side, row.slot)] = (None, row.ign)
+                    continue
+                used[side].add(c_slot)
+                mapping[(side, row.slot)] = (c_slot, row.ign)
         else:
             for row in still_unmatched:
                 mapping[(side, row.slot)] = (None, row.ign)
@@ -877,18 +952,25 @@ def _match_postgame_ign_to_known(
     if not raw_ign:
         return (None, None)
     variants = [raw_ign.strip()]
-    # Leading/trailing single-char icon artifacts (e.g., role icon fused onto IGN -> 'ASANZ', '& Skylar', '121 Kiboy').
-    stripped_lead = re.sub(r"^[^A-Za-z0-9]+", "", raw_ign.strip()).strip()
-    if stripped_lead and stripped_lead not in variants:
-        variants.append(stripped_lead)
-    parts = stripped_lead.split()
+    # Leading/trailing symbol and role-icon artifacts (e.g. 'F1 IDOK', 'FZ1 BRUSKO', 'XORN 21', 'WARLORD "/').
+    stripped_edges = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", raw_ign.strip()).strip()
+    if stripped_edges and stripped_edges not in variants:
+        variants.append(stripped_edges)
+    cleaned_lbl = _clean_card_label(raw_ign)
+    if cleaned_lbl and cleaned_lbl not in variants:
+        variants.append(cleaned_lbl)
+    parts = stripped_edges.split()
     if len(parts) >= 2 and (len(parts[0]) <= 3 or parts[0].isdigit()):
         tail = " ".join(parts[1:]).strip()
         if tail and tail not in variants:
             variants.append(tail)
-    if len(stripped_lead) >= 4:
-        variants.append(stripped_lead[1:])
-        variants.append(stripped_lead[:-1])
+    if len(parts) >= 2 and (len(parts[-1]) <= 3 or parts[-1].isdigit()):
+        head = " ".join(parts[:-1]).strip()
+        if head and head not in variants:
+            variants.append(head)
+    if len(stripped_edges) >= 4:
+        variants.append(stripped_edges[1:])
+        variants.append(stripped_edges[:-1])
 
     scored: List[Tuple[float, int, str]] = []
     for ex_slot, ex_ign in candidates:

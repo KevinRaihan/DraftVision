@@ -329,3 +329,176 @@ def test_t0165_no_empty_rows_stored_and_hud_slot_alignment_prevents_player_swap(
     }
     assert amb_igns == {"AeronnShikii", "Widy", "yehezkiel"}
     conn.close()
+
+
+def test_t0170_clean_card_label_strips_leading_and_trailing_role_icon_noise():
+    """T-0170 rule A: mirrored M6 cards have role icons on left (blue) and right (red) that OCR as symbols/codes."""
+    from draftvision.ocr.postgame import _clean_card_label
+
+    assert _clean_card_label("FZ1 BRUSKO") == "BRUSKO"
+    assert _clean_card_label("F1 IDOK") == "IDOK"
+    assert _clean_card_label("/ SUPERFRINCE") == "SUPERFRINCE"
+    assert _clean_card_label("* K1NGKONG") == "K1NGKONG"
+    assert _clean_card_label("XORN 21") == "XORN"
+    assert _clean_card_label("YUMS FA") == "YUMS"
+    assert _clean_card_label('WARLORD "/') == "WARLORD"
+    assert _clean_card_label("SMOOTH -") == "SMOOTH"
+    # Opposite case: normal multi-word IGN without role noise is preserved intact.
+    assert _clean_card_label("Super Frince") == "Super Frince"
+
+
+def test_t0170_match_postgame_ign_handles_trailing_role_icon_tokens():
+    """T-0170 rule B: red-side postgame IGNs with trailing role-icon tokens match canonical team IGNs."""
+    from draftvision.ocr.postgame import _match_postgame_ign_to_known
+
+    candidates = [(0, "Nets"), (1, "Xorn"), (2, "Warlord"), (3, "Chibi"), (4, "Smooth")]
+    assert _match_postgame_ign_to_known("XORN 21", candidates, used_slots=set()) == (1, "Xorn")
+    assert _match_postgame_ign_to_known('WARLORD "/', candidates, used_slots=set()) == (2, "Warlord")
+    assert _match_postgame_ign_to_known("SMOOTH -", candidates, used_slots=set()) == (4, "Smooth")
+
+    srg_cands = [(0, "kramM"), (1, "Sekys"), (2, "Stormie"), (3, "YumS"), (4, "Innocent")]
+    assert _match_postgame_ign_to_known("YUMS FA", srg_cands, used_slots=set()) == (3, "YumS")
+    # Opposite case: unrelated OCR token stays unmatched (None, None).
+    assert _match_postgame_ign_to_known("UNKNOWN 21", srg_cands, used_slots=set()) == (None, None)
+
+
+def test_t0170_mirrored_cards_rapidocr_fallback_reads_misread_k_gold_without_inventing_digits():
+    """T-0170 rule C: when Vision misreads K-gold (e.g. Cyrillic '4.ЗК'), RapidOCR fallback recovers exact K precision."""
+    import numpy as np
+    from pathlib import Path
+    from draftvision.ocr.postgame import parse_postgame_frame
+    from draftvision.profiles import load_profile
+
+    repo = Path(__file__).resolve().parent.parent
+    prof = load_profile(repo / "profiles" / "m6_world.yaml")
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    class _FakeVision:
+        def read_boxes(self, crop, upscale=1.5):
+            return []
+
+        def read_crops_parallel(self, crops, max_workers=4, upscale=2.0):
+            # Each mirrored_cards row crop is ~922x175; gold band for m6_world is [0.42, 0.60] -> x ~ 450.
+            return {
+                "blue_0": [
+                    OCRBox("SKYLAR", 0.98, (260, 100, 120, 24)),
+                    OCRBox("3/2/5", 0.99, (260, 55, 90, 24)),
+                    OCRBox("7.8K", 0.95, (430, 55, 80, 24)),
+                ],
+                "blue_1": [
+                    OCRBox("F1 IDOK", 0.92, (260, 100, 120, 24)),
+                    OCRBox("1/3/4", 0.99, (260, 55, 90, 24)),
+                    OCRBox("4.\u0417\u041a", 0.30, (430, 55, 80, 24)),  # Cyrillic misread of '4.3K'
+                ],
+                "blue_2": [
+                    OCRBox("/ RINZ", 0.95, (260, 100, 120, 24)),
+                    OCRBox("1/3/5", 0.99, (260, 55, 90, 24)),
+                    OCRBox("?.?X", 0.25, (430, 55, 80, 24)),  # unreadable even by fallback
+                ],
+            }
+
+    class _FakeRapid:
+        def __init__(self):
+            self.calls = 0
+
+        def read_line(self, crop):
+            self.calls += 1
+            # First fallback call is blue_1 ('4.3K'); second is blue_2 (non-K '7.8' -> must NOT invent K gold!).
+            if self.calls == 1:
+                return ("4.3K", 0.9965)
+            return ("7.8", 0.85)
+
+    rapid = _FakeRapid()
+    pg = parse_postgame_frame(frame, prof, vision_engine=_FakeVision(), rapid_engine=rapid)
+    assert rapid.calls == 2
+
+    b0, b1, b2 = pg.rows[0], pg.rows[1], pg.rows[2]
+    assert b0.gold == 7800 and b0.gold % 100 == 0
+    assert b1.ign == "IDOK"
+    assert b1.gold == 4300 and b1.gold % 100 == 0
+    assert b1.field_confidences["gold"] == 0.9965
+    # Opposite case: dropped-K '7.8' from fallback must stay None (no invented digits).
+    assert b2.ign == "RINZ"
+    assert b2.gold is None
+
+
+def test_t0170_save_postgame_handles_all_blank_placeholder_vod_players():
+    """T-0170 rule D: 10 blank placeholder vod_players rows (no draft identity) must not discard all postgame rows."""
+    from draftvision.ocr.postgame import PostGamePlayerRow, PostGameResult
+
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m170_blank', 'm6_world')")
+    for side in ("blue", "red"):
+        for sl in range(5):
+            conn.execute(
+                "INSERT INTO vod_players (match_id, side, slot) VALUES ('m170_blank', ?, ?)",
+                (side, sl),
+            )
+    conn.commit()
+
+    pg = PostGameResult(
+        rows=[
+            PostGamePlayerRow(side, i, ign=f"{side.upper()}_{i}", kills=i, deaths=1, assists=2, gold=5000 + i * 100, confidence=0.95)
+            for side in ("blue", "red")
+            for i in range(5)
+        ],
+        blue_kills=10,
+        red_kills=10,
+        blue_gold=26000,
+        red_gold=26000,
+        winner_side="red",
+        reconciled_with_hud=None,
+    )
+    save_postgame_to_db(conn, "m170_blank", pg)
+    rows = conn.execute(
+        "SELECT side, slot, kills, deaths, assists, gold FROM vod_player_postgame WHERE match_id='m170_blank' ORDER BY side, slot"
+    ).fetchall()
+    assert len(rows) == 10
+    assert sum(sum(1 for v in r[2:6] if v is not None) for r in rows) == 40
+    conn.close()
+
+
+def test_t0170_save_postgame_binds_unmatched_rows_to_blank_placeholders_without_swapping_identified():
+    """T-0170 rule E: 1 identified player + 4 blank placeholder slots stores all 5 rows (20/20, not 4/20)."""
+    from draftvision.ocr.postgame import PostGamePlayerRow, PostGameResult
+
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m170_part', 'm6_world')")
+    # Slot 0 is identified ('SKYLAR'), slots 1..4 are blank placeholders from empty draft frames.
+    conn.execute(
+        "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence) VALUES ('m170_part', 'blue', 0, 'SKYLAR', 0.95)"
+    )
+    for sl in range(1, 5):
+        conn.execute(
+            "INSERT INTO vod_players (match_id, side, slot) VALUES ('m170_part', 'blue', ?)",
+            (sl,),
+        )
+    conn.commit()
+
+    pg = PostGameResult(
+        rows=[
+            PostGamePlayerRow("blue", 0, ign="SKYLAR", kills=3, deaths=2, assists=5, gold=7700, confidence=0.95),
+            PostGamePlayerRow("blue", 1, ign="IDOK", kills=1, deaths=3, assists=4, gold=4300, confidence=0.95),
+            PostGamePlayerRow("blue", 2, ign="RINZ", kills=1, deaths=3, assists=5, gold=5200, confidence=0.95),
+            PostGamePlayerRow("blue", 3, ign="SUTSUJIN", kills=2, deaths=4, assists=1, gold=6700, confidence=0.95),
+            PostGamePlayerRow("blue", 4, ign="DYRENNN", kills=1, deaths=4, assists=2, gold=4900, confidence=0.95),
+        ],
+        blue_kills=8,
+        red_kills=None,
+        blue_gold=28800,
+        red_gold=None,
+        winner_side="red",
+        reconciled_with_hud=None,
+    )
+    save_postgame_to_db(conn, "m170_part", pg)
+    rows = conn.execute(
+        "SELECT slot, kills, deaths, assists, gold FROM vod_player_postgame WHERE match_id='m170_part' AND side='blue' ORDER BY slot"
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [
+        (0, 3, 2, 5, 7700),
+        (1, 1, 3, 4, 4300),
+        (2, 1, 3, 5, 5200),
+        (3, 2, 4, 1, 6700),
+        (4, 1, 4, 2, 4900),
+    ]
+    conn.close()
