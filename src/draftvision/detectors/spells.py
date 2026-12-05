@@ -1264,6 +1264,8 @@ class MatchSpellTracker:
         self._card_covered_lumas: Dict[Tuple[str, int], List[float]] = {}
         self._card_portrait_refs: Dict[Tuple[str, int], np.ndarray] = {}
         self._card_name_refs: Dict[Tuple[str, int], np.ndarray] = {}
+        # Pending candidate (p_ema, n_ema, agree_count, first_vod_s) for initial learning & stable replacement (T-0162).
+        self._card_cand_refs: Dict[Tuple[str, int], Tuple[np.ndarray, np.ndarray, int, Optional[float]]] = {}
         self.players: Dict[Tuple[str, int], PlayerSpellTracker] = {}
         heroes_map = heroes or {}
         spells_map = seeded_spells or {}
@@ -1291,6 +1293,7 @@ class MatchSpellTracker:
         self._card_covered_lumas.clear()
         self._card_portrait_refs.clear()
         self._card_name_refs.clear()
+        self._card_cand_refs.clear()
         for tracker in self.players.values():
             tracker.reset_game(game_index=self.game_index)
 
@@ -1361,6 +1364,35 @@ class MatchSpellTracker:
         denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
         return float(np.dot(af, bf) / denom) if denom > 1e-6 else 0.0
 
+    def _advance_card_candidate(
+        self,
+        key: Tuple[str, int],
+        p_crop: np.ndarray,
+        n_gray: np.ndarray,
+        vod_time_s: Optional[float],
+        *,
+        min_frames: int = 4,
+        min_span_s: float = 3.0,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Accumulate agreeing live frames for a card reference; return (p_ref, n_ref) once stable (T-0162)."""
+        p_f = p_crop.astype(np.float32)
+        n_f = n_gray.astype(np.float32)
+        cand = self._card_cand_refs.get(key)
+        if cand is not None:
+            cp, cn, cnt, first_t = cand
+            if self._norm_corr(p_f, cp) >= 0.72 and self._norm_corr(n_f, cn) >= 0.72:
+                cp_next = 0.75 * cp + 0.25 * p_f
+                cn_next = 0.75 * cn + 0.25 * n_f
+                cnt_next = cnt + 1
+                span_ok = (vod_time_s is None or first_t is None) or ((vod_time_s - first_t) >= min_span_s - 1e-6)
+                if cnt_next >= min_frames and span_ok:
+                    self._card_cand_refs.pop(key, None)
+                    return (cp_next, cn_next)
+                self._card_cand_refs[key] = (cp_next, cn_next, cnt_next, first_t)
+                return None
+        self._card_cand_refs[key] = (p_f, n_f, 1, vod_time_s)
+        return None
+
     def _card_identity_visible(
         self,
         frame_bgr: np.ndarray,
@@ -1376,24 +1408,30 @@ class MatchSpellTracker:
         sy2: int,
         *,
         can_learn_ref: bool,
+        vod_time_s: Optional[float] = None,
     ) -> bool:
-        """Return True only when this card's own portrait or name strip is recognised as visible (T-0143)."""
+        """Return True only when this card's own portrait or name strip is recognised as visible (T-0143, T-0162)."""
         p_crop, n_crop = self._card_identity_crops(frame_bgr, side, px1, py1, px2, py2, sx1, sy1, sx2, sy2)
         if p_crop.size == 0 or n_crop.size == 0:
             return True
         p_gray = cv2.cvtColor(p_crop, cv2.COLOR_BGR2GRAY)
         n_gray = cv2.cvtColor(n_crop, cv2.COLOR_BGR2GRAY)
+        key = (side, slot)
         # Solid flat black/empty card region is never a visible player card.
         if float(p_gray.std()) < 4.5 and float(p_gray.mean()) < 22.0:
+            self._card_cand_refs.pop(key, None)
             return False
 
-        key = (side, slot)
+        textured_live = can_learn_ref and float(p_gray.std()) >= 12.0 and float(p_gray.mean()) >= 25.0
         p_ref = self._card_portrait_refs.get(key)
         n_ref = self._card_name_refs.get(key)
         if p_ref is None or n_ref is None:
-            if can_learn_ref and float(p_gray.std()) >= 12.0 and float(p_gray.mean()) >= 25.0:
-                self._card_portrait_refs[key] = p_crop.astype(np.float32)
-                self._card_name_refs[key] = n_gray.astype(np.float32)
+            if textured_live:
+                confirmed = self._advance_card_candidate(key, p_crop, n_gray, vod_time_s)
+                if confirmed is not None:
+                    self._card_portrait_refs[key], self._card_name_refs[key] = confirmed
+            else:
+                self._card_cand_refs.pop(key, None)
             return True
 
         p_ncc = self._norm_corr(p_crop, p_ref)
@@ -1401,10 +1439,23 @@ class MatchSpellTracker:
         # Name strip stays visible whether alive or dead (~0.95+); portrait stays visible when alive (~0.75+).
         # Broadcast panels (Turtle spawned, Item panels, First Item Priority) and wipes drop BOTH below 0.30.
         visible = (n_ncc >= 0.55) or (p_ncc >= 0.58 and n_ncc >= 0.35)
-        if visible and can_learn_ref and p_ncc >= 0.70 and n_ncc >= 0.70:
-            self._card_portrait_refs[key] = 0.90 * p_ref + 0.10 * p_crop.astype(np.float32)
-            self._card_name_refs[key] = 0.90 * n_ref + 0.10 * n_gray.astype(np.float32)
-        return visible
+        if visible:
+            self._card_cand_refs.pop(key, None)
+            if can_learn_ref and p_ncc >= 0.70 and n_ncc >= 0.70:
+                self._card_portrait_refs[key] = 0.90 * p_ref + 0.10 * p_crop.astype(np.float32)
+                self._card_name_refs[key] = 0.90 * n_ref + 0.10 * n_gray.astype(np.float32)
+            return True
+
+        # Card does not match current reference: if it looks like a genuine live card and stays stable
+        # for several agreeing frames/seconds, replace a poisoned initial reference rather than staying stuck (T-0162).
+        if textured_live:
+            confirmed = self._advance_card_candidate(key, p_crop, n_gray, vod_time_s)
+            if confirmed is not None:
+                self._card_portrait_refs[key], self._card_name_refs[key] = confirmed
+                return True
+        else:
+            self._card_cand_refs.pop(key, None)
+        return False
 
     def _card_surround_occluded(self, frame_bgr: np.ndarray, side: str, slot: int, sx1: int, sy1: int, sx2: int, sy2: int) -> bool:
         """Fallback flat-black cover check before per-card portrait/name references are established."""
@@ -1417,7 +1468,12 @@ class MatchSpellTracker:
         gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
         return float(gray.std()) < 3.5 and float(gray.mean()) < 22.0
 
-    def read_frame_slots(self, frame_bgr: np.ndarray) -> List[SpellSlotReading]:
+    def read_frame_slots(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        vod_time_s: Optional[float] = None,
+    ) -> List[SpellSlotReading]:
         """Inspect all 10 player ult pips and battle spell icons in one BGR frame."""
         h, w = frame_bgr.shape[:2]
         boxes = get_player_strip_boxes(self.profile, w, h)
@@ -1481,6 +1537,7 @@ class MatchSpellTracker:
                     sx2,
                     sy2,
                     can_learn_ref=can_learn_card,
+                    vod_time_s=vod_time_s,
                 )
                 # Guard against solid-black cutaway/fade frames OR broadcast panels/wipes covering this card (T-0116/T-0143).
                 card_covered = (not card_visible) or self._card_surround_occluded(
@@ -1621,7 +1678,7 @@ class MatchSpellTracker:
                 tracker._enter_occluded()
             return ([], [])
 
-        readings = self.read_frame_slots(frame_bgr)
+        readings = self.read_frame_slots(frame_bgr, vod_time_s=vod_time_s)
         events: List[SpellEvent] = []
         for reading in readings:
             tracker = self.players[(reading.side, reading.slot)]

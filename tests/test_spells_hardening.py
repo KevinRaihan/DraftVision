@@ -650,3 +650,71 @@ def test_t0148_covered_card_blocks_fake_cast_and_recovers_for_real_cast():
         _, evs = tracker.process_frame(ult_down, scene="IN_GAME", vod_time_s=22.0 + k, game_clock_s=122.0 + k)
         emitted.extend(evs)
     assert any(e.side == "blue" and e.hud_slot == 0 and e.event_type == "ULT_USED" for e in emitted)
+
+
+def test_t0162_covered_start_blue_and_red_replaces_poisoned_ref_and_keeps_casts():
+    """Message over name strip at start (short 3s and long 5s) must not kill later casts for blue or red (T-0162)."""
+    from draftvision.detectors.spells import get_player_strip_boxes
+
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    rng = np.random.default_rng(162)
+    base = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+    boxes = get_player_strip_boxes(prof, 1920, 1080)
+    for side in ("blue", "red"):
+        for slot in range(5):
+            px1, py1, px2, py2 = boxes[f"{side}_ult_pips"][slot]
+            sx1, sy1, sx2, sy2 = boxes[f"{side}_spell_icons"][slot]
+            cx1 = max(0, min(px1, sx1) - 80)
+            cx2 = min(1920, max(px2, sx2) + 80)
+            cy1 = max(0, min(py1, sy1) - 35)
+            cy2 = min(1080, max(py2, sy2) + 45)
+            base[cy1:cy2, cx1:cx2] = rng.integers(50, 210, size=(cy2 - cy1, cx2 - cx1, 3), dtype=np.uint8)
+            base[py1:py2, px1:px2] = (30, 230, 30)
+            base[sy1:sy2, sx1:sx2] = (180, 190, 200)
+
+    def _paint_name_message(img: np.ndarray, side: str, slot: int) -> np.ndarray:
+        out = img.copy()
+        px1, py1, px2, _ = boxes[f"{side}_ult_pips"][slot]
+        sx1, _, sx2, _ = boxes[f"{side}_spell_icons"][slot]
+        x1 = px1 if side == "blue" else sx1
+        x2 = sx2 if side == "blue" else px2
+        y1 = max(0, py1 - 28)
+        y2 = y1 + 26
+        out[y1:y2, x1:x2] = (120, 30, 10)
+        for j in range(0, max(1, x2 - x1), 12):
+            out[y1 + 4 : y2 - 4, x1 + j : min(x2, x1 + j + 6)] = (230, 220, 40)
+        return out
+
+    # Test BOTH short cover (3s -> never locks poisoned ref) and long cover (5s -> locks poisoned ref then replaces it!)
+    # across both a blue player (blue 0) and a red player (red 1).
+    for cover_secs in (3, 5):
+        for side, slot in (("blue", 0), ("red", 1)):
+            tracker = MatchSpellTracker(prof, seeded_spells={(side, slot): "Flicker"})
+            msg_frame = _paint_name_message(base, side, slot)
+            for t in range(cover_secs):
+                tracker.process_frame(msg_frame, scene="IN_GAME", vod_time_s=float(t), game_clock_s=100.0 + t)
+            if cover_secs == 3:
+                # 3 frames (2s span) must not lock the poisoned reference prematurely.
+                assert (side, slot) not in tracker._card_name_refs
+            else:
+                assert (side, slot) in tracker._card_name_refs
+
+            # Message disappears -> real card runs for 6s so reference locks/replaces and ult baseline confirms.
+            for k in range(6):
+                t = float(cover_secs + k)
+                rd, evs = tracker.process_frame(base, scene="IN_GAME", vod_time_s=t, game_clock_s=100.0 + t)
+                assert evs == []
+            assert next(r for r in rd if r.side == side and r.slot == slot).occluded is False
+
+            # Real ult drop after recovery must be detected!
+            px1, py1, px2, py2 = boxes[f"{side}_ult_pips"][slot]
+            ult_down = base.copy()
+            ult_down[py1:py2, px1:px2] = (35, 35, 35)
+            emitted = []
+            for k in range(3):
+                t = float(cover_secs + 6 + k)
+                _, evs = tracker.process_frame(ult_down, scene="IN_GAME", vod_time_s=t, game_clock_s=100.0 + t)
+                emitted.extend(evs)
+            assert any(
+                e.side == side and e.hud_slot == slot and e.event_type == "ULT_USED" for e in emitted
+            ), f"Lost ULT_USED for {side}[{slot}] after {cover_secs}s covered start"
