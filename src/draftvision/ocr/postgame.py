@@ -8,11 +8,12 @@ import sqlite3
 from dataclasses import asdict, dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
 
 from draftvision.hud_slots import ign_similarity
 from draftvision.ocr.draft import HeroResolver
-from draftvision.ocr.engines import AppleVisionEngine, OCRBox, parse_gold_value
+from draftvision.ocr.engines import AppleVisionEngine, OCRBox, RapidOCREngine, parse_gold_value
 from draftvision.profiles import LayoutProfile
 from draftvision.schema import draft_fingerprints
 
@@ -453,11 +454,114 @@ def reconcile_postgame_with_hud(
     return replace(result, rows=updated_rows, reconciled_with_hud=flag)
 
 
+def count_postgame_core_values(result: Optional[PostGameResult]) -> int:
+    """Count non-NULL core post-game values (kills, deaths, assists, gold) across all rows (0..40)."""
+    if result is None:
+        return 0
+    return sum(
+        sum(v is not None for v in (r.kills, r.deaths, r.assists, r.gold))
+        for r in result.rows
+    )
+
+
+def _row_has_any_stats(row: PostGamePlayerRow) -> bool:
+    return any(
+        v is not None
+        for v in (
+            row.kills,
+            row.deaths,
+            row.assists,
+            row.gold,
+            row.gpm,
+            row.hero_damage,
+            row.damage_taken,
+            row.turret_damage,
+            row.teamfight_participation,
+            row.mvp_score,
+            row.is_mvp,
+        )
+    )
+
+
+def _parse_kda_box_geometrically(
+    box_bgr: np.ndarray,
+    *,
+    vision: AppleVisionEngine,
+    rapid: Optional[RapidOCREngine] = None,
+) -> Optional[Tuple[int, int, int, float]]:
+    """Split a condensed-font KDA crop at its 2 slanted `/` strokes and read each integer segment (T-0165).
+
+    Only activates when foreground connected components contain exactly 2 narrow forward-slanted `/`
+    strokes (distinguishing `/` from strictly vertical/hooked digit `1` without guessing text).
+    """
+    if box_bgr is None or box_bgr.size == 0 or box_bgr.shape[0] < 8 or box_bgr.shape[1] < 16:
+        return None
+    up = cv2.resize(box_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+    gray = cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)
+    max_g = int(gray.max())
+    if max_g < 140:
+        return None
+    thr = max(120, int(max_g * 0.60))
+    mask = (gray >= thr).astype(np.uint8) * 255
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    uh, uw = mask.shape[:2]
+    comps: List[Tuple[int, int, int, int, float, float]] = []
+    for cid in range(1, num):
+        x, y, cw, ch, area = stats[cid]
+        if ch < uh * 0.45 or area < 20:
+            continue
+        ys, xs = np.where(labels == cid)
+        ymid = y + ch * 0.5
+        top_x = float(xs[ys < ymid].mean()) if np.any(ys < ymid) else float(xs.mean())
+        bot_x = float(xs[ys >= ymid].mean()) if np.any(ys >= ymid) else float(xs.mean())
+        slant = (top_x - bot_x) / max(1.0, float(ch))
+        comps.append((int(x), int(x + cw), int(cw), int(ch), slant, float(cw) / max(1.0, float(ch))))
+    comps.sort(key=lambda c: c[0])
+    slashes = [c for c in comps if c[4] >= 0.035 and c[5] <= 0.34]
+    if len(slashes) != 2:
+        return None
+    s1, s2 = slashes[0], slashes[1]
+    if s1[0] <= comps[0][0] or s2[1] >= comps[-1][1]:
+        return None
+    segs = [
+        up[:, max(0, comps[0][0] - 6) : max(0, s1[0] - 2)],
+        up[:, min(uw, s1[1] + 2) : max(0, s2[0] - 2)],
+        up[:, min(uw, s2[1] + 2) : min(uw, comps[-1][1] + 6)],
+    ]
+    vals: List[int] = []
+    confs: List[float] = []
+    for seg in segs:
+        if seg.shape[1] < 4:
+            return None
+        padded = cv2.copyMakeBorder(seg, 12, 12, 18, 18, cv2.BORDER_CONSTANT, value=(20, 20, 20))
+        txt: Optional[str] = None
+        conf = 0.0
+        if rapid is not None:
+            r_txt, r_conf = rapid.read_line(padded)
+            if r_txt and r_txt.strip().isdigit():
+                txt, conf = r_txt.strip(), float(r_conf)
+        if txt is None:
+            vboxes = vision.read_boxes(padded, upscale=1.0)
+            joined = "".join(b.text.strip() for b in vboxes)
+            if joined.isdigit():
+                txt = joined
+                conf = min(float(b.confidence) for b in vboxes)
+        if txt is None:
+            return None
+        iv = int(txt)
+        if not (0 <= iv <= 99):
+            return None
+        vals.append(iv)
+        confs.append(conf)
+    return (vals[0], vals[1], vals[2], round(min(confs), 4))
+
+
 def parse_postgame_frame(
     frame_bgr: np.ndarray,
     profile: LayoutProfile,
     *,
     vision_engine: Optional[AppleVisionEngine] = None,
+    rapid_engine: Optional[RapidOCREngine] = None,
     resolver: Optional[HeroResolver] = None,
     hud_blue_kills: Optional[int] = None,
     hud_red_kills: Optional[int] = None,
@@ -468,17 +572,98 @@ def parse_postgame_frame(
     x1, y1, x2, y2 = profile.get("postgame", "stats_table").to_pixels(w, h)
     table_crop = frame_bgr[y1:y2, x1:x2]
     vision = vision_engine or AppleVisionEngine(recognition_level="accurate", unit="line")
-    table_upscale = 1.0 if profile.postgame_layout == "mirrored_cards" else 1.5
-    boxes = vision.read_boxes(table_crop, upscale=table_upscale)
     bands = profile.postgame_bands or None
-    parsed = parse_postgame_lines(
-        boxes,
-        table_crop.shape[1],
-        table_crop.shape[0],
-        resolver=resolver,
-        bands=bands,
-        layout=profile.postgame_layout,
-    )
+
+    if profile.postgame_layout == "mirrored_cards":
+        eff_bands = bands if bands is not None else MIRRORED_CARDS_POSTGAME_BANDS
+        th, tw = table_crop.shape[:2]
+        mid = tw // 2
+        row_crops: Dict[str, np.ndarray] = {}
+        for side in ("blue", "red"):
+            sx1, sx2 = (0, mid) if side == "blue" else (mid, tw)
+            for slot in range(5):
+                ry1 = int(round(slot * th / 5.0))
+                ry2 = int(round((slot + 1) * th / 5.0))
+                row_crops[f"{side}_{slot}"] = table_crop[ry1:ry2, sx1:sx2]
+        ocr_map = vision.read_crops_parallel(row_crops, max_workers=4, upscale=2.0)
+        rows: List[PostGamePlayerRow] = []
+        rapid_lazy = rapid_engine
+        kda_band = eff_bands.get("kda")
+        for side in ("blue", "red"):
+            mirror = side == "red"
+            for slot in range(5):
+                r_img = row_crops[f"{side}_{slot}"]
+                r_boxes = ocr_map.get(f"{side}_{slot}", ())
+                row = _parse_single_player_tokens(
+                    side,
+                    slot,
+                    r_boxes,
+                    half_origin=0.0,
+                    half_width=float(r_img.shape[1]),
+                    resolver=resolver,
+                    bands=eff_bands,
+                    layout="mirrored_cards",
+                )
+                # Condensed-font KDA fallback: if normal OCR misread `/` as `1`/`I`, split at the 2 slanted `/` strokes.
+                if row.kills is None and kda_band is not None:
+                    for b in r_boxes:
+                        rx = _rel_x(b, 0.0, float(r_img.shape[1]), mirror=mirror)
+                        txt = b.text.strip()
+                        if not _in_band(rx, kda_band):
+                            continue
+                        if txt.upper() in ("KDA", "GOLD") or "K" in txt.upper() or "LV" in txt.upper():
+                            continue
+                        if len(txt) < 3 or len(txt) > 9:
+                            continue
+                        bx, by, bw, bh = [int(round(v)) for v in b.bbox]
+                        pad = 4
+                        kcrop = r_img[
+                            max(0, by - pad) : min(r_img.shape[0], by + bh + pad),
+                            max(0, bx - pad) : min(r_img.shape[1], bx + bw + pad),
+                        ]
+                        if rapid_lazy is None:
+                            rapid_lazy = RapidOCREngine()
+                        geom = _parse_kda_box_geometrically(kcrop, vision=vision, rapid=rapid_lazy)
+                        if geom is not None:
+                            gk, gd, ga, gconf = geom
+                            new_fc = dict(row.field_confidences)
+                            new_fc["kda"] = gconf
+                            row = replace(
+                                row,
+                                kills=gk,
+                                deaths=gd,
+                                assists=ga,
+                                field_confidences=new_fc,
+                                confidence=round(min(new_fc.values()), 4),
+                            )
+                            break
+                rows.append(row)
+
+        def _sum_complete(s_side: str, attr: str) -> Optional[int]:
+            vals = [getattr(r, attr) for r in rows if r.side == s_side]
+            if any(v is None for v in vals):
+                return None
+            return int(sum(vals))
+
+        parsed = PostGameResult(
+            rows=rows,
+            blue_kills=_sum_complete("blue", "kills"),
+            red_kills=_sum_complete("red", "kills"),
+            blue_gold=_sum_complete("blue", "gold"),
+            red_gold=_sum_complete("red", "gold"),
+            winner_side=None,
+            reconciled_with_hud=None,
+        )
+    else:
+        boxes = vision.read_boxes(table_crop, upscale=1.5)
+        parsed = parse_postgame_lines(
+            boxes,
+            table_crop.shape[1],
+            table_crop.shape[0],
+            resolver=resolver,
+            bands=bands,
+            layout=profile.postgame_layout,
+        )
 
     # Read optional postgame.header ROI for VICTORY / DEFEAT winner side when outside stats_table.
     winner_side = parsed.winner_side
@@ -507,6 +692,104 @@ def parse_postgame_frame(
     )
 
 
+def _resolve_postgame_row_slots(
+    conn: sqlite3.Connection,
+    match_id: str,
+    rows: Sequence[PostGamePlayerRow],
+) -> Dict[Tuple[str, int], Tuple[Optional[int], Optional[str]]]:
+    """Map each post-game `(side, raw_row_slot)` to canonical `(vod_players.slot, canonical_ign)` (T-0165).
+
+    Pass 1 binds rows by confident IGN match (or unique hero match).
+    Pass 2 uses verified `hud_slot == row.slot` ordering when >=2 Pass-1 matches confirm it.
+    Pass 3 binds a single unique remaining slot; ambiguous >=2 unmatched rows stay None (never swapped).
+    """
+    existing = conn.execute(
+        "SELECT side, slot, hud_slot, ign, hero, draft_hero FROM vod_players WHERE match_id = ? ORDER BY side, slot",
+        (match_id,),
+    ).fetchall()
+    by_side_ign: Dict[str, List[Tuple[int, Optional[str]]]] = {"blue": [], "red": []}
+    by_side_hero: Dict[str, Dict[str, int]] = {"blue": {}, "red": {}}
+    by_side_hud: Dict[str, Dict[int, int]] = {"blue": {}, "red": {}}
+    by_side_slot_to_hud: Dict[str, Dict[int, int]] = {"blue": {}, "red": {}}
+    by_side_slots: Dict[str, List[int]] = {"blue": [], "red": []}
+    for side, slot, hud_slot, ign, hero, draft_hero in existing:
+        s_idx = int(slot)
+        by_side_slots.setdefault(side, []).append(s_idx)
+        by_side_ign.setdefault(side, []).append((s_idx, ign))
+        if hud_slot is not None:
+            by_side_hud.setdefault(side, {})[int(hud_slot)] = s_idx
+            by_side_slot_to_hud.setdefault(side, {})[s_idx] = int(hud_slot)
+        eff_h = hero or draft_hero
+        if eff_h:
+            by_side_hero.setdefault(side, {})[eff_h] = s_idx
+
+    mapping: Dict[Tuple[str, int], Tuple[Optional[int], Optional[str]]] = {}
+    used: Dict[str, set[int]] = {"blue": set(), "red": set()}
+    pass1_rows: Dict[str, List[Tuple[int, int]]] = {"blue": [], "red": []}
+    unmatched: Dict[str, List[PostGamePlayerRow]] = {"blue": [], "red": []}
+
+    # Pass 1: confident IGN or unique hero match.
+    for row in rows:
+        side = row.side
+        cands = by_side_ign.get(side, [])
+        if not cands:
+            mapping[(side, row.slot)] = (row.slot, row.ign)
+            used[side].add(row.slot)
+            continue
+        target_slot: Optional[int] = None
+        canon_ign = row.ign
+        if row.ign:
+            m_slot, m_ign = _match_postgame_ign_to_known(row.ign, cands, used_slots=used[side])
+            if m_slot is not None:
+                target_slot = m_slot
+                canon_ign = m_ign or row.ign
+        if target_slot is None and row.hero and row.hero in by_side_hero.get(side, {}):
+            h_slot = by_side_hero[side][row.hero]
+            if h_slot not in used[side]:
+                target_slot = h_slot
+                canon_ign = next((ig for sl, ig in cands if sl == h_slot), canon_ign)
+        if target_slot is not None:
+            used[side].add(target_slot)
+            pass1_rows[side].append((row.slot, target_slot))
+            mapping[(side, row.slot)] = (target_slot, canon_ign)
+        else:
+            unmatched[side].append(row)
+
+    # Pass 2: verified hud_slot == row.slot alignment, or unique last-slot resolution.
+    for side in ("blue", "red"):
+        rem = unmatched[side]
+        if not rem:
+            continue
+        cands = by_side_ign.get(side, [])
+        hud_order_checks = [
+            by_side_slot_to_hud[side].get(c_slot) == raw_r
+            for raw_r, c_slot in pass1_rows[side]
+            if c_slot in by_side_slot_to_hud[side]
+        ]
+        hud_order_verified = len(hud_order_checks) >= 2 and all(hud_order_checks)
+        still_unmatched: List[PostGamePlayerRow] = []
+        for row in rem:
+            if hud_order_verified and row.slot in by_side_hud[side]:
+                c_slot = by_side_hud[side][row.slot]
+                if c_slot not in used[side]:
+                    used[side].add(c_slot)
+                    canon_ign = next((ig for sl, ig in cands if sl == c_slot), row.ign)
+                    mapping[(side, row.slot)] = (c_slot, canon_ign)
+                    continue
+            still_unmatched.append(row)
+        unused_slots = [sl for sl in by_side_slots.get(side, []) if sl not in used[side]]
+        if len(still_unmatched) == 1 and len(unused_slots) == 1:
+            row = still_unmatched[0]
+            c_slot = unused_slots[0]
+            used[side].add(c_slot)
+            canon_ign = next((ig for sl, ig in cands if sl == c_slot), row.ign)
+            mapping[(side, row.slot)] = (c_slot, canon_ign)
+        else:
+            for row in still_unmatched:
+                mapping[(side, row.slot)] = (None, row.ign)
+    return mapping
+
+
 def save_postgame_to_db(
     conn: sqlite3.Connection,
     match_id: str,
@@ -514,13 +797,20 @@ def save_postgame_to_db(
     *,
     backfill_players: bool = True,
 ) -> None:
-    """Persist post-game rows (including per-field confidences) and optionally backfill post-swap heroes."""
+    """Persist non-empty post-game rows aligned to canonical `vod_players.slot` (T-0120/T-0165)."""
+    non_empty_rows = [row for row in result.rows if _row_has_any_stats(row)]
+    if not non_empty_rows:
+        return
     if result.winner_side is not None:
         conn.execute(
             "UPDATE vod_matches SET winner_side = COALESCE(?, winner_side) WHERE match_id = ?",
             (result.winner_side, match_id),
         )
-    for row in result.rows:
+    slot_mapping = _resolve_postgame_row_slots(conn, match_id, non_empty_rows)
+    for row in non_empty_rows:
+        target_slot, _ = slot_mapping[(row.side, row.slot)]
+        if target_slot is None:
+            continue
         fc_json = json.dumps(row.field_confidences) if row.field_confidences else None
         conn.execute(
             """
@@ -551,7 +841,7 @@ def save_postgame_to_db(
             (
                 match_id,
                 row.side,
-                row.slot,
+                target_slot,
                 row.hero,
                 row.kills,
                 row.deaths,

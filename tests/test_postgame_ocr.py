@@ -237,3 +237,95 @@ def test_t0120_real_mpl_s16_gf_postgame_screen_10_of_10():
     assert m["fp_picks"] is not None and len(m["fp_picks"]) == 64
     assert m["fp_unordered"] is not None and len(m["fp_unordered"]) == 64
     conn.close()
+
+
+def test_t0165_no_empty_rows_stored_and_hud_slot_alignment_prevents_player_swap():
+    """T-0165: empty PostGameResult stores 0 rows; reversed/shuffled rows align via IGN + verified hud_slot, never swapping."""
+    from draftvision.ocr.postgame import PostGamePlayerRow, PostGameResult, count_postgame_core_values
+
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m165', 'm6_world')")
+    # 1. Saving an empty PostGameResult (e.g. MVP or transition screen) must store 0 rows (never 10 empty rows!).
+    empty_pg = PostGameResult(
+        rows=[PostGamePlayerRow(side, i) for side in ("blue", "red") for i in range(5)],
+        blue_kills=None,
+        red_kills=None,
+        blue_gold=None,
+        red_gold=None,
+        winner_side=None,
+        reconciled_with_hud=None,
+    )
+    assert count_postgame_core_values(empty_pg) == 0
+    save_postgame_to_db(conn, "m165", empty_pg)
+    assert conn.execute("SELECT COUNT(*) FROM vod_player_postgame WHERE match_id='m165'").fetchone()[0] == 0
+
+    # 2. Reversed Red side (draft slot 0..4 = hud_slot 4..0): rows 3 & 4 have unread IGNs ->
+    #    verified hud_slot order aligns row 3 -> Faviannn (slot 1) and row 4 -> Aran (slot 0), never swapping!
+    red_players = [
+        (0, 4, "Aran", "Hylos"),
+        (1, 3, "Faviannn", "Hayabusa"),
+        (2, 2, "yehezkiel", "Lylia"),
+        (3, 1, "Widy", "Chou"),
+        (4, 0, "AeronnShikii", "Granger"),
+    ]
+    for sl, hsl, ign, hero in red_players:
+        conn.execute(
+            "INSERT INTO vod_players (match_id, side, slot, hud_slot, ign, ign_confidence, hero, hero_confidence) VALUES ('m165', 'red', ?, ?, ?, 0.95, ?, 0.9)",
+            (sl, hsl, ign, hero),
+        )
+    conn.commit()
+
+    pg_rev = PostGameResult(
+        rows=[
+            PostGamePlayerRow("red", 0, ign="AERONNSHIKII", kills=2, deaths=3, assists=3, gold=10200, confidence=0.95),
+            PostGamePlayerRow("red", 1, ign="WIDY", kills=0, deaths=4, assists=4, gold=5200, confidence=0.95),
+            PostGamePlayerRow("red", 2, ign="YEHEZKIEL", kills=1, deaths=2, assists=5, gold=6500, confidence=0.95),
+            PostGamePlayerRow("red", 3, ign=None, kills=3, deaths=3, assists=3, gold=8300, confidence=0.95),
+            PostGamePlayerRow("red", 4, ign=None, kills=1, deaths=4, assists=3, gold=5400, confidence=0.95),
+        ],
+        blue_kills=None,
+        red_kills=7,
+        blue_gold=None,
+        red_gold=35600,
+        winner_side="blue",
+        reconciled_with_hud=None,
+    )
+    save_postgame_to_db(conn, "m165", pg_rev, backfill_players=False)
+    got = conn.execute(
+        """
+        SELECT p.ign, g.kills, g.deaths, g.assists, g.gold
+        FROM vod_player_postgame g
+        JOIN vod_players p ON p.match_id=g.match_id AND p.side=g.side AND p.slot=g.slot
+        WHERE g.match_id='m165' AND g.side='red'
+        ORDER BY g.slot
+        """
+    ).fetchall()
+    assert [tuple(r) for r in got] == [
+        ("Aran", 1, 4, 3, 5400),
+        ("Faviannn", 3, 3, 3, 8300),
+        ("yehezkiel", 1, 2, 5, 6500),
+        ("Widy", 0, 4, 4, 5200),
+        ("AeronnShikii", 2, 3, 3, 10200),
+    ]
+
+    # 3. Opposite case: without hud_slot and with 2 unread IGNs, ambiguous rows are NOT swapped onto random slots!
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m165_amb', 'm6_world')")
+    for sl, _, ign, hero in red_players:
+        conn.execute(
+            "INSERT INTO vod_players (match_id, side, slot, hud_slot, ign, ign_confidence, hero, hero_confidence) VALUES ('m165_amb', 'red', ?, NULL, ?, 0.95, ?, 0.9)",
+            (sl, ign, hero),
+        )
+    conn.commit()
+    save_postgame_to_db(conn, "m165_amb", pg_rev, backfill_players=False)
+    amb_igns = {
+        r[0]
+        for r in conn.execute(
+            """
+            SELECT p.ign FROM vod_player_postgame g
+            JOIN vod_players p ON p.match_id=g.match_id AND p.side=g.side AND p.slot=g.slot
+            WHERE g.match_id='m165_amb'
+            """
+        ).fetchall()
+    }
+    assert amb_igns == {"AeronnShikii", "Widy", "yehezkiel"}
+    conn.close()

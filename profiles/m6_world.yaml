@@ -4,6 +4,11 @@ region: GLOBAL
 season: M6
 draft_layout: bottom_dock
 hud_layout: side_strips
+postgame_layout: mirrored_cards
+postgame_bands:
+  name: [0.25, 0.52]
+  kda: [0.24, 0.42]
+  gold: [0.42, 0.60]
 match_patterns:
   - 'm6\s*(world|championship|grand\s*final)'
 description: "M6 World Championship 1920x1080 broadcast HUD layout (verified against M6 GF Game 5)"
@@ -59,4 +64,5 @@ rois:
     red_cards: [0.5040, 0.2050, 0.4460, 0.6550]
 
   postgame:
-    stats_table: [0.0781, 0.1667, 0.8438, 0.6852]
+    header: [0.2500, 0.0250, 0.5000, 0.0950]
+    stats_table: [0.0200, 0.1650, 0.9600, 0.8100]

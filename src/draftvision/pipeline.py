@@ -63,6 +63,7 @@ from draftvision.ocr.hud import (
 )
 from draftvision.ocr.postgame import (
     PostGameResult,
+    count_postgame_core_values,
     parse_postgame_frame,
     reconcile_postgame_with_hud,
     save_postgame_to_db,
@@ -447,6 +448,8 @@ def analyze_match(
     last_game_index = 0
     last_draft_vod_s = -999.0
     last_lineup_vod_s = -999.0
+    last_postgame_try_s = -999.0
+    best_postgame_filled = 0
     last_slot_map_try_s = -999.0
     last_hud_portrait_try_s = -999.0
     hud_portrait_attempts = 0
@@ -632,14 +635,26 @@ def analyze_match(
                     lineup_result = (frame.vod_time_s, lu_res)
                     _merge_draft_players_from_lineup(lu_res)
 
-        if dec.scene == "POST_GAME" and enable_postgame and postgame_result is None:
+        if (
+            dec.scene == "POST_GAME"
+            and enable_postgame
+            and best_postgame_filled < 40
+            and (frame.vod_time_s - last_postgame_try_s) >= 3.0
+        ):
             if "postgame" in profile.groups and "stats_table" in profile.groups["postgame"]:
-                postgame_result = parse_postgame_frame(
+                last_postgame_try_s = frame.vod_time_s
+                cand_pg = parse_postgame_frame(
                     frame.image_bgr,
                     profile,
                     vision_engine=_get_vision(),
+                    rapid_engine=rapid,
                     resolver=resolver,
                 )
+                cand_filled = count_postgame_core_values(cand_pg)
+                # Reject empty/MVP transition frames (< 4 stats) and upgrade to the most complete results frame (T-0165).
+                if cand_filled >= 4 and cand_filled > best_postgame_filled:
+                    postgame_result = cand_pg
+                    best_postgame_filled = cand_filled
 
         if dec.is_valid and dec.scene in ("IN_GAME", "SCOREBOARD"):
             valid_gameplay_frames += 1

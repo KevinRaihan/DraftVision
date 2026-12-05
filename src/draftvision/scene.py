@@ -130,7 +130,7 @@ class SceneStateMachine:
         clock = obs.clock_s if obs.clock_confidence >= self.min_clock_confidence else None
         conf = obs.clock_confidence if clock is not None else 0.0
 
-        if obs.has_postgame_ui and not obs.has_minimap:
+        if obs.has_postgame_ui and (not obs.has_minimap or clock is None):
             self._postgame_streak += 1
             self._draft_streak = 0
             if self._postgame_streak >= self.boundary_confirm_frames:
@@ -694,9 +694,11 @@ def detect_postgame_ui(
         return False
     h, w = frame_bgr.shape[:2]
     pg = profile.groups["postgame"]
-    # Scan center (standard tables) plus left/right header badges (MPL mirrored results: DEFEAT / VICTORY).
+    # Scan center (standard tables + GAME TIME / GAME DURATION banner) plus left/right VICTORY / DEFEAT badges.
     boxes: List[Tuple[int, int, int, int]] = [
         (int(w * 0.30), int(h * 0.04), int(w * 0.70), int(h * 0.16)),
+        (int(w * 0.445), int(h * 0.032), int(w * 0.555), int(h * 0.065)),
+        (int(w * 0.43), int(h * 0.13), int(w * 0.57), int(h * 0.19)),
         (int(w * 0.15), int(h * 0.07), int(w * 0.30), int(h * 0.125)),
         (int(w * 0.70), int(h * 0.07), int(w * 0.88), int(h * 0.125)),
     ]
@@ -706,7 +708,17 @@ def detect_postgame_ui(
         boxes.append((hx1, hy1, mid, hy2))
         boxes.append((mid, hy1, hx2, hy2))
 
-    tokens = ("VICTORY", "DEFEAT", "POST GAME", "POST-GAME", "MATCH RESULT")
+    tokens = (
+        "VICTORY",
+        "DEFEAT",
+        "POST GAME",
+        "POST-GAME",
+        "MATCH RESULT",
+        "GAME TIME",
+        "GAMETIME",
+        "GAME DURATION",
+        "GAMEDURATION",
+    )
     for x1, y1, x2, y2 in boxes:
         crop = frame_bgr[y1:y2, x1:x2]
         if crop.size == 0:
@@ -751,7 +763,7 @@ def observe_frame(
             has_replay = detect_replay_badge_text(replay_crop, text_reader)
 
     has_scoreboard = detect_scoreboard_overlay(frame_bgr, profile) if has_minimap else False
-    has_postgame = False if has_minimap else detect_postgame_ui(frame_bgr, profile, text_reader)
+    has_postgame = False if (has_minimap and clock_s is not None) else detect_postgame_ui(frame_bgr, profile, text_reader)
     has_draft = False if (has_minimap or has_postgame) else detect_draft_banner_heuristic(frame_bgr, profile)
     has_lineup = False if (has_minimap or has_postgame or has_draft) else detect_lineup_ui(frame_bgr, profile)
 
