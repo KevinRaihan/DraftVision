@@ -527,3 +527,79 @@ def test_t0151_turret_watcher_destroyed_prior_seed_alive_and_order_safe_reconcil
         ("turret_destroyed:red:2", 406.0, None, None),
     ]
     c_tie.close()
+
+
+def test_t0168_single_turret_with_ambiguous_minimap_candidates_leaves_lane_null():
+    """T-0151/T-0168: a single HUD turret increment with 2 minimap candidates <1.5s apart in distance keeps lane NULL."""
+    import json
+    from draftvision.events import VodEvent, rebuild_derived_events
+    from draftvision.ocr.hud import HUDFrameReading, save_hud_frames_to_db
+    from draftvision.pipeline import reconcile_turret_events_in_db
+    from draftvision.schema import open_db
+
+    def _make_single_hud_turret_db(match_id: str):
+        conn = open_db(":memory:")
+        conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES (?, 'm6_world')", (match_id,))
+        frames = []
+        for i in range(12):
+            clk = 296.0 + i
+            rt = 0 if clk < 300.0 else 1
+            frames.append(
+                HUDFrameReading(
+                    i, float(i), "IN_GAME", True, clk, 0.95, 2, 2, 0.95, 12000, 12000, 0.95,
+                    0, rt, 0.95, 0, 0, 0.95, 0, 0, 0.95,
+                )
+            )
+        save_hud_frames_to_db(conn, match_id, frames)
+        rebuild_derived_events(conn, match_id)
+        return conn
+
+    # Ambiguous single cluster: HUD turret at 300.0; minimap top at 301.0 (dist 1.0) and bot at 302.0 (dist 2.0) -> gap 1.0 < 1.5 -> NULL!
+    c_amb = _make_single_hud_turret_db("m_single_amb")
+    reconcile_turret_events_in_db(
+        c_amb,
+        "m_single_amb",
+        [
+            VodEvent(
+                "TURRET_DESTROYED", 301.0, 50.0, side="red", confidence=0.80,
+                dedup_key="turret_destroyed:blue_top_outer",
+                payload={"turret_id": "blue_top_outer", "owner_side": "blue", "lane": "top", "tier": "outer"},
+            ),
+            VodEvent(
+                "TURRET_DESTROYED", 302.0, 51.0, side="red", confidence=0.80,
+                dedup_key="turret_destroyed:blue_bot_outer",
+                payload={"turret_id": "blue_bot_outer", "owner_side": "blue", "lane": "bot", "tier": "outer"},
+            ),
+        ],
+    )
+    row_amb = c_amb.execute(
+        "SELECT payload_json FROM vod_events WHERE match_id='m_single_amb' AND event_type='TURRET_DESTROYED'"
+    ).fetchone()
+    pay_amb = json.loads(row_amb[0])
+    assert pay_amb.get("turret_id") is None and pay_amb.get("lane") is None
+    c_amb.close()
+
+    # Opposite case: clear winner (dist 0.5 vs dist 3.0 -> gap 2.5 >= 1.5) binds exact lane.
+    c_clear = _make_single_hud_turret_db("m_single_clear")
+    reconcile_turret_events_in_db(
+        c_clear,
+        "m_single_clear",
+        [
+            VodEvent(
+                "TURRET_DESTROYED", 300.5, 49.5, side="red", confidence=0.80,
+                dedup_key="turret_destroyed:blue_top_outer",
+                payload={"turret_id": "blue_top_outer", "owner_side": "blue", "lane": "top", "tier": "outer"},
+            ),
+            VodEvent(
+                "TURRET_DESTROYED", 303.0, 52.0, side="red", confidence=0.80,
+                dedup_key="turret_destroyed:blue_bot_outer",
+                payload={"turret_id": "blue_bot_outer", "owner_side": "blue", "lane": "bot", "tier": "outer"},
+            ),
+        ],
+    )
+    row_clr = c_clear.execute(
+        "SELECT payload_json FROM vod_events WHERE match_id='m_single_clear' AND event_type='TURRET_DESTROYED'"
+    ).fetchone()
+    pay_clr = json.loads(row_clr[0])
+    assert pay_clr.get("turret_id") == "blue_top_outer" and pay_clr.get("lane") == "top"
+    c_clear.close()

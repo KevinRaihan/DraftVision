@@ -866,3 +866,59 @@ def test_t0161_five_covered_cards_occlude_all_and_unlive_card_not_learned():
         by_live = {(r.side, r.slot): r for r in rds_live}
         assert by_live[("blue", 0)].occluded is False
     assert ("blue", 0) in tr2._card_portrait_refs
+
+
+def _make_textured_card_frame(prof, seed: int) -> np.ndarray:
+    from draftvision.detectors.spells import get_player_strip_boxes
+
+    rng = np.random.default_rng(seed)
+    img = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+    boxes = get_player_strip_boxes(prof, 1920, 1080)
+    for side in ("blue", "red"):
+        for slot in range(5):
+            px1, py1, px2, py2 = boxes[f"{side}_ult_pips"][slot]
+            sx1, sy1, sx2, sy2 = boxes[f"{side}_spell_icons"][slot]
+            cx1 = max(0, min(px1, sx1) - 80)
+            cx2 = min(1920, max(px2, sx2) + 80)
+            cy1 = max(0, min(py1, sy1) - 35)
+            cy2 = min(1080, max(py2, sy2) + 45)
+            img[cy1:cy2, cx1:cx2] = rng.integers(50, 210, size=(cy2 - cy1, cx2 - cx1, 3), dtype=np.uint8)
+            img[py1:py2, px1:px2] = (30, 230, 30)
+            img[sy1:sy2, sx1:sx2] = (180, 190, 200)
+    return img
+
+
+def test_t0168_card_reference_requires_min_frames_even_when_time_span_is_met():
+    """T-0162/T-0168: 2 sparse agreeing frames spanning >=3s must NOT lock a card reference; 4 agreeing frames do."""
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    frame = _make_textured_card_frame(prof, seed=1681)
+    tr = MatchSpellTracker(prof, seeded_spells={("blue", 0): "Flicker"})
+
+    # 2 frames spaced 4.0s apart: satisfies min_span_s (4.0 >= 3.0) but NOT min_frames (2 < 4).
+    for t in (10.0, 14.0):
+        tr.process_frame(frame, scene="IN_GAME", vod_time_s=t, game_clock_s=100.0 + t)
+    assert ("blue", 0) not in tr._card_portrait_refs
+
+    # 3rd frame (cnt=3 < 4) still must not lock.
+    tr.process_frame(frame, scene="IN_GAME", vod_time_s=15.0, game_clock_s=115.0)
+    assert ("blue", 0) not in tr._card_portrait_refs
+
+    # Opposite case: 4th agreeing frame (cnt=4 >= 4 and span=6.0 >= 3.0) locks cleanly.
+    tr.process_frame(frame, scene="IN_GAME", vod_time_s=16.0, game_clock_s=116.0)
+    assert ("blue", 0) in tr._card_portrait_refs
+
+
+def test_t0168_card_reference_requires_min_span_even_when_frame_count_is_met():
+    """T-0162/T-0168: 5 agreeing frames within 1.2s (<3.0s span) must NOT lock a card reference; >=3.0s span does."""
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    frame = _make_textured_card_frame(prof, seed=1682)
+    tr = MatchSpellTracker(prof, seeded_spells={("blue", 0): "Flicker"})
+
+    # 5 frames spanning only 1.2s: satisfies min_frames (5 >= 4) but NOT min_span_s (1.2 < 3.0).
+    for t in (10.0, 10.3, 10.6, 10.9, 11.2):
+        tr.process_frame(frame, scene="IN_GAME", vod_time_s=t, game_clock_s=100.0 + t)
+    assert ("blue", 0) not in tr._card_portrait_refs
+
+    # Opposite case: once the same card holds past 3.0s span (t=13.2), reference locks cleanly.
+    tr.process_frame(frame, scene="IN_GAME", vod_time_s=13.2, game_clock_s=113.2)
+    assert ("blue", 0) in tr._card_portrait_refs

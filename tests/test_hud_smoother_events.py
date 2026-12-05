@@ -315,3 +315,66 @@ def test_eval_matches_window_timed_events_by_containment():
     assert _match_events_1to1(gt, pred)[0] == 1
     outside = [{"event_type": "TURRET_DESTROYED", "side": "red", "game_clock_s": 410.0}]
     assert _match_events_1to1(outside, pred) == (0, 1, 1, None)
+
+
+def test_t0168_smoother_rejects_counter_values_above_game_maximums():
+    """T-0163/T-0168: counters above MLBB physical maximums (3 turtles, 9 turrets) stay NULL even after long gaps."""
+    def _build(col: str, conf_col: str, segments: list[tuple[int, float, int]]):
+        # segments: list of (value, start_clock_s, count_at_1fps)
+        out = []
+        idx = 0
+        for val, clk0, cnt in segments:
+            for k in range(cnt):
+                clk = clk0 + k
+                kw = {
+                    "frame_idx": idx,
+                    "vod_time_s": clk,
+                    "scene": "IN_GAME",
+                    "is_valid": True,
+                    "game_clock_s": clk,
+                    "clock_confidence": 0.99,
+                    "blue_kills": 5,
+                    "red_kills": 5,
+                    "kills_confidence": 0.99,
+                    "blue_gold": 25000,
+                    "red_gold": 25000,
+                    "gold_confidence": 0.99,
+                    "blue_turrets": 0,
+                    "red_turrets": 0,
+                    "turrets_confidence": 0.99,
+                    "blue_turtles": 0,
+                    "red_turtles": 0,
+                    "turtles_confidence": 0.99,
+                    "blue_lords": 0,
+                    "red_lords": 0,
+                    "lords_confidence": 0.99,
+                }
+                kw[col] = val
+                kw[conf_col] = 0.99
+                out.append(HUDFrameReading(**kw))
+                idx += 1
+        return out
+
+    # Turtles: valid 0 -> 1 -> 2 -> 3 (spaced 120s apart so max_step allows +1), then impossible 4 (120s later, 6x 0.99).
+    turtle_frames = _build(
+        "blue_turtles",
+        "turtles_confidence",
+        [(0, 100.0, 5), (1, 220.0, 5), (2, 340.0, 5), (3, 460.0, 5), (4, 580.0, 6)],
+    )
+    smoothed_t = smooth_hud_series(turtle_frames)
+    assert all((f.blue_turtles is None or f.blue_turtles <= 3) for f in smoothed_t)
+    assert max(f.blue_turtles for f in smoothed_t if f.blue_turtles is not None) == 3
+    turtle_evs = [e for e in extract_core_events(smoothed_t) if e.event_type == "TURTLE_TAKEN"]
+    assert len(turtle_evs) == 3
+
+    # Turrets: valid baseline 9 (800s), then impossible 10 (60s later -> max_step=4 allows +1, 6x 0.99) -> 0 new events.
+    turret_frames = _build(
+        "red_turrets",
+        "turrets_confidence",
+        [(8, 700.0, 5), (9, 760.0, 5), (10, 820.0, 6)],
+    )
+    smoothed_r = smooth_hud_series(turret_frames)
+    assert all((f.red_turrets is None or f.red_turrets <= 9) for f in smoothed_r)
+    assert max(f.red_turrets for f in smoothed_r if f.red_turrets is not None) == 9
+    turret_evs = [e for e in extract_core_events(smoothed_r) if e.event_type == "TURRET_DESTROYED"]
+    assert len(turret_evs) == 1  # only 8 -> 9; 9 -> 10 is rejected!

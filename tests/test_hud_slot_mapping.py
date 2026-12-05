@@ -401,3 +401,145 @@ def test_t0164_real_hud_portraits_bind_alive_heroes_and_stay_null_when_true_hero
             im, prof, sm_opp, portrait_matcher=matcher_no_true, blue_draft_pool=[], red_draft_pool=[]
         )
         assert got_opp == {}, f"{img_path.name} falsely matched absent heroes: {got_opp}"
+
+
+def _make_hud_slots_frame(profile, alive_blue_slots: set[int], dead_blue_slots: set[int] = frozenset()):
+    import numpy as np
+    from draftvision.detectors.minimap import get_hud_portrait_boxes
+
+    frame = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+    boxes = get_hud_portrait_boxes(profile, 1920, 1080)["blue_portraits"]
+    for idx, (x1, y1, x2, y2) in enumerate(boxes):
+        bw, bh = x2 - x1, y2 - y1
+        if idx in alive_blue_slots:
+            # High-saturation colorful alive portrait with unique marker pixel in top-left corner + green HP bar.
+            patch = np.full((bh, bw, 3), (40, 200, 240), dtype=np.uint8)
+            cv2.circle(patch, (bw // 2, bh // 2), bw // 3, (220, 60, 210), -1)
+            patch[0, 0] = (idx, 250, 250)
+            frame[y1:y2, x1:x2] = patch
+            frame[y2 + 4 : y2 + 12, x1:x2] = (30, 220, 40)
+        elif idx in dead_blue_slots:
+            # Darkened dead portrait (v_mean < 65, std >= 12, no green HP bar) -> inspect_hud_portraits flags it dead.
+            gray = np.full((bh, bw), 35, dtype=np.uint8)
+            cv2.circle(gray, (bw // 2, bh // 2), bw // 3, 62, -1)
+            patch = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+            patch[0, 0] = (idx, idx, idx)
+            frame[y1:y2, x1:x2] = patch
+    return frame
+
+
+def test_t0168_dead_hud_slot_is_skipped_even_when_matcher_scores_high() -> None:
+    """T-0164/T-0168: dead HUD slots are skipped before scoring even if the portrait matcher would score them high."""
+    from draftvision.detectors.minimap import inspect_hud_portraits
+    from draftvision.hud_slots import HudSlotBinding, HudSlotMap, resolve_played_heroes_from_hud_portraits
+
+    profile = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    frame = _make_hud_slots_frame(profile, alive_blue_slots={1, 2, 3, 4}, dead_blue_slots={0})
+    dead_slots, _ = inspect_hud_portraits(frame, profile)
+    assert ("blue", 0) in dead_slots and ("blue", 1) not in dead_slots
+
+    class _AlwaysHighMatcher:
+        _color_64 = {"Alpha": None, "Bruno": None}
+
+        def score_hud_portrait(self, crop, *, candidate_heroes=(), **kwargs):
+            # Dead slot 0 would match Alpha (0.95) and alive slot 1 matches Bruno (0.95);
+            # dead_slots must skip slot 0 before scoring!
+            slot_id = int(crop[6, 6, 0])
+            if slot_id == 0:
+                return {h: 0.95 if h == "Alpha" else 0.10 for h in candidate_heroes}
+            if slot_id == 1:
+                return {h: 0.95 if h == "Bruno" else 0.10 for h in candidate_heroes}
+            return {}
+
+    sm = HudSlotMap({("blue", i): HudSlotBinding("blue", i, i, f"P{i}", None, f"P{i}", 0.95) for i in range(5)})
+    got = resolve_played_heroes_from_hud_portraits(
+        frame, profile, sm, portrait_matcher=_AlwaysHighMatcher(), blue_draft_pool=["Alpha", "Bruno"]
+    )
+    assert ("blue", 0) not in got and sm.canonical_hero("blue", 0) is None
+    assert got[("blue", 1)][0] == "Bruno" and sm.canonical_hero("blue", 1) == "Bruno"
+
+
+def test_t0168_draft_pool_portrait_match_requires_margin_over_runner_up() -> None:
+    """T-0164/T-0168: Stage 1 draft-pool match requires min_margin over runner-up; close scores stay NULL."""
+    from draftvision.hud_slots import HudSlotBinding, HudSlotMap, resolve_played_heroes_from_hud_portraits
+
+    profile = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    frame = _make_hud_slots_frame(profile, alive_blue_slots={0, 1})
+
+    class _MarginMatcher:
+        _color_64 = {}
+
+        def __init__(self, scores_by_slot):
+            self.scores_by_slot = scores_by_slot
+
+        def score_hud_portrait(self, crop, *, candidate_heroes=(), **kwargs):
+            # Padded crop starts 6px before box; box top-left pixel sits at (6, 6).
+            slot_id = int(crop[6, 6, 0])
+            return {h: self.scores_by_slot.get(slot_id, {}).get(h, 0.0) for h in candidate_heroes}
+
+    # Slot 0: 0.78 vs 0.74 (margin 0.04 < 0.08 -> MUST stay NULL); Slot 1: 0.85 vs 0.70 (margin 0.15 >= 0.08 -> binds!).
+    matcher = _MarginMatcher({
+        0: {"Alpha": 0.78, "Bruno": 0.74},
+        1: {"Alpha": 0.70, "Bruno": 0.85},
+    })
+    sm = HudSlotMap({("blue", i): HudSlotBinding("blue", i, i, f"P{i}", None, f"P{i}", 0.95) for i in range(5)})
+    got = resolve_played_heroes_from_hud_portraits(
+        frame,
+        profile,
+        sm,
+        portrait_matcher=matcher,
+        blue_draft_pool=["Alpha", "Bruno"],
+        allow_catalog_fallback=False,
+    )
+    assert ("blue", 0) not in got and sm.canonical_hero("blue", 0) is None
+    assert got[("blue", 1)][0] == "Bruno" and sm.canonical_hero("blue", 1) == "Bruno"
+
+
+def test_t0168_catalog_fallback_keeps_tied_slots_null() -> None:
+    """T-0164/T-0168: when 2 alive slots tie on the same catalog hero within catalog_min_margin, neither claims it."""
+    from draftvision.hud_slots import HudSlotBinding, HudSlotMap, resolve_played_heroes_from_hud_portraits
+
+    profile = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    frame = _make_hud_slots_frame(profile, alive_blue_slots={0, 1})
+
+    class _CatalogMatcher:
+        _color_64 = {"HeroX": None, "HeroY": None}
+
+        def __init__(self, scores_by_slot):
+            self.scores_by_slot = scores_by_slot
+
+        def score_hud_portrait(self, crop, *, candidate_heroes=(), **kwargs):
+            slot_id = int(crop[6, 6, 0])
+            return {h: self.scores_by_slot.get(slot_id, {}).get(h, 0.0) for h in candidate_heroes}
+
+    # Both slot 0 (0.87) and slot 1 (0.85) pass catalog gates for HeroX, gap 0.02 < 0.06 -> BOTH must stay NULL!
+    sm_tie = HudSlotMap({("blue", i): HudSlotBinding("blue", i, i, f"P{i}", None, f"P{i}", 0.95) for i in range(5)})
+    got_tie = resolve_played_heroes_from_hud_portraits(
+        frame,
+        profile,
+        sm_tie,
+        portrait_matcher=_CatalogMatcher({
+            0: {"HeroX": 0.87, "HeroY": 0.50},
+            1: {"HeroX": 0.85, "HeroY": 0.50},
+        }),
+        blue_draft_pool=[],
+        allow_catalog_fallback=True,
+    )
+    assert got_tie == {}
+    assert sm_tie.canonical_hero("blue", 0) is None and sm_tie.canonical_hero("blue", 1) is None
+
+    # Opposite case: clear winner (0.92 vs 0.82, gap 0.10 >= 0.06) binds slot 0 only and leaves slot 1 NULL.
+    sm_win = HudSlotMap({("blue", i): HudSlotBinding("blue", i, i, f"P{i}", None, f"P{i}", 0.95) for i in range(5)})
+    got_win = resolve_played_heroes_from_hud_portraits(
+        frame,
+        profile,
+        sm_win,
+        portrait_matcher=_CatalogMatcher({
+            0: {"HeroX": 0.92, "HeroY": 0.50},
+            1: {"HeroX": 0.82, "HeroY": 0.50},
+        }),
+        blue_draft_pool=[],
+        allow_catalog_fallback=True,
+    )
+    assert got_win == {("blue", 0): ("HeroX", 0.92)}
+    assert sm_win.canonical_hero("blue", 0) == "HeroX" and sm_win.canonical_hero("blue", 1) is None
