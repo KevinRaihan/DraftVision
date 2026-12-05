@@ -215,9 +215,13 @@ def region_season_undetermined(
     title: Optional[str] = None,
 ) -> bool:
     """True when other profiles (including inherited ones) share the matched geometry but disagree on region or season (T-0105, T-0147)."""
+    sig = matched.top_bar_signature()
     if any((competition, region, season, title)):
+        same_sig_registry = {
+            p.name: p for p in registry.values() if p.top_bar_signature() == sig
+        }
         meta_pick = select_profile_by_metadata(
-            registry,
+            same_sig_registry,
             competition=competition,
             region=region,
             season=season,
@@ -225,7 +229,6 @@ def region_season_undetermined(
         )
         if meta_pick is not None and meta_pick.name == matched.name:
             return False
-    sig = matched.top_bar_signature()
     tags = {
         (p.region.lower(), p.season.lower())
         for p in registry.values()
@@ -261,7 +264,7 @@ def select_profile_by_metadata(
             candidates = filtered
 
     if title:
-        matched_scored: List[Tuple[int, int, LayoutProfile]] = []
+        matched_scored: List[Tuple[int, LayoutProfile]] = []
         for p in candidates:
             best_len = 0
             for pat in p.match_patterns:
@@ -271,15 +274,17 @@ def select_profile_by_metadata(
                     if span_len > best_len:
                         best_len = span_len
             if best_len > 0:
-                matched_scored.append((best_len, 1 if p.inherits else 0, p))
+                matched_scored.append((best_len, p))
         if len(matched_scored) == 1:
-            return matched_scored[0][2]
+            return matched_scored[0][1]
         if len(matched_scored) > 1:
-            matched_scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            matched_scored.sort(key=lambda item: item[0], reverse=True)
             top = matched_scored[0]
             runner = matched_scored[1]
-            if (top[0], top[1]) > (runner[0], runner[1]):
-                return top[2]
+            # Only return a metadata pick when one pattern is strictly more specific;
+            # ties across distinct layouts (e.g. MPL ID S16 RS vs GF) must be decided from the picture (T-0166).
+            if top[0] > runner[0]:
+                return top[1]
 
     return None
 
@@ -348,20 +353,26 @@ def score_profile_on_frame(
     rk_txt, rk_conf = _read("top_bar", "red_kills")
     red_kills = _parse_int_digits(rk_txt)
 
-    # Weighted validity score in [0, 1] over the ROIs that differ between broadcasts.
-    # Clock and minimap positions are shared by every profile, so they report but do not score (T-0105).
+    # Weighted validity score in [0, 1] over live top-bar HUD ROIs.
+    # Require minimap presence and a readable game_clock so profiles whose clock box
+    # misses the broadcast overlay (e.g. mpl_id_s16 on mpl_id_s16_gf) cannot score high (T-0166).
     score = 0.0
-    golds = [g for g in (blue_gold, red_gold) if g is not None and 500 <= g <= 200000]
-    golds_plausible = len(golds) == 2 and abs(golds[0] - golds[1]) <= 0.5 * max(golds)
-    if golds_plausible:
-        if blue_gold is not None:
-            score += 0.35 * min(1.0, bg_conf)
-        if red_gold is not None:
-            score += 0.35 * min(1.0, rg_conf)
-    if blue_kills is not None and 0 <= blue_kills <= 40:
-        score += 0.15 * min(1.0, bk_conf)
-    if red_kills is not None and 0 <= red_kills <= 40:
-        score += 0.15 * min(1.0, rk_conf)
+    if has_minimap:
+        golds = [g for g in (blue_gold, red_gold) if g is not None and 500 <= g <= 200000]
+        golds_plausible = len(golds) == 2 and abs(golds[0] - golds[1]) <= 0.5 * max(golds)
+        if clock_s is not None and 0.0 <= clock_s <= 5400.0:
+            score += 0.20 * min(1.0, clk_conf)
+        if golds_plausible:
+            if blue_gold is not None:
+                score += 0.30 * min(1.0, bg_conf)
+            if red_gold is not None:
+                score += 0.30 * min(1.0, rg_conf)
+        if blue_kills is not None and 0 <= blue_kills <= 40:
+            score += 0.10 * min(1.0, bk_conf)
+        if red_kills is not None and 0 <= red_kills <= 40:
+            score += 0.10 * min(1.0, rk_conf)
+        if clock_s is None:
+            score = min(score, 0.40)
 
     return ProfileMatchScore(
         profile_name=profile.name,
@@ -399,9 +410,6 @@ def detect_profile_from_frame(
     """
     from draftvision.ocr.engines import RapidOCREngine
 
-    meta_pick = select_profile_by_metadata(
-        registry, competition=competition, region=region, season=season, title=title
-    )
     ocr = rapid_engine or RapidOCREngine()
 
     # Score each distinct top-bar geometry once so inherited profiles reuse the same OCR pass.
@@ -448,7 +456,11 @@ def detect_profile_from_frame(
 
     # Among profiles sharing the winning geometry, prefer metadata match, else root (non-inheriting) profile.
     tied = [s for s in scores if registry[s.profile_name].top_bar_signature() == top_sig]
-    if meta_pick is not None and any(s.profile_name == meta_pick.name for s in tied):
+    tied_registry = {s.profile_name: registry[s.profile_name] for s in tied}
+    meta_pick = select_profile_by_metadata(
+        tied_registry, competition=competition, region=region, season=season, title=title
+    )
+    if meta_pick is not None:
         return (meta_pick, scores)
     roots = [registry[s.profile_name] for s in tied if registry[s.profile_name].inherits is None]
     return (roots[0] if roots else registry[tied[0].profile_name], scores)

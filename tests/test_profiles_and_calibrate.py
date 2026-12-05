@@ -51,7 +51,9 @@ def test_profile_inheritance_and_metadata_selection(tmp_path: Path):
     assert select_profile_by_metadata(registry, competition="MPL", region="PH", season="S15").name == "mpl_ph_s15"
     assert select_profile_by_metadata(registry, title="M6 World Championship Grand Final Game 5").name == "m6_world"
     assert select_profile_by_metadata(registry, title="MPL ID Season 16 Grand Finals").name == "mpl_id_s16_gf"
-    assert select_profile_by_metadata(registry, title="MPL ID Season 16 Regular Season").name == "mpl_id_s16"
+    # MPL ID S16 regular season broadcasts can use either the older S16 or GF scoreboard,
+    # so title alone is ambiguous and must be resolved from the picture (T-0166).
+    assert select_profile_by_metadata(registry, title="MPL ID Season 16 Regular Season") is None
     # Ambiguous competition without region/season returns None rather than guessing.
     assert select_profile_by_metadata(registry, competition="MPL") is None
 

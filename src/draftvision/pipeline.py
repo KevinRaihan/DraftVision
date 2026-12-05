@@ -302,6 +302,25 @@ def reconcile_turret_events_in_db(
         save_events_to_db(conn, match_id, fallback_turrets)
 
 
+def _hud_reading_fits_layout(h: HUDFrameReading) -> bool:
+    """True when a valid gameplay HUD reading extracts plausible team gold and kills from this profile's ROIs (T-0166)."""
+    bg, rg = h.blue_gold, h.red_gold
+    golds_ok = (
+        bg is not None
+        and rg is not None
+        and 500 <= bg <= 200000
+        and 500 <= rg <= 200000
+        and abs(bg - rg) <= 0.60 * max(bg, rg)
+    )
+    kills_ok = (
+        h.blue_kills is not None
+        and h.red_kills is not None
+        and 0 <= h.blue_kills <= 40
+        and 0 <= h.red_kills <= 40
+    )
+    return golds_ok and kills_ok
+
+
 def analyze_match(
     vod: str,
     *,
@@ -388,6 +407,8 @@ def analyze_match(
                 prior_seed_red_alive = True
         _c.close()
 
+    initial_draft_players: List[DraftPlayerRef] = list(draft_players)
+    auto_mode = profile is None
     fsm = SceneStateMachine()
     hud_reader: Optional[HUDReader] = None
     spell_tracker: Optional[MatchSpellTracker] = None
@@ -445,6 +466,8 @@ def analyze_match(
 
     frames_decoded = 0
     valid_gameplay_frames = 0
+    minimap_live_frames = 0
+    hud_fit_frames = 0
     last_game_index = 0
     last_draft_vod_s = -999.0
     last_lineup_vod_s = -999.0
@@ -454,7 +477,11 @@ def analyze_match(
     last_hud_portrait_try_s = -999.0
     hud_portrait_attempts = 0
     pre_profile_buffer: List[Tuple[int, float, object]] = []
+    saved_pre_profile_buffer: List[Tuple[int, float, object]] = []
+    buf_interval_s = 2.0
     last_buf_vod_s = -999.0
+    alt_candidate_frames: Dict[str, List[Tuple[int, float, object]]] = {}
+    last_alt_check_vod_s = -999.0
 
     def _collect_draft_pools() -> Tuple[List[str], List[str]]:
         b_pool: List[str] = []
@@ -550,36 +577,20 @@ def analyze_match(
                 lineup_result = (v_time_s, lu_res)
                 _merge_draft_players_from_lineup(lu_res)
 
-    for frame in stream_frames(vod, fps=fps, start_s=start_s, duration_s=duration_s):
-        frames_decoded += 1
-        if profile is None and registry is not None:
-            matched, _ = detect_profile_from_frame(
-                frame.image_bgr,
-                registry,
-                rapid_engine=rapid,
-                competition=competition,
-                region=region,
-                season=season,
-                title=title,
-            )
-            if matched is None:
-                if (frame.vod_time_s - last_buf_vod_s) >= 2.0 and len(pre_profile_buffer) < 16:
-                    last_buf_vod_s = frame.vod_time_s
-                    pre_profile_buffer.append((frame.index, frame.vod_time_s, frame.image_bgr.copy()))
-                continue
-            profile = matched
-            _init_trackers(profile)
-            for b_idx, b_vod_s, b_img in pre_profile_buffer:
-                _process_draft_or_lineup_frame(b_img, b_idx, b_vod_s)
-            pre_profile_buffer.clear()
+    def _process_active_frame(img_bgr, f_idx: int, v_time_s: float):
+        nonlocal valid_gameplay_frames, minimap_live_frames, hud_fit_frames
+        nonlocal last_game_index, last_draft_vod_s, last_lineup_vod_s
+        nonlocal last_postgame_try_s, best_postgame_filled, postgame_result
+        nonlocal last_slot_map_try_s, last_hud_portrait_try_s, hud_portrait_attempts
+        nonlocal draft_players, lineup_result, slot_map
 
         assert profile is not None and hud_reader is not None
         obs = observe_frame(
-            frame.image_bgr,
+            img_bgr,
             profile,
             hud_reader.read_clock,
-            frame_idx=frame.index,
-            vod_time_s=frame.vod_time_s,
+            frame_idx=f_idx,
+            vod_time_s=v_time_s,
             text_reader=rapid.read_line,
         )
         dec = fsm.step(obs)
@@ -588,20 +599,34 @@ def analyze_match(
                 spell_tracker.reset_game(game_index=dec.game_index)
             last_game_index = dec.game_index
 
-        raw_hud_frames.append(hud_reader.read_frame(frame.image_bgr, dec))
+        hud_reading = hud_reader.read_frame(img_bgr, dec)
+        raw_hud_frames.append(hud_reading)
+
+        is_live_minimap = bool(
+            obs.has_minimap
+            and not (
+                obs.has_draft_ui
+                or obs.has_lineup_ui
+                or obs.has_postgame_ui
+                or obs.has_replay_badge
+                or obs.has_pause_ui
+            )
+        )
+        if is_live_minimap:
+            minimap_live_frames += 1
 
         if dec.scene == "DRAFT" and enable_draft and resolver is not None:
             # Sample draft OCR at most every 4.5s so long drafts stay fast while capturing post-swap countdown.
-            if (frame.vod_time_s - last_draft_vod_s) >= 4.5:
-                last_draft_vod_s = frame.vod_time_s
+            if (v_time_s - last_draft_vod_s) >= 4.5:
+                last_draft_vod_s = v_time_s
                 d_res = parse_draft_frame(
-                    frame.image_bgr,
+                    img_bgr,
                     profile,
                     resolver,
                     vision_engine=_get_vision(),
                     matcher=portrait_matcher,
                 )
-                draft_results.append((frame.vod_time_s, d_res))
+                draft_results.append((v_time_s, d_res))
                 agg_cur = aggregate_draft_sequence(draft_results, resolver=resolver)
                 draft_players = draft_players_from_result(agg_cur, heroes_are_final=False)
 
@@ -610,7 +635,7 @@ def analyze_match(
             and dec.reason == "lineup_ui"
             and enable_draft
             and resolver is not None
-            and (frame.vod_time_s - last_lineup_vod_s) >= 2.0
+            and (v_time_s - last_lineup_vod_s) >= 2.0
         ):
             cur_lu_count = (
                 sum(1 for s in (*lineup_result[1].blue_picks, *lineup_result[1].red_picks) if s.hero is not None)
@@ -618,10 +643,10 @@ def analyze_match(
                 else 0
             )
             if cur_lu_count < 10:
-                last_lineup_vod_s = frame.vod_time_s
+                last_lineup_vod_s = v_time_s
                 b_pool, r_pool = _collect_draft_pools()
                 lu_res = parse_lineup_frame(
-                    frame.image_bgr,
+                    img_bgr,
                     profile,
                     resolver,
                     matcher=portrait_matcher,
@@ -632,19 +657,19 @@ def analyze_match(
                 lu_matched = sum(1 for s in (*lu_res.blue_picks, *lu_res.red_picks) if s.hero is not None)
                 # Require >= 5 matched heroes so a false LOADING frame (e.g. desk/intro at t=0) never locks lineup (T-0164).
                 if lu_matched >= 5 and lu_matched > cur_lu_count:
-                    lineup_result = (frame.vod_time_s, lu_res)
+                    lineup_result = (v_time_s, lu_res)
                     _merge_draft_players_from_lineup(lu_res)
 
         if (
             dec.scene == "POST_GAME"
             and enable_postgame
             and best_postgame_filled < 40
-            and (frame.vod_time_s - last_postgame_try_s) >= 3.0
+            and (v_time_s - last_postgame_try_s) >= 3.0
         ):
             if "postgame" in profile.groups and "stats_table" in profile.groups["postgame"]:
-                last_postgame_try_s = frame.vod_time_s
+                last_postgame_try_s = v_time_s
                 cand_pg = parse_postgame_frame(
-                    frame.image_bgr,
+                    img_bgr,
                     profile,
                     vision_engine=_get_vision(),
                     rapid_engine=rapid,
@@ -658,16 +683,18 @@ def analyze_match(
 
         if dec.is_valid and dec.scene in ("IN_GAME", "SCOREBOARD"):
             valid_gameplay_frames += 1
+            if _hud_reading_fits_layout(hud_reading):
+                hud_fit_frames += 1
             # T-0133: Retry any unresolved/covered HUD cards on subsequent valid frames until 10/10 resolved.
             if (
                 draft_players
                 and slot_map.resolved_count() < 10
-                and (frame.vod_time_s - last_slot_map_try_s) >= 2.0
+                and (v_time_s - last_slot_map_try_s) >= 2.0
             ):
-                last_slot_map_try_s = frame.vod_time_s
+                last_slot_map_try_s = v_time_s
                 slot_map = merge_hud_slot_mapping(
                     slot_map,
-                    frame.image_bgr,
+                    img_bgr,
                     profile,
                     draft_players,
                     vision_engine=_get_vision(),
@@ -687,14 +714,14 @@ def analyze_match(
                 and hud_portrait_attempts < 6
                 and (
                     hud_portrait_attempts == 0
-                    or (frame.vod_time_s - last_hud_portrait_try_s) >= 15.0
+                    or (v_time_s - last_hud_portrait_try_s) >= 15.0
                 )
             ):
                 b_pool, r_pool = _collect_draft_pools()
                 hud_portrait_attempts += 1
-                last_hud_portrait_try_s = frame.vod_time_s
+                last_hud_portrait_try_s = v_time_s
                 newly_resolved = resolve_played_heroes_from_hud_portraits(
-                    frame.image_bgr,
+                    img_bgr,
                     profile,
                     slot_map,
                     portrait_matcher=portrait_matcher,
@@ -727,19 +754,19 @@ def analyze_match(
 
         if spell_tracker is not None:
             _, sp_evs = spell_tracker.process_frame(
-                frame.image_bgr,
+                img_bgr,
                 scene=dec.scene,
-                vod_time_s=frame.vod_time_s,
+                vod_time_s=v_time_s,
                 game_clock_s=dec.game_clock_s,
             )
             all_spell_events.extend(sp_evs)
 
         if item_detector is not None:
             it_evs = item_detector.scan_frame(
-                frame.image_bgr,
+                img_bgr,
                 scene=dec.scene,
                 is_valid=dec.is_valid,
-                vod_time_s=frame.vod_time_s,
+                vod_time_s=v_time_s,
                 game_clock_s=dec.game_clock_s,
             )
             all_item_events.extend(it_evs)
@@ -753,19 +780,123 @@ def analyze_match(
                     if last_hud.blue_turrets == 0:
                         minimap_tracker.turrets.seed_side_alive("red")
             pts, t_evs = minimap_tracker.process_frame(
-                frame.image_bgr,
+                img_bgr,
                 scene=dec.scene,
                 is_valid=dec.is_valid,
-                vod_time_s=frame.vod_time_s,
+                vod_time_s=v_time_s,
                 game_clock_s=dec.game_clock_s,
                 slot_map=slot_map,
             )
             all_minimap_tracks.extend(pts)
             all_turret_events.extend(t_evs)
 
+        return obs, dec, is_live_minimap
+
+    for frame in stream_frames(vod, fps=fps, start_s=start_s, duration_s=duration_s):
+        frames_decoded += 1
+        if profile is None and registry is not None:
+            matched, _ = detect_profile_from_frame(
+                frame.image_bgr,
+                registry,
+                rapid_engine=rapid,
+                competition=competition,
+                region=region,
+                season=season,
+                title=title,
+            )
+            if matched is None:
+                if (frame.vod_time_s - last_buf_vod_s) >= buf_interval_s:
+                    if len(pre_profile_buffer) >= 16:
+                        pre_profile_buffer = pre_profile_buffer[::2]
+                        buf_interval_s *= 2.0
+                    last_buf_vod_s = frame.vod_time_s
+                    pre_profile_buffer.append((frame.index, frame.vod_time_s, frame.image_bgr.copy()))
+                continue
+            profile = matched
+            _init_trackers(profile)
+            saved_pre_profile_buffer = list(pre_profile_buffer)
+            for b_idx, b_vod_s, b_img in pre_profile_buffer:
+                _process_draft_or_lineup_frame(b_img, b_idx, b_vod_s)
+            pre_profile_buffer.clear()
+
+        obs, dec, is_live_minimap = _process_active_frame(
+            frame.image_bgr, frame.index, frame.vod_time_s
+        )
+
+        # In --profile auto mode, recover when a brief pre-overlay raw spectator segment
+        # locked the wrong layout and the real broadcast overlay dominates live play (T-0166).
+        if (
+            auto_mode
+            and registry is not None
+            and profile is not None
+            and is_live_minimap
+            and not dec.is_valid
+            and valid_gameplay_frames <= int(max(15.0 * fps, 15))
+            and (frame.vod_time_s - last_alt_check_vod_s) >= min(1.0, 1.0 / max(fps, 0.25))
+        ):
+            last_alt_check_vod_s = frame.vod_time_s
+            alt_matched, _ = detect_profile_from_frame(
+                frame.image_bgr,
+                registry,
+                rapid_engine=rapid,
+                competition=competition,
+                region=region,
+                season=season,
+                title=title,
+            )
+            if alt_matched is not None and alt_matched.name != profile.name:
+                cand_list = alt_candidate_frames.setdefault(alt_matched.name, [])
+                if len(cand_list) < 32:
+                    cand_list.append((frame.index, frame.vod_time_s, frame.image_bgr.copy()))
+                if len(cand_list) >= max(2, valid_gameplay_frames + 1):
+                    replay_frames = list(cand_list)
+                    alt_candidate_frames.clear()
+                    profile = alt_matched
+                    fsm = SceneStateMachine()
+                    raw_hud_frames.clear()
+                    all_spell_events.clear()
+                    all_item_events.clear()
+                    all_minimap_tracks.clear()
+                    all_turret_events.clear()
+                    draft_results.clear()
+                    hud_portrait_heroes.clear()
+                    lineup_result = None
+                    postgame_result = None
+                    best_postgame_filled = 0
+                    draft_players = list(initial_draft_players)
+                    slot_map = HudSlotMap({})
+                    valid_gameplay_frames = 0
+                    minimap_live_frames = 0
+                    hud_fit_frames = 0
+                    last_game_index = 0
+                    last_draft_vod_s = -999.0
+                    last_lineup_vod_s = -999.0
+                    last_postgame_try_s = -999.0
+                    last_slot_map_try_s = -999.0
+                    last_hud_portrait_try_s = -999.0
+                    hud_portrait_attempts = 0
+                    _init_trackers(profile)
+                    for b_idx, b_vod_s, b_img in saved_pre_profile_buffer:
+                        _process_draft_or_lineup_frame(b_img, b_idx, b_vod_s)
+                    for c_idx, c_vod_s, c_img in replay_frames:
+                        _process_active_frame(c_img, c_idx, c_vod_s)
+
+    layout_error: Optional[str] = None
     if profile is None or (
         valid_gameplay_frames == 0 and not draft_results and lineup_result is None and postgame_result is None
     ):
+        layout_error = "No valid gameplay, draft, or post-game frames detected (check layout profile or VOD range)"
+    elif minimap_live_frames >= 5 and (
+        (valid_gameplay_frames > 0 and (hud_fit_frames == 0 or (hud_fit_frames / valid_gameplay_frames) < 0.25))
+        or (hud_fit_frames / minimap_live_frames) < 0.15
+    ):
+        layout_error = (
+            f"Layout profile {profile.name!r} does not fit live gameplay frames "
+            f"({hud_fit_frames}/{minimap_live_frames} live frames matched top-bar HUD; "
+            f"use --profile auto or verify layout)"
+        )
+
+    if layout_error is not None:
         return MatchAnalysisSummary(
             match_id=match_id,
             profile=profile.name if profile else None,
@@ -783,7 +914,7 @@ def analyze_match(
             draftpicks_game_key=None,
             qa_out=None,
             elapsed_s=round(time.perf_counter() - t0, 2),
-            error="No valid gameplay, draft, or post-game frames detected (check layout profile or VOD range)",
+            error=layout_error,
         )
 
     smoothed = smooth_hud_series(raw_hud_frames)

@@ -13,7 +13,8 @@ postgame_bands:
   gold: [0.36, 0.60]
 match_patterns:
   - 'mpl\s*id\s*(s|season\s*)?16.*(grand\s*final|playoff)'
-description: "MPL ID Season 16 Playoffs / Grand Finals 1920x1080 broadcast HUD layout (clock bar at y=64..92)"
+  - 'mpl\s*id\s*(s|season\s*)?16'
+description: "MPL ID Season 16 Regular Season / Playoffs / Grand Finals 1920x1080 broadcast HUD layout (clock bar at y=64..92)"
 
 rois:
   top_bar:
