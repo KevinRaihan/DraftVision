@@ -255,3 +255,89 @@ def test_t0148_team_veto_applies_to_side_unknown_unordered_matches(tmp_path):
     )
     assert vetoed.game_key is None
     dp.close()
+
+
+def test_t0161_bridge_generic_bare_region_contradiction_initials_and_analyze_clears_key(tmp_path, monkeypatch):
+    """T-0161: guard bare generic/region hints, region contradictions, unlisted initials, and stale key clearing in analyze_match."""
+    import numpy as np
+    from draftvision import pipeline
+    from draftvision.bridge import _team_matches_hint
+    from draftvision.scene import SceneObservation
+    from draftvision.video import Frame
+
+    # 1. Bare generic org word ('PRO') whose text happens to equal a team's generated initials ('Prime Red Owls' -> 'pro')
+    #    must still NEVER match because h_core is empty.
+    assert _team_matches_hint("PRO", "Prime Red Owls") is False
+    assert _team_matches_hint("ID", "Team Liquid ID") is False
+
+    # 2. Contradicting explicit region codes with identical core name ('Team Liquid PH' vs 'Team Liquid ID').
+    assert _team_matches_hint("Team Liquid PH", "Team Liquid ID") is False
+    assert _team_matches_hint("ONIC ID", "FNATIC ONIC PH") is False
+    assert _team_matches_hint("Team Liquid ID", "Team Liquid ID") is True
+
+    # 3. Generated initials for teams NOT in _COMMON_TEAM_TAGS (e.g. 'Aurora Gaming' -> 'ag', 'Keep Best Gaming' -> 'kbg').
+    assert _team_matches_hint("AG", "Aurora Gaming") is True
+    assert _team_matches_hint("KBG", "Keep Best Gaming") is True
+
+    dp_path = tmp_path / "mlbb_t0161.db"
+    dp = _dp_db(dp_path)
+    b_unlisted = ["Fanny", "Tigreal", "Ling", "Kagura", "Chou"]
+    r_unlisted = ["Beatrix", "Khufra", "Nolan", "Valentina", "Terizla"]
+    dp.execute(
+        "INSERT INTO game VALUES ('g_init', 'M6', '2024-12-10', 'Aurora Gaming', 'Keep Best Gaming', 1, 1, ?, ?, '[]', '[]')",
+        (json.dumps(b_unlisted), json.dumps(r_unlisted)),
+    )
+    dp.commit()
+    fps_init = draft_fingerprints(b_unlisted, r_unlisted)
+    assert find_draftpicks_game_key(
+        dp, fp_picks=fps_init.fp_picks, fp_unordered=fps_init.fp_unordered, team_hints=("AG", "KBG")
+    ).game_key == "g_init"
+    fps1 = draft_fingerprints(BLUE, RED)
+    assert find_draftpicks_game_key(
+        dp, fp_picks=fps1.fp_picks, fp_unordered=fps1.fp_unordered, team_hints=("Team Liquid PH", "FNATIC ONIC PH")
+    ).game_key is None
+    dp.close()
+
+    # 4. analyze_match(..., draftpicks_db=...) must clear a stale draftpicks_game_key when no game matches.
+    vod_db = tmp_path / "vod_stale.db"
+    conn = open_db(vod_db)
+    conn.execute(
+        "INSERT INTO vod_matches (match_id, profile_name, draftpicks_game_key) VALUES ('m_stale', 'm6_world', 'g1')"
+    )
+    conn.commit()
+    conn.close()
+
+    repo_root = Path(__file__).resolve().parents[1]
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    fake_frames = [Frame(index=i, vod_time_s=float(i), image_bgr=blank) for i in range(4)]
+    monkeypatch.setattr(pipeline, "stream_frames", lambda *a, **kw: iter(fake_frames))
+    monkeypatch.setattr(
+        pipeline,
+        "observe_frame",
+        lambda *a, frame_idx, vod_time_s, **kw: SceneObservation(
+            frame_idx=frame_idx,
+            vod_time_s=vod_time_s,
+            clock_s=100.0 + vod_time_s,
+            clock_confidence=0.95,
+            has_minimap=True,
+        ),
+    )
+    summary = pipeline.analyze_match(
+        vod="synthetic.mp4",
+        profile_path=str(repo_root / "profiles" / "m6_world.yaml"),
+        db_path=str(vod_db),
+        match_id="m_stale",
+        fps=1.0,
+        enable_spells=False,
+        enable_items=False,
+        enable_minimap=False,
+        enable_draft=False,
+        enable_postgame=False,
+        draftpicks_db=str(dp_path),
+    )
+    assert summary.error is None
+    assert summary.draftpicks_game_key is None
+    verify = open_db(vod_db)
+    stored_key = verify.execute("SELECT draftpicks_game_key FROM vod_matches WHERE match_id='m_stale'").fetchone()[0]
+    verify.close()
+    assert stored_key is None

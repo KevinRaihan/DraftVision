@@ -113,3 +113,39 @@ def test_t0147_stream_frames_raises_on_missing_and_corrupt_source(tmp_path: Path
     corrupt.write_bytes(b"\x00\x00\x00\x20ftypisom" + b"\xff" * 256)
     with pytest.raises(VideoStreamError):
         list(stream_frames(str(corrupt), fps=1.0, width=320, height=180))
+
+
+def test_t0161_pre_seek_before_start_and_long_gop_ts_recovery(tmp_path: Path):
+    """Input pre-seek starts 5s before start_s, and long-GOP (12s) MPEG-TS never loses early frames (T-0161)."""
+    cmd = build_ffmpeg_stream_cmd("clip.ts", fps=1.0, start_s=20.0, duration_s=5.0)
+    assert "-ss" in cmd
+    ss_val = float(cmd[cmd.index("-ss") + 1])
+    assert ss_val == pytest.approx(15.0)
+
+    a_mp4 = tmp_path / "longgop.mp4"
+    a_ts = tmp_path / "longgop.ts"
+    off_ts = tmp_path / "longgop_off.ts"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+            "-i", "color=black:s=320x180:r=15:d=40,geq=lum='16+floor(T)*5':cb=128:cr=128",
+            "-c:v", "libx264", "-g", "180", "-keyint_min", "180", "-sc_threshold", "0",
+            "-pix_fmt", "yuv420p", str(a_mp4),
+        ],
+        check=True,
+    )
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(a_mp4), "-c", "copy", str(a_ts)], check=True)
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-i", str(a_mp4), "-c", "copy", "-output_ts_offset", "100", str(off_ts)],
+        check=True,
+    )
+
+    def _encoded_sec(im) -> float:
+        return (float(im[70:110, 140:180].mean()) * 219.0 / 255.0) / 5.0
+
+    for path in (a_ts, off_ts):
+        for start in (10.0, 23.0, 33.0):
+            frames = list(stream_frames(str(path), fps=1.0, start_s=start, duration_s=5.0, width=320, height=180))
+            assert [f.vod_time_s for f in frames] == [start + k for k in range(5)], f"{path.name}@{start}"
+            assert abs(_encoded_sec(frames[0].image_bgr) - start) < 0.8
+            assert abs(_encoded_sec(frames[-1].image_bgr) - (start + 4.0)) < 0.8

@@ -101,6 +101,7 @@ def build_ffmpeg_stream_cmd(
     width: int = 1920,
     height: int = 1080,
     hwaccel: Optional[str] = "videotoolbox",
+    pre_seek_s: Optional[float] = None,
 ) -> list[str]:
     """Build the ffmpeg command streaming raw bgr24 frames to stdout.
 
@@ -120,7 +121,10 @@ def build_ffmpeg_stream_cmd(
         cmd.extend(["-hwaccel", hwaccel])
     # Seek slightly before start_s so unindexed containers (e.g. MPEG-TS) land on an
     # earlier keyframe, and use -start_at_zero so non-zero container start PTS shifts to 0 (T-0147).
-    pre_seek = max(0.0, start_s - 5.0) if start_s > 0 else 0.0
+    if pre_seek_s is None:
+        pre_seek = max(0.0, start_s - 5.0) if start_s > 0 else 0.0
+    else:
+        pre_seek = max(0.0, pre_seek_s)
     if pre_seek > 0:
         cmd.extend(["-ss", f"{pre_seek:.3f}"])
     cmd.extend(["-copyts", "-start_at_zero", "-i", resolved_source])
@@ -161,64 +165,92 @@ def stream_frames(
 ) -> Iterator[Frame]:
     """Stream raw BGR frames from a local video or YouTube URL via ffmpeg pipe."""
     resolved = resolve_stream_url(source) if is_remote_url(source) else source
-    cmd = build_ffmpeg_stream_cmd(
-        resolved,
-        fps=fps,
-        start_s=start_s,
-        duration_s=duration_s,
-        width=width,
-        height=height,
-        hwaccel=hwaccel,
-    )
     frame_bytes = width * height * 3
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=frame_bytes * 2,
-    )
-    assert proc.stdout is not None
-    pts_queue: "queue.Queue[float]" = queue.Queue()
-    tail: deque = deque(maxlen=40)
-    reader = threading.Thread(target=_drain_stderr, args=(proc, pts_queue, tail), daemon=True)
-    reader.start()
-    exhausted = False
     end_s = None if duration_s is None else start_s + duration_s
-    try:
+    overshoot_tol_s = (0.5 / fps) + 1e-3 if fps > 0 else 0.5
+
+    # Fast input seek first; if an unindexed long-GOP stream (e.g. MPEG-TS with 12s+
+    # keyframes) jumps past start_s, retry with progressively wider pre-seek backoff (T-0161).
+    pre_seek_candidates: list[Optional[float]] = [None]
+    if start_s > 0:
+        seen_seeks = {max(0.0, start_s - 5.0)}
+        for backoff in (20.0, 60.0, None):
+            cand = 0.0 if backoff is None else max(0.0, start_s - backoff)
+            if cand not in seen_seeks:
+                seen_seeks.add(cand)
+                pre_seek_candidates.append(cand)
+
+    for pre_seek_arg in pre_seek_candidates:
+        effective_pre_seek = (
+            (max(0.0, start_s - 5.0) if start_s > 0 else 0.0)
+            if pre_seek_arg is None
+            else max(0.0, pre_seek_arg)
+        )
+        cmd = build_ffmpeg_stream_cmd(
+            resolved,
+            fps=fps,
+            start_s=start_s,
+            duration_s=duration_s,
+            width=width,
+            height=height,
+            hwaccel=hwaccel,
+            pre_seek_s=pre_seek_arg,
+        )
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=frame_bytes * 2,
+        )
+        assert proc.stdout is not None
+        pts_queue: "queue.Queue[float]" = queue.Queue()
+        tail: deque = deque(maxlen=40)
+        reader = threading.Thread(target=_drain_stderr, args=(proc, pts_queue, tail), daemon=True)
+        reader.start()
+        exhausted = False
+        overshot = False
         idx = 0
-        while max_frames is None or idx < max_frames:
-            raw = _read_exact(proc.stdout, frame_bytes)
-            if raw is None:
-                exhausted = True
-                break
-            vod_time: Optional[float] = None
-            try:
-                vod_time = pts_queue.get(timeout=5.0)
-            except queue.Empty:
-                vod_time = start_s + idx / fps
-            if start_s > 0 and vod_time < start_s - 1e-3:
-                continue
-            if end_s is not None and vod_time >= end_s - 1e-3:
-                break
-            vod_time = max(0.0, vod_time)
-            image = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
-            yield Frame(index=idx, vod_time_s=round(vod_time, 3), image_bgr=image)
-            idx += 1
-    finally:
-        if proc.stdout:
-            proc.stdout.close()
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=3)
-        reader.join(timeout=3)
-        if proc.stderr:
-            proc.stderr.close()
-        if exhausted:
-            rc = proc.returncode if proc.returncode is not None else proc.wait(timeout=5)
-            if rc != 0:
-                detail = "\n".join(list(tail)[-12:]) or "no stderr output"
-                raise VideoStreamError(f"ffmpeg exited {rc} on {source}: {detail}")
+        try:
+            while max_frames is None or idx < max_frames:
+                raw = _read_exact(proc.stdout, frame_bytes)
+                if raw is None:
+                    exhausted = True
+                    break
+                vod_time: Optional[float] = None
+                try:
+                    vod_time = pts_queue.get(timeout=5.0)
+                except queue.Empty:
+                    vod_time = start_s + idx / fps
+                if idx == 0 and effective_pre_seek > 0 and vod_time > start_s + overshoot_tol_s:
+                    overshot = True
+                    break
+                if start_s > 0 and vod_time < start_s - 1e-3:
+                    continue
+                if end_s is not None and vod_time >= end_s - 1e-3:
+                    break
+                vod_time = max(0.0, vod_time)
+                image = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
+                yield Frame(index=idx, vod_time_s=round(vod_time, 3), image_bgr=image)
+                idx += 1
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            reader.join(timeout=3)
+            if proc.stderr:
+                proc.stderr.close()
+            if exhausted:
+                rc = proc.returncode if proc.returncode is not None else proc.wait(timeout=5)
+                if rc != 0:
+                    detail = "\n".join(list(tail)[-12:]) or "no stderr output"
+                    raise VideoStreamError(f"ffmpeg exited {rc} on {source}: {detail}")
+
+        if overshot or (exhausted and idx == 0 and effective_pre_seek > 0):
+            continue
+        return

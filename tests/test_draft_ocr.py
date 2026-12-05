@@ -483,3 +483,16 @@ def test_t0152_missing_true_hero_returns_none_never_wrong_hero_on_real_draft_and
                     crop, candidate_heroes=without_true, scales=scales, min_score=ms, min_margin=mm
                 )
                 assert matched is None, f"{img_path.name} {side}{idx} (true={true_hero}) falsely matched {matched} ({sc})"
+
+
+def test_t0161_aggregate_team_vote_prefers_clean_read_over_repeated_noisy_reads():
+    """T-0161: clean team name beats more frequent noisy logo+text reads in aggregate_draft_sequence."""
+    from draftvision.ocr.draft import aggregate_draft_sequence
+
+    empty_b = [DraftSlot("blue", i, None, None, None, None, None) for i in range(5)]
+    empty_r = [DraftSlot("red", i, None, None, None, None, None) for i in range(5)]
+    noisy1 = DraftResult("ONIC", "n03 AE", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.99)
+    noisy2 = DraftResult("ONIC", "n03 AE", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.98)
+    clean1 = DraftResult("ONIC", "AE", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.85)
+    agg = aggregate_draft_sequence([(1.0, noisy1), (2.0, noisy2), (3.0, clean1)])
+    assert agg.red_team == "AE"

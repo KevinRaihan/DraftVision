@@ -775,3 +775,94 @@ def test_t0153_spell_rerun_clears_window_even_when_empty_keeps_outside_and_prese
     save_spell_events_to_db(conn, "m153", [], vod_span=(0.0, float("inf")))
     assert conn.execute("SELECT COUNT(*) FROM vod_spell_events WHERE match_id='m153'").fetchone()[0] == 0
     conn.close()
+
+
+def test_t0161_five_covered_cards_occlude_all_and_unlive_card_not_learned():
+    """T-0161: >=5 covered cards occlude all 10 slots, and card identity ref is never learned when unlive."""
+    from draftvision.detectors.spells import SpellMatch, get_player_strip_boxes
+
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    rng = np.random.default_rng(161)
+
+    def _make_hud_frame(*, blue_ult_on: bool = True, red_ult_on: bool = True) -> np.ndarray:
+        img = rng.integers(30, 90, size=(1080, 1920, 3), dtype=np.uint8)
+        boxes = get_player_strip_boxes(prof, 1920, 1080)
+        for side in ("blue", "red"):
+            ult_on = blue_ult_on if side == "blue" else red_ult_on
+            for slot in range(5):
+                px1, py1, px2, py2 = boxes[f"{side}_ult_pips"][slot]
+                sx1, sy1, sx2, sy2 = boxes[f"{side}_spell_icons"][slot]
+                # High-texture portrait + name strips so card identity ref has rich variance.
+                if side == "blue":
+                    img[py1 - 24 : sy2 + 12, px1 : sx2 + 30] = rng.integers(20, 220, size=(sy2 + 12 - (py1 - 24), sx2 + 30 - px1, 3), dtype=np.uint8)
+                else:
+                    img[py1 - 24 : sy2 + 12, sx1 - 30 : px2] = rng.integers(20, 220, size=(sy2 + 12 - (py1 - 24), px2 - (sx1 - 30), 3), dtype=np.uint8)
+                # Bright textured spell icon (ready state).
+                img[sy1:sy2, sx1:sx2] = rng.integers(110, 220, size=(sy2 - sy1, sx2 - sx1, 3), dtype=np.uint8)
+                # Green ult pip (BGR=(30, 220, 30)) when ready, dark gray when unready.
+                img[py1:py2, px1:px2] = (30, 220, 30) if ult_on else (35, 35, 35)
+        return img
+
+    class _StubMatcher:
+        def __init__(self) -> None:
+            self.spell: Optional[str] = "Flicker"
+
+        def match(self, crop_bgr: np.ndarray, *, on_cooldown: bool = False) -> SpellMatch:
+            if self.spell is None:
+                return SpellMatch(None, None, 0.10, 0.0)
+            return SpellMatch(self.spell, None, 0.90, 0.30)
+
+        def estimate_remaining_fraction(self, *args, **kwargs):
+            return None
+
+    # 1. Five covered cards simultaneously (e.g. half-screen broadcast overlay covering all 5 blue cards)
+    #    must mark ALL 10 slots occluded even when sim_spell_drops == 0 and sim_ult_drops == 1.
+    #    Keep blue ult pips off so covering blue[0..4] triggers sim_occluded >= 5 without sim_ult_drops >= 4.
+    base = _make_hud_frame(blue_ult_on=False, red_ult_on=True)
+    stub = _StubMatcher()
+    tr = MatchSpellTracker(prof, matcher=stub)
+    # 4 agreeing live frames spanning >=3s lock card identity refs for all 10 slots (T-0162).
+    for t in (10.0, 11.0, 12.0, 13.0):
+        rds, _ = tr.process_frame(base, scene="IN_GAME", vod_time_s=t, game_clock_s=100.0 + t)
+        assert all(not r.occluded for r in rds)
+    assert len(tr._card_portrait_refs) == 10
+
+    five_cov = base.copy()
+    boxes = get_player_strip_boxes(prof, 1920, 1080)
+    # Cover all 5 blue cards with a flat broadcast panel while dropping red[0] ult pip (1 ult drop only).
+    b_p0 = boxes["blue_ult_pips"][0]
+    b_s4 = boxes["blue_spell_icons"][4]
+    five_cov[b_p0[1] - 30 : b_s4[3] + 20, 0 : b_s4[2] + 40] = (235, 220, 190)
+    r_p0 = boxes["red_ult_pips"][0]
+    five_cov[r_p0[1] : r_p0[3], r_p0[0] : r_p0[2]] = (35, 35, 35)
+    rds_five, evs_five = tr.process_frame(five_cov, scene="IN_GAME", vod_time_s=14.0, game_clock_s=114.0)
+    assert all(r.occluded for r in rds_five), "5 covered cards must occlude all 10 slots"
+    assert evs_five == []
+
+    # Opposite case: only 1 blue card covered -> blue[0] occluded, unoccluded red[0] stays visible.
+    one_cov = base.copy()
+    b_s0 = boxes["blue_spell_icons"][0]
+    one_cov[b_p0[1] - 20 : b_s0[3] + 10, 0 : b_s0[2] + 35] = (235, 220, 190)
+    rds_one, _ = tr.process_frame(one_cov, scene="IN_GAME", vod_time_s=15.0, game_clock_s=115.0)
+    by_one = {(r.side, r.slot): r for r in rds_one}
+    assert by_one[("blue", 0)].occluded is True
+    assert by_one[("red", 0)].occluded is False
+
+    # 2. Card identity ref is learned ONLY when the card is live (ult_ready or matched spell).
+    #    4 identical high-texture non-live banner frames spanning >=3s (ult_ready=False, matcher returns None)
+    #    must NOT lock _card_portrait_refs; when the real live card appears next, it stays visible.
+    banner = _make_hud_frame(blue_ult_on=False, red_ult_on=False)
+    live_card = _make_hud_frame(blue_ult_on=True, red_ult_on=True)
+    stub2 = _StubMatcher()
+    tr2 = MatchSpellTracker(prof, matcher=stub2)
+    stub2.spell = None
+    for t in (1.0, 2.0, 3.0, 4.0):
+        tr2.process_frame(banner, scene="IN_GAME", vod_time_s=t, game_clock_s=60.0 + t)
+    assert ("blue", 0) not in tr2._card_portrait_refs
+
+    stub2.spell = "Flicker"
+    for t in (5.0, 6.0, 7.0, 8.0):
+        rds_live, _ = tr2.process_frame(live_card, scene="IN_GAME", vod_time_s=t, game_clock_s=60.0 + t)
+        by_live = {(r.side, r.slot): r for r in rds_live}
+        assert by_live[("blue", 0)].occluded is False
+    assert ("blue", 0) in tr2._card_portrait_refs
