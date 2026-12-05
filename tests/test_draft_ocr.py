@@ -496,3 +496,140 @@ def test_t0161_aggregate_team_vote_prefers_clean_read_over_repeated_noisy_reads(
     clean1 = DraftResult("ONIC", "AE", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.85)
     agg = aggregate_draft_sequence([(1.0, noisy1), (2.0, noisy2), (3.0, clean1)])
     assert agg.red_team == "AE"
+
+
+def test_t0169_parse_draft_frame_skips_match_splash_on_bright_white_unpicked_card(tmp_path):
+    """T-0169: bright-white unpicked/player-cam cards never invoke match_splash, while dark hero cards still match."""
+    import numpy as np
+    from draftvision.ocr.draft import _split_horizontal
+
+    resolver = HeroResolver(["Claude", "Tigreal"])
+    heroes_dir = tmp_path / "heroes"
+    heroes_dir.mkdir()
+    tmpl = np.full((100, 100, 3), 30, dtype=np.uint8)
+    cv2.circle(tmpl, (50, 50), 28, (40, 160, 210), -1)
+    cv2.line(tmpl, (30, 36), (44, 46), (20, 20, 20), 3)
+    cv2.line(tmpl, (70, 36), (56, 46), (20, 20, 20), 3)
+    cv2.line(tmpl, (36, 66), (64, 66), (240, 240, 240), 3)
+    cv2.imwrite(str(heroes_dir / "claude.png"), tmpl)
+    other = np.full((100, 100, 3), 180, dtype=np.uint8)
+    cv2.rectangle(other, (20, 20), (80, 80), (190, 40, 40), -1)
+    cv2.imwrite(str(heroes_dir / "tigreal.png"), other)
+
+    matcher = PortraitTemplateMatcher(heroes_dir, resolver)
+    prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16_gf.yaml")
+
+    class _EmptyVision:
+        def read_crops_parallel(self, crops, **_kw):
+            return {k: [] for k in crops}
+
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    x1, y1, x2, y2 = prof.get("draft", "blue_picks").to_pixels(1920, 1080)
+    panel = frame[y1:y2, x1:x2]
+    cards = _split_horizontal(panel, 5)
+    # Slot 0: bright-white unpicked/player-cam background with an embedded matching patch (white_frac > 0.50).
+    cards[0][:, :] = (248, 248, 248)
+    patch = cv2.resize(tmpl, (76, 76), interpolation=cv2.INTER_AREA)
+    cards[0][30:106, 38:114] = patch
+    # Slot 1 (opposite case): dark hero card with the exact same patch (white_frac ~ 0.0).
+    cards[1][:, :] = (25, 25, 25)
+    cards[1][30:106, 38:114] = patch
+
+    dr = parse_draft_frame(frame, prof, resolver, vision_engine=_EmptyVision(), matcher=matcher)
+    assert dr.blue_picks[0].hero is None, "Bright-white unpicked card must not be matched via match_splash"
+    assert dr.blue_picks[1].hero == "Claude"
+
+
+def test_t0169_match_splash_rejects_gated_hit_beaten_by_higher_raw_competitor(tmp_path):
+    """T-0169: match_splash rejects a weak gated match when another hero scores significantly higher raw NCC."""
+    import numpy as np
+
+    resolver = HeroResolver(["Alpha", "Beta"])
+    heroes_dir = tmp_path / "heroes"
+    heroes_dir.mkdir()
+    # Alpha: smooth bright-on-dark portrait; Beta: sharp structured cross portrait.
+    alpha = np.full((100, 100, 3), 25, dtype=np.uint8)
+    cv2.circle(alpha, (50, 50), 30, (210, 195, 175), -1)
+    cv2.line(alpha, (34, 42), (46, 42), (20, 20, 20), 2)
+    cv2.line(alpha, (54, 42), (66, 42), (20, 20, 20), 2)
+    cv2.imwrite(str(heroes_dir / "alpha.png"), alpha)
+
+    beta = np.full((100, 100, 3), 40, dtype=np.uint8)
+    cv2.rectangle(beta, (18, 18), (82, 82), (40, 140, 200), 4)
+    cv2.line(beta, (20, 50), (80, 50), (230, 230, 230), 4)
+    cv2.line(beta, (50, 20), (50, 80), (230, 230, 230), 4)
+    cv2.imwrite(str(heroes_dir / "beta.png"), beta)
+
+    matcher = PortraitTemplateMatcher(heroes_dir, resolver)
+    # Build a crop where the top half is a blurred Alpha blob (raw Alpha ~0.95, fails gradient gate)
+    # and the bottom half is a noisy/darkened Beta patch (passes gradient gate around ~0.82).
+    crop = np.full((240, 152, 3), 25, dtype=np.uint8)
+    blob = cv2.GaussianBlur(cv2.resize(alpha, (96, 96)), (25, 25), 9.0)
+    crop[10:106, 28:124] = blob
+    beta_p = cv2.resize(beta, (76, 76), interpolation=cv2.INTER_AREA).astype(np.float32)
+    beta_noisy = np.clip(beta_p * 0.45 + 65.0, 0, 255).astype(np.uint8)
+    crop[120:196, 38:114] = beta_noisy
+
+    gated, raw = matcher._score_splash_with_raw(crop, scales=(28, 38, 48))
+    assert "Beta" in gated and gated["Beta"] >= 0.77
+    assert raw.get("Alpha", 0.0) - gated["Beta"] > 0.025
+    hero, _ = matcher.match_splash(crop, scales=(28, 38, 48))
+    assert hero is None
+
+    # Opposite case: clean Beta card has no stronger raw competitor -> matches Beta.
+    clean_beta = np.full((240, 152, 3), 30, dtype=np.uint8)
+    clean_beta[40:152, 20:132] = cv2.resize(beta, (112, 112), interpolation=cv2.INTER_AREA)
+    hero_ok, _ = matcher.match_splash(clean_beta, scales=(28, 38, 48))
+    assert hero_ok == "Beta"
+
+
+def test_t0169_aggregate_draft_few_frames_rejects_single_weak_portrait_misread_and_protects_confirmed_hero():
+    """T-0169: in few-frame drafts, a single ~0.80 portrait_ncc misread stays NULL and never overwrites a confirmed hero."""
+    from draftvision.ocr.draft import aggregate_draft_sequence
+
+    def _frame(b_overrides: dict[int, tuple[str, float, str]]) -> DraftResult:
+        b = []
+        for i in range(5):
+            if i in b_overrides:
+                h, c, mk = b_overrides[i]
+                b.append(DraftSlot("blue", i, f"P{i}", h, 0.99, c, mk))
+            else:
+                b.append(DraftSlot("blue", i, f"P{i}", None, 0.99, None, None))
+        r = [DraftSlot("red", i, f"R{i}", None, 0.99, None, None) for i in range(5)]
+        return DraftResult("ONIC", "RRQ", b, r, [None] * 5, [None] * 5, None, None, None, 0.99, 0.99)
+
+    # Rule A: 5 draft frames (few frames), slot 3 is empty on 4 frames and has 1 weak portrait_ncc (0.80) -> stays NULL.
+    seq_few = [
+        (10.0, _frame({0: ("Kimmy", 1.0, "exact")})),
+        (20.0, _frame({0: ("Kimmy", 1.0, "exact"), 3: ("Julian", 0.80, "portrait_ncc")})),
+        (30.0, _frame({0: ("Kimmy", 1.0, "exact")})),
+        (40.0, _frame({0: ("Kimmy", 1.0, "exact")})),
+        (50.0, _frame({0: ("Kimmy", 1.0, "exact")})),
+    ]
+    agg_few = aggregate_draft_sequence(seq_few)
+    assert agg_few.blue_picks[0].hero == "Kimmy"
+    assert agg_few.blue_picks[3].hero is None
+
+    # Opposite case for Rule A: when confirmed on 2 of 5 frames, portrait_ncc 0.80 IS kept.
+    seq_two = list(seq_few)
+    seq_two[3] = (40.0, _frame({0: ("Kimmy", 1.0, "exact"), 3: ("Julian", 0.80, "portrait_ncc")}))
+    assert aggregate_draft_sequence(seq_two).blue_picks[3].hero == "Julian"
+
+    # Rule B (isolated with N=3 < 4 so Rule A does not mask it): single 0.81 portrait_ncc of an unseen hero
+    # must NOT overwrite an earlier confirmed hero on slot 0.
+    seq_overwrite = [
+        (10.0, _frame({0: ("Kimmy", 1.0, "exact"), 3: ("Baxia", 1.0, "exact")})),
+        (20.0, _frame({0: ("Kimmy", 1.0, "exact"), 3: ("Baxia", 1.0, "exact")})),
+        (30.0, _frame({0: ("Julian", 0.81, "portrait_ncc"), 3: ("Baxia", 1.0, "exact")})),
+    ]
+    assert aggregate_draft_sequence(seq_overwrite).blue_picks[0].hero == "Kimmy"
+
+    # Opposite case for Rule B: a real teammate swap (Baxia was already confirmed on blue[3]) at 0.81 DOES override slot 0.
+    seq_swap = [
+        (10.0, _frame({0: ("Kimmy", 1.0, "exact"), 3: ("Baxia", 1.0, "exact")})),
+        (20.0, _frame({0: ("Kimmy", 1.0, "exact"), 3: ("Baxia", 1.0, "exact")})),
+        (30.0, _frame({0: ("Baxia", 0.81, "portrait_ncc"), 3: ("Kimmy", 1.0, "exact")})),
+    ]
+    agg_swap = aggregate_draft_sequence(seq_swap)
+    assert agg_swap.blue_picks[0].hero == "Baxia"
+    assert agg_swap.blue_picks[3].hero == "Kimmy"

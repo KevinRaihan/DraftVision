@@ -398,3 +398,84 @@ def test_t0136_analyze_match_real_mpl_draft_results_and_m6_lineup_all_10_heroes(
     }
     assert conn.execute("SELECT fp_picks FROM vod_matches WHERE match_id='m6_e2e'").fetchone()[0] is not None
     conn.close()
+
+
+def test_t0169_auto_pre_profile_buffer_keeps_all_draft_frames_without_thinning(tmp_path: Path, monkeypatch) -> None:
+    """T-0169: --profile auto retains full pre-profile draft sequence without 16-frame thinning so late swaps are read."""
+    import numpy as np
+    from draftvision import pipeline
+    from draftvision.ocr.draft import DraftResult, DraftSlot, HeroResolver
+    from draftvision.profiles import load_profile
+    from draftvision.scene import SceneObservation
+    from draftvision.video import Frame
+
+    prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16_gf.yaml")
+    cat = tmp_path / "catalog.json"
+    cat.write_text(json.dumps({"heroes": [{"name": "Baxia"}, {"name": "Kimmy"}], "items": []}))
+
+    # 50 pre-profile frames (t=0..98s, 2s apart): draft sits at t=10..96s with post-swap at t=90..96s,
+    # followed by 4 live gameplay frames (t=100..106s) where --profile auto finally detects the layout.
+    # Encode timestamp in top-left pixel so parse_draft_frame knows which frame it received after JPEG round-trip.
+    frames = []
+    for i in range(54):
+        t = float(i * 2)
+        img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        img[:40, :40] = (min(255, int(t) * 2), 100, 50)
+        frames.append(Frame(index=i, vod_time_s=t, image_bgr=img))
+
+    monkeypatch.setattr(pipeline, "stream_frames", lambda *a, **kw: iter(frames))
+    monkeypatch.setattr(
+        pipeline,
+        "detect_profile_from_frame",
+        lambda img, *a, **kw: (prof, []) if int(img[10, 10, 0]) >= 198 else (None, []),
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "observe_frame",
+        lambda img, *a, frame_idx, vod_time_s, **kw: SceneObservation(
+            frame_idx=frame_idx,
+            vod_time_s=vod_time_s,
+            clock_s=(vod_time_s - 90.0) if vod_time_s >= 100.0 else None,
+            clock_confidence=0.95 if vod_time_s >= 100.0 else 0.0,
+            has_minimap=vod_time_s >= 100.0,
+            has_draft_ui=10.0 <= vod_time_s <= 96.0,
+        ),
+    )
+
+    def _fake_parse_draft(img, *_a, **_kw) -> DraftResult:
+        t_approx = int(img[10, 10, 0]) // 2
+        hero0 = "Kimmy" if t_approx >= 90 else "Baxia"
+        b_picks = [DraftSlot("blue", 0, "SANZ", hero0, 0.99, 1.0, "exact")] + [
+            DraftSlot("blue", i, None, None, None, None, None) for i in range(1, 5)
+        ]
+        r_picks = [DraftSlot("red", i, None, None, None, None, None) for i in range(5)]
+        return DraftResult("ONIC", "RRQ", b_picks, r_picks, [None] * 5, [None] * 5, None, None, None, 0.99, 0.99)
+
+    monkeypatch.setattr(pipeline, "parse_draft_frame", _fake_parse_draft)
+
+    db = tmp_path / "auto_full_draft.db"
+    summary = pipeline.analyze_match(
+        vod="synthetic.mp4",
+        profile_path="auto",
+        profiles_dir=REPO_ROOT / "profiles",
+        db_path=db,
+        match_id="m169",
+        fps=0.5,
+        catalog_path=cat,
+        heroes_dir=tmp_path / "no_heroes",
+        enable_spells=False,
+        enable_items=False,
+        enable_minimap=False,
+        enable_draft=True,
+        enable_postgame=False,
+    )
+    assert summary.error is None
+    assert summary.profile == "mpl_id_s16_gf"
+    # 86s draft at 4.5s cadence -> ~15-19 frames (old 16-frame thinned buffer gave <= 7 and missed t=90..96).
+    assert summary.draft_frames_parsed >= 14
+    conn = open_db(db)
+    row = conn.execute(
+        "SELECT draft_hero FROM vod_players WHERE match_id='m169' AND side='blue' AND slot=0"
+    ).fetchone()
+    conn.close()
+    assert row is not None and row[0] == "Kimmy"

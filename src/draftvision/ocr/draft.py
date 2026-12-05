@@ -274,31 +274,33 @@ class PortraitTemplateMatcher:
             return gv >= 0.38 and gm >= 0.42
         return gv >= 0.28 and gm >= 0.38
 
-    def score_splash(
+    def _score_splash_with_raw(
         self,
         crop_bgr: np.ndarray,
         *,
         candidate_heroes: Optional[Iterable[str]] = None,
         scales: Sequence[int] = (24, 34, 46, 58),
-    ) -> Dict[str, float]:
-        """Multi-scale inscribed-square color+NCC splash portrait similarity with structural edge verification."""
+    ) -> Tuple[Dict[str, float], Dict[str, float]]:
+        """Return `(gated_scores, raw_scores)` across candidate heroes for structural + competitor checks (T-0152, T-0169)."""
         if not self._color_squares or crop_bgr is None or crop_bgr.size == 0:
-            return {}
+            return ({}, {})
         ch, cw = crop_bgr.shape[:2]
         if ch < 24 or cw < 24:
-            return {}
+            return ({}, {})
         card_s = cv2.resize(crop_bgr, (max(16, cw // 2), max(16, ch // 2)), interpolation=cv2.INTER_AREA)
         if float(cv2.cvtColor(card_s, cv2.COLOR_BGR2GRAY).std()) < 10.0:
-            return {}
+            return ({}, {})
         pool = (
             [h for h in candidate_heroes if h in self._color_squares]
             if candidate_heroes is not None
             else list(self._color_squares.keys())
         )
         scores: Dict[str, float] = {}
+        raw_scores: Dict[str, float] = {}
         for hero in pool:
             hero_squares = [self._color_squares[hero], *self._extra_color_squares.get(hero, ())]
             best_s = -1.0
+            best_raw = -1.0
             for sq in hero_squares:
                 for t0_img in (sq, cv2.flip(sq, 1)):
                     for sz in scales:
@@ -310,13 +312,30 @@ class PortraitTemplateMatcher:
                         comb = 0.55 * r1 + 0.45 * r2
                         _, mv, _, ml = cv2.minMaxLoc(comb)
                         v = float(mv)
+                        if v > best_raw:
+                            best_raw = v
                         if v <= best_s or v < 0.45:
                             continue
                         px, py = ml
                         if self._splash_gradient_ok(card_s[py : py + sz, px : px + sz], t, sz):
                             best_s = v
+            if best_raw > 0.0:
+                raw_scores[hero] = round(min(1.0, best_raw), 4)
             if best_s > 0.0:
                 scores[hero] = round(min(1.0, best_s), 4)
+        return (scores, raw_scores)
+
+    def score_splash(
+        self,
+        crop_bgr: np.ndarray,
+        *,
+        candidate_heroes: Optional[Iterable[str]] = None,
+        scales: Sequence[int] = (24, 34, 46, 58),
+    ) -> Dict[str, float]:
+        """Multi-scale inscribed-square color+NCC splash portrait similarity with structural edge verification."""
+        scores, _ = self._score_splash_with_raw(
+            crop_bgr, candidate_heroes=candidate_heroes, scales=scales
+        )
         return scores
 
     def match_splash(
@@ -327,14 +346,23 @@ class PortraitTemplateMatcher:
         scales: Sequence[int] = (24, 34, 46, 58),
         min_score: float = 0.77,
         min_margin: float = 0.035,
+        max_raw_competitor_lead: float = 0.025,
     ) -> Tuple[Optional[str], float]:
-        scores = self.score_splash(crop_bgr, candidate_heroes=candidate_heroes, scales=scales)
+        scores, raw_scores = self._score_splash_with_raw(
+            crop_bgr, candidate_heroes=candidate_heroes, scales=scales
+        )
         if not scores:
             return (None, 0.0)
         ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
         best_h, best_s = ranked[0]
         second_s = ranked[1][1] if len(ranked) > 1 else 0.0
         if best_s < min_score or (best_s - second_s) < min_margin:
+            return (None, max(0.0, best_s))
+        # Reject accidental edge hits when another hero beats best_h on raw template score
+        # (e.g. shifted/sliced mid-draft cards where 132 heroes failed the edge gate, T-0169).
+        best_raw = raw_scores.get(best_h, best_s)
+        max_raw_other = max((v for h, v in raw_scores.items() if h != best_h), default=0.0)
+        if max_raw_other - best_raw > max_raw_competitor_lead:
             return (None, max(0.0, best_s))
         return (best_h, best_s)
 
@@ -760,12 +788,19 @@ def parse_draft_frame(
             if hero is None:
                 card = card_crops[f"{side}_card_{idx}"]
                 portrait = card[: int(card.shape[0] * 0.78), :]
+                # Skip portrait splash matching on bright-white unpicked / player-cam cards (T-0169).
+                hsv_p = cv2.cvtColor(portrait, cv2.COLOR_BGR2HSV) if portrait.size > 0 else None
+                white_frac = (
+                    float(((hsv_p[:, :, 1] < 30) & (hsv_p[:, :, 2] > 215)).mean())
+                    if hsv_p is not None
+                    else 0.0
+                )
                 if hero_classifier is not None:
                     c_hero, c_conf = hero_classifier(portrait)
                     resolved_c = resolver.resolve(c_hero, allow_fuzzy=False, allow_prefix=False)
                     if resolved_c is not None:
                         hero, hero_conf, match_kind = resolved_c, round(float(c_conf), 4), "classifier"
-                elif matcher is not None:
+                elif matcher is not None and white_frac < 0.30:
                     m_hero, m_conf = matcher.match_splash(portrait, scales=(20, 28, 38, 48, 58))
                     if m_hero is not None:
                         hero, hero_conf, match_kind = m_hero, m_conf, "portrait_ncc"
@@ -850,6 +885,27 @@ def aggregate_draft_sequence(
     hero_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float], Optional[str], float]] = {}
     ban_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float]]] = {}
 
+    # Pre-count per-slot and per-side hero support so a single moderate (~0.80) portrait_ncc
+    # misread cannot populate an unsure slot or overwrite a confirmed hero (T-0169).
+    n_frames = len(ordered)
+    slot_hero_count: Dict[Tuple[str, int, str], int] = {}
+    slot_hero_has_text: Dict[Tuple[str, int, str], bool] = {}
+    side_confirmed_heroes: Dict[str, set[str]] = {"blue": set(), "red": set()}
+    side_hero_count: Dict[Tuple[str, str], int] = {}
+    for _, dr in ordered:
+        for slot in (*dr.blue_picks, *dr.red_picks):
+            if slot.hero is None:
+                continue
+            sk = (slot.side, slot.slot, slot.hero)
+            slot_hero_count[sk] = slot_hero_count.get(sk, 0) + 1
+            side_hero_count[(slot.side, slot.hero)] = side_hero_count.get((slot.side, slot.hero), 0) + 1
+            if slot.hero_match_kind != "portrait_ncc":
+                slot_hero_has_text[sk] = True
+                side_confirmed_heroes[slot.side].add(slot.hero)
+    for (sd, h_name), cnt in side_hero_count.items():
+        if cnt >= 2:
+            side_confirmed_heroes[sd].add(h_name)
+
     for ts, dr in ordered:
         if dr.blue_team is not None and dr.blue_team.strip():
             bt_reads.append((dr.blue_team.strip(), float(dr.blue_team_confidence or 0.0)))
@@ -865,6 +921,16 @@ def aggregate_draft_sequence(
             if slot.hero is not None:
                 cur_h, cur_hc, cur_mk, cur_ts = hero_best.get(key, (None, None, None, -1.0))
                 new_hc = slot.hero_confidence or 0.0
+                sk = (slot.side, slot.slot, slot.hero)
+                is_single_weak_portrait = (
+                    slot.hero_match_kind == "portrait_ncc"
+                    and slot_hero_count.get(sk, 0) < 2
+                    and not slot_hero_has_text.get(sk, False)
+                    and new_hc < 0.86
+                    and slot.hero not in side_confirmed_heroes[slot.side]
+                )
+                if n_frames >= 4 and is_single_weak_portrait:
+                    continue
                 if cur_h is None:
                     hero_best[key] = (slot.hero, slot.hero_confidence, slot.hero_match_kind, ts)
                 elif slot.hero == cur_h:
@@ -872,7 +938,10 @@ def aggregate_draft_sequence(
                     best_mk = slot.hero_match_kind if new_hc >= (cur_hc or -1.0) else cur_mk
                     hero_best[key] = (slot.hero, best_hc, best_mk, max(cur_ts, ts))
                 else:
-                    # Hero changed across frames: allow a confident later post-swap frame to override!
+                    # Hero changed across frames: allow a confident post-swap frame to override,
+                    # but never let an unconfirmed single-frame moderate portrait_ncc overwrite a hero (T-0169).
+                    if is_single_weak_portrait:
+                        continue
                     if new_hc >= swap_override_conf or new_hc > (cur_hc or -1.0):
                         hero_best[key] = (slot.hero, slot.hero_confidence, slot.hero_match_kind, ts)
 

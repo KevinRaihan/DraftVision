@@ -302,6 +302,27 @@ def reconcile_turret_events_in_db(
         save_events_to_db(conn, match_id, fallback_turrets)
 
 
+def _encode_pre_profile_frame(img_bgr) -> bytes:
+    """JPEG-encode a pre-profile frame so auto mode can retain the full draft without thinning (T-0169)."""
+    import cv2
+
+    ok, buf = cv2.imencode(".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    if not ok:
+        raise RuntimeError("Failed to JPEG-encode pre-profile buffer frame")
+    return buf.tobytes()
+
+
+def _decode_pre_profile_frame(payload: bytes):
+    import cv2
+    import numpy as np
+
+    arr = np.frombuffer(payload, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError("Failed to JPEG-decode pre-profile buffer frame")
+    return img
+
+
 def _hud_reading_fits_layout(h: HUDFrameReading) -> bool:
     """True when a valid gameplay HUD reading extracts plausible team gold and kills from this profile's ROIs (T-0166)."""
     bg, rg = h.blue_gold, h.red_gold
@@ -476,9 +497,10 @@ def analyze_match(
     last_slot_map_try_s = -999.0
     last_hud_portrait_try_s = -999.0
     hud_portrait_attempts = 0
-    pre_profile_buffer: List[Tuple[int, float, object]] = []
-    saved_pre_profile_buffer: List[Tuple[int, float, object]] = []
-    buf_interval_s = 2.0
+    pre_profile_buffer: List[Tuple[int, float, bytes]] = []
+    saved_pre_profile_buffer: List[Tuple[int, float, bytes]] = []
+    pre_profile_max_frames = 300
+    pre_profile_interval_s = 2.0
     last_buf_vod_s = -999.0
     alt_candidate_frames: Dict[str, List[Tuple[int, float, object]]] = {}
     last_alt_check_vod_s = -999.0
@@ -537,8 +559,14 @@ def analyze_match(
             )
         draft_players = updated_refs
 
-    def _process_draft_or_lineup_frame(img_bgr, f_idx: int, v_time_s: float) -> None:
-        nonlocal last_draft_vod_s, draft_players, lineup_result
+    def _process_draft_or_lineup_frame(
+        img_bgr,
+        f_idx: int,
+        v_time_s: float,
+        *,
+        draft_min_interval_s: float = 4.5,
+    ) -> None:
+        nonlocal last_draft_vod_s, last_lineup_vod_s, draft_players, lineup_result
         assert profile is not None and hud_reader is not None
         obs_pre = observe_frame(
             img_bgr,
@@ -549,7 +577,7 @@ def analyze_match(
             text_reader=rapid.read_line,
         )
         if obs_pre.has_draft_ui and enable_draft and resolver is not None:
-            if (v_time_s - last_draft_vod_s) >= 2.5:
+            if (v_time_s - last_draft_vod_s) >= draft_min_interval_s:
                 last_draft_vod_s = v_time_s
                 d_res = parse_draft_frame(
                     img_bgr,
@@ -561,21 +589,46 @@ def analyze_match(
                 draft_results.append((v_time_s, d_res))
                 agg_cur = aggregate_draft_sequence(draft_results, resolver=resolver)
                 draft_players = draft_players_from_result(agg_cur, heroes_are_final=False)
-        elif obs_pre.has_lineup_ui and enable_draft and resolver is not None and lineup_result is None:
-            b_pool, r_pool = _collect_draft_pools()
-            lu_res = parse_lineup_frame(
-                img_bgr,
-                profile,
-                resolver,
-                matcher=portrait_matcher,
-                vision_engine=_get_vision(),
-                blue_draft_pool=b_pool,
-                red_draft_pool=r_pool,
+        elif (
+            obs_pre.has_lineup_ui
+            and enable_draft
+            and resolver is not None
+            and (v_time_s - last_lineup_vod_s) >= 2.0
+        ):
+            cur_lu_count = (
+                sum(1 for s in (*lineup_result[1].blue_picks, *lineup_result[1].red_picks) if s.hero is not None)
+                if lineup_result is not None
+                else 0
             )
-            lu_matched = sum(1 for s in (*lu_res.blue_picks, *lu_res.red_picks) if s.hero is not None)
-            if lu_matched >= 5:
-                lineup_result = (v_time_s, lu_res)
-                _merge_draft_players_from_lineup(lu_res)
+            if cur_lu_count < 10:
+                last_lineup_vod_s = v_time_s
+                b_pool, r_pool = _collect_draft_pools()
+                lu_res = parse_lineup_frame(
+                    img_bgr,
+                    profile,
+                    resolver,
+                    matcher=portrait_matcher,
+                    vision_engine=_get_vision(),
+                    blue_draft_pool=b_pool,
+                    red_draft_pool=r_pool,
+                )
+                lu_matched = sum(1 for s in (*lu_res.blue_picks, *lu_res.red_picks) if s.hero is not None)
+                if lu_matched >= 5 and lu_matched > cur_lu_count:
+                    lineup_result = (v_time_s, lu_res)
+                    _merge_draft_players_from_lineup(lu_res)
+
+    def _replay_pre_profile_buffer(buf: Sequence[Tuple[int, float, bytes]]) -> None:
+        if not buf:
+            return
+        span_s = buf[-1][1] - buf[0][1]
+        draft_step = 4.5 if span_s >= 10.0 else 2.5
+        for b_idx, b_vod_s, b_jpg in buf:
+            _process_draft_or_lineup_frame(
+                _decode_pre_profile_frame(b_jpg),
+                b_idx,
+                b_vod_s,
+                draft_min_interval_s=draft_step,
+            )
 
     def _process_active_frame(img_bgr, f_idx: int, v_time_s: float):
         nonlocal valid_gameplay_frames, minimap_live_frames, hud_fit_frames
@@ -805,18 +858,18 @@ def analyze_match(
                 title=title,
             )
             if matched is None:
-                if (frame.vod_time_s - last_buf_vod_s) >= buf_interval_s:
-                    if len(pre_profile_buffer) >= 16:
-                        pre_profile_buffer = pre_profile_buffer[::2]
-                        buf_interval_s *= 2.0
+                if (frame.vod_time_s - last_buf_vod_s) >= pre_profile_interval_s:
+                    if len(pre_profile_buffer) >= pre_profile_max_frames:
+                        pre_profile_buffer.pop(0)
                     last_buf_vod_s = frame.vod_time_s
-                    pre_profile_buffer.append((frame.index, frame.vod_time_s, frame.image_bgr.copy()))
+                    pre_profile_buffer.append(
+                        (frame.index, frame.vod_time_s, _encode_pre_profile_frame(frame.image_bgr))
+                    )
                 continue
             profile = matched
             _init_trackers(profile)
             saved_pre_profile_buffer = list(pre_profile_buffer)
-            for b_idx, b_vod_s, b_img in pre_profile_buffer:
-                _process_draft_or_lineup_frame(b_img, b_idx, b_vod_s)
+            _replay_pre_profile_buffer(pre_profile_buffer)
             pre_profile_buffer.clear()
 
         obs, dec, is_live_minimap = _process_active_frame(
@@ -876,8 +929,7 @@ def analyze_match(
                     last_hud_portrait_try_s = -999.0
                     hud_portrait_attempts = 0
                     _init_trackers(profile)
-                    for b_idx, b_vod_s, b_img in saved_pre_profile_buffer:
-                        _process_draft_or_lineup_frame(b_img, b_idx, b_vod_s)
+                    _replay_pre_profile_buffer(saved_pre_profile_buffer)
                     for c_idx, c_vod_s, c_img in replay_frames:
                         _process_active_frame(c_img, c_idx, c_vod_s)
 
