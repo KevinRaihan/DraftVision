@@ -250,3 +250,154 @@ def test_t0133_preswap_hero_kept_apart_null_slot_without_draft_hud_key_dedup_and
     sm_full = merge_hud_slot_mapping(sm_partial, cv2.imread(str(M6_LIVE_FRAME)), profile, draft_players)
     assert sm_full.resolved_count() == 10
     assert sm_full.canonical_slot("red", 0) == 4  # Kelra recovered!
+
+
+def test_t0164_hud_portrait_resolver_handles_shift_flip_dead_and_never_guesses_absent(tmp_path: Path) -> None:
+    """T-0164: shift/flip-tolerant HUD portrait matcher skips dead slots and leaves absent heroes NULL."""
+    import numpy as np
+    from draftvision.detectors.minimap import get_hud_portrait_boxes
+    from draftvision.hud_slots import (
+        HudSlotBinding,
+        HudSlotMap,
+        resolve_played_heroes_from_hud_portraits,
+    )
+    from draftvision.ocr.draft import PortraitTemplateMatcher
+
+    profile = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    resolver = HeroResolver(["Alpha", "Bruno", "Carmilla", "Dyrroth"])
+    heroes_dir = tmp_path / "heroes"
+    heroes_dir.mkdir()
+
+    def _make_portrait(seed_idx: int) -> np.ndarray:
+        img = np.full((100, 100, 3), (30 + seed_idx * 25, 40, 60), dtype=np.uint8)
+        if seed_idx == 0:
+            cv2.circle(img, (50, 50), 30, (40, 210, 240), -1)
+            cv2.rectangle(img, (28, 32), (72, 46), (200, 40, 120), -1)
+            cv2.line(img, (32, 64), (68, 54), (20, 20, 20), 3)
+        elif seed_idx == 1:
+            cv2.fillPoly(img, [np.array([[50, 18], [82, 74], [18, 74]], dtype=np.int32)], (220, 120, 40))
+            cv2.circle(img, (44, 52), 8, (250, 250, 200), -1)
+            cv2.line(img, (25, 42), (75, 42), (30, 30, 80), 3)
+        elif seed_idx == 2:
+            cv2.rectangle(img, (22, 22), (78, 78), (60, 190, 90), -1)
+            cv2.circle(img, (36, 40), 9, (220, 50, 220), -1)
+            cv2.circle(img, (64, 62), 9, (40, 40, 220), -1)
+        else:
+            cv2.ellipse(img, (50, 50), (34, 20), 30, 0, 360, (190, 60, 190), -1)
+            cv2.line(img, (20, 20), (80, 80), (240, 240, 60), 3)
+        return img
+
+    p_alpha = _make_portrait(0)
+    p_bruno = _make_portrait(1)
+    p_carm = _make_portrait(2)
+    p_dyr = _make_portrait(3)
+    cv2.imwrite(str(heroes_dir / "alpha.png"), p_alpha)
+    cv2.imwrite(str(heroes_dir / "bruno.png"), p_bruno)
+    cv2.imwrite(str(heroes_dir / "carmilla.png"), p_carm)
+    cv2.imwrite(str(heroes_dir / "dyrroth.png"), p_dyr)
+    matcher = PortraitTemplateMatcher(heroes_dir, resolver)
+
+    frame = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+    boxes = get_hud_portrait_boxes(profile, 1920, 1080)["blue_portraits"]
+    # Slot 0: Alpha shifted by +3px; Slot 1: Bruno horizontally flipped; Slot 2: grayscale dead Carmilla; Slot 3: smooth decoy.
+    for idx, (x1, y1, x2, y2) in enumerate(boxes):
+        bw, bh = x2 - x1, y2 - y1
+        if idx == 0:
+            patch = cv2.resize(p_alpha, (bw, bh), interpolation=cv2.INTER_AREA)
+            frame[y1 + 3 : y2 + 3, x1 + 3 : x2 + 3] = patch
+        elif idx == 1:
+            patch = cv2.resize(cv2.flip(p_bruno, 1), (bw, bh), interpolation=cv2.INTER_AREA)
+            frame[y1:y2, x1:x2] = patch
+        elif idx == 2:
+            gray = cv2.cvtColor(cv2.resize(p_carm, (bw, bh), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+            frame[y1:y2, x1:x2] = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        elif idx == 3:
+            decoy = np.full((bh, bw, 3), (70, 90, 110), dtype=np.uint8)
+            cv2.circle(decoy, (bw // 2, bh // 2), bw // 3, (140, 130, 120), -1)
+            frame[y1:y2, x1:x2] = cv2.GaussianBlur(decoy, (15, 15), 5.0)
+
+    slot_map = HudSlotMap({
+        ("blue", i): HudSlotBinding("blue", i, i, f"P{i}", None, f"P{i}", 0.95)
+        for i in range(5)
+    })
+    got = resolve_played_heroes_from_hud_portraits(
+        frame,
+        profile,
+        slot_map,
+        portrait_matcher=matcher,
+        blue_draft_pool=["Alpha", "Bruno", "Carmilla", "Dyrroth"],
+    )
+    assert got[("blue", 0)][0] == "Alpha"
+    assert got[("blue", 1)][0] == "Bruno"
+    assert ("blue", 2) not in got  # dead portrait skipped
+    assert ("blue", 3) not in got  # smooth decoy stays NULL
+    assert slot_map.canonical_hero("blue", 0) == "Alpha"
+    assert slot_map.canonical_hero("blue", 1) == "Bruno"
+    assert slot_map.canonical_hero("blue", 2) is None
+    assert slot_map.canonical_hero("blue", 3) is None
+
+
+@pytest.mark.local
+def test_t0164_real_hud_portraits_bind_alive_heroes_and_stay_null_when_true_heroes_omitted() -> None:
+    """T-0164 local check: real M6 + MPL GF gameplay frames bind >=8/9 alive heroes (0 wrong) and 0 when absent."""
+    from draftvision.hud_slots import (
+        HudSlotBinding,
+        HudSlotMap,
+        resolve_played_heroes_from_hud_portraits,
+    )
+    from draftvision.ocr.draft import PortraitTemplateMatcher
+    from tests._local import require_local_paths
+
+    mpl_frame = REPO_ROOT / "outputs" / "mpl_s16_gf" / "gf_10200.png"
+    heroes_dir = REPO_ROOT / "data" / "assets" / "heroes"
+    require_local_paths(M6_LIVE_FRAME, mpl_frame, CATALOG_PATH, heroes_dir)
+
+    resolver = HeroResolver.from_catalog(CATALOG_PATH)
+    matcher = PortraitTemplateMatcher(heroes_dir, resolver)
+
+    checks = [
+        (
+            load_profile(REPO_ROOT / "profiles" / "m6_world.yaml"),
+            M6_LIVE_FRAME,
+            ["Granger", "Carmilla", "Zhuxin", "Hayabusa", "Hilda"],
+            ["Irithel", "Khaleed", "Yve", "Alpha", "Edith"],
+            8,
+        ),
+        (
+            load_profile(REPO_ROOT / "profiles" / "mpl_id_s16_gf.yaml"),
+            mpl_frame,
+            ["Uranus", "Lancelot", "Pharsa", "Grock", "Harith"],
+            ["Yu Zhong", "Hayabusa", "Kimmy", "Khaleed", "Granger"],
+            9,
+        ),
+    ]
+    for prof, img_path, b_truth, r_truth, min_expected in checks:
+        im = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+        assert im is not None
+        sm = HudSlotMap({
+            (side, i): HudSlotBinding(side, i, i, f"{side}{i}", None, f"{side}{i}", 0.95)
+            for side in ("blue", "red")
+            for i in range(5)
+        })
+        got = resolve_played_heroes_from_hud_portraits(
+            im, prof, sm, portrait_matcher=matcher, blue_draft_pool=b_truth, red_draft_pool=r_truth
+        )
+        truth_map = {("blue", i): h for i, h in enumerate(b_truth)} | {("red", i): h for i, h in enumerate(r_truth)}
+        assert len(got) >= min_expected
+        for key, (hero, _) in got.items():
+            assert hero == truth_map[key], f"{img_path.name} {key}: expected {truth_map[key]}, got {hero}"
+
+        # Opposite case: exclude all 10 true heroes -> must produce 0 wrong heroes (empty result)!
+        sm_opp = HudSlotMap({
+            (side, i): HudSlotBinding(side, i, i, f"{side}{i}", None, f"{side}{i}", 0.95)
+            for side in ("blue", "red")
+            for i in range(5)
+        })
+        matcher_no_true = PortraitTemplateMatcher(heroes_dir, resolver)
+        for th in set(b_truth + r_truth):
+            matcher_no_true._color_64.pop(th, None)
+            matcher_no_true._extra_color_squares.pop(th, None)
+        got_opp = resolve_played_heroes_from_hud_portraits(
+            im, prof, sm_opp, portrait_matcher=matcher_no_true, blue_draft_pool=[], red_draft_pool=[]
+        )
+        assert got_opp == {}, f"{img_path.name} falsely matched absent heroes: {got_opp}"

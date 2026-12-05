@@ -446,8 +446,10 @@ def analyze_match(
     valid_gameplay_frames = 0
     last_game_index = 0
     last_draft_vod_s = -999.0
+    last_lineup_vod_s = -999.0
     last_slot_map_try_s = -999.0
-    hud_portrait_checked = False
+    last_hud_portrait_try_s = -999.0
+    hud_portrait_attempts = 0
     pre_profile_buffer: List[Tuple[int, float, object]] = []
     last_buf_vod_s = -999.0
 
@@ -540,8 +542,10 @@ def analyze_match(
                 blue_draft_pool=b_pool,
                 red_draft_pool=r_pool,
             )
-            lineup_result = (v_time_s, lu_res)
-            _merge_draft_players_from_lineup(lu_res)
+            lu_matched = sum(1 for s in (*lu_res.blue_picks, *lu_res.red_picks) if s.hero is not None)
+            if lu_matched >= 5:
+                lineup_result = (v_time_s, lu_res)
+                _merge_draft_players_from_lineup(lu_res)
 
     for frame in stream_frames(vod, fps=fps, start_s=start_s, duration_s=duration_s):
         frames_decoded += 1
@@ -584,8 +588,8 @@ def analyze_match(
         raw_hud_frames.append(hud_reader.read_frame(frame.image_bgr, dec))
 
         if dec.scene == "DRAFT" and enable_draft and resolver is not None:
-            # Sample draft OCR at most every 3s so long drafts stay fast while capturing post-swap countdown.
-            if (frame.vod_time_s - last_draft_vod_s) >= 3.0:
+            # Sample draft OCR at most every 4.5s so long drafts stay fast while capturing post-swap countdown.
+            if (frame.vod_time_s - last_draft_vod_s) >= 4.5:
                 last_draft_vod_s = frame.vod_time_s
                 d_res = parse_draft_frame(
                     frame.image_bgr,
@@ -603,20 +607,30 @@ def analyze_match(
             and dec.reason == "lineup_ui"
             and enable_draft
             and resolver is not None
-            and lineup_result is None
+            and (frame.vod_time_s - last_lineup_vod_s) >= 2.0
         ):
-            b_pool, r_pool = _collect_draft_pools()
-            lu_res = parse_lineup_frame(
-                frame.image_bgr,
-                profile,
-                resolver,
-                matcher=portrait_matcher,
-                vision_engine=_get_vision(),
-                blue_draft_pool=b_pool,
-                red_draft_pool=r_pool,
+            cur_lu_count = (
+                sum(1 for s in (*lineup_result[1].blue_picks, *lineup_result[1].red_picks) if s.hero is not None)
+                if lineup_result is not None
+                else 0
             )
-            lineup_result = (frame.vod_time_s, lu_res)
-            _merge_draft_players_from_lineup(lu_res)
+            if cur_lu_count < 10:
+                last_lineup_vod_s = frame.vod_time_s
+                b_pool, r_pool = _collect_draft_pools()
+                lu_res = parse_lineup_frame(
+                    frame.image_bgr,
+                    profile,
+                    resolver,
+                    matcher=portrait_matcher,
+                    vision_engine=_get_vision(),
+                    blue_draft_pool=b_pool,
+                    red_draft_pool=r_pool,
+                )
+                lu_matched = sum(1 for s in (*lu_res.blue_picks, *lu_res.red_picks) if s.hero is not None)
+                # Require >= 5 matched heroes so a false LOADING frame (e.g. desk/intro at t=0) never locks lineup (T-0164).
+                if lu_matched >= 5 and lu_matched > cur_lu_count:
+                    lineup_result = (frame.vod_time_s, lu_res)
+                    _merge_draft_players_from_lineup(lu_res)
 
         if dec.scene == "POST_GAME" and enable_postgame and postgame_result is None:
             if "postgame" in profile.groups and "stats_table" in profile.groups["postgame"]:
@@ -648,28 +662,53 @@ def analyze_match(
                 if item_detector is not None:
                     item_detector.apply_slot_map(slot_map)
 
+            mapped_missing_hero = sum(
+                1 for b in slot_map.bindings.values() if b.canonical_slot is not None and b.hero is None
+            )
             if (
-                not hud_portrait_checked
-                and lineup_result is None
-                and portrait_matcher is not None
+                portrait_matcher is not None
                 and slot_map.resolved_count() > 0
+                and mapped_missing_hero > 0
+                and hud_portrait_attempts < 6
+                and (
+                    hud_portrait_attempts == 0
+                    or (frame.vod_time_s - last_hud_portrait_try_s) >= 15.0
+                )
             ):
                 b_pool, r_pool = _collect_draft_pools()
-                if b_pool or r_pool:
-                    hud_portrait_checked = True
-                    hud_portrait_heroes = resolve_played_heroes_from_hud_portraits(
-                        frame.image_bgr,
-                        profile,
-                        slot_map,
-                        portrait_matcher=portrait_matcher,
-                        blue_draft_pool=b_pool,
-                        red_draft_pool=r_pool,
-                    )
-                    if hud_portrait_heroes:
-                        if spell_tracker is not None:
-                            spell_tracker.apply_slot_map(slot_map)
-                        if item_detector is not None:
-                            item_detector.apply_slot_map(slot_map)
+                hud_portrait_attempts += 1
+                last_hud_portrait_try_s = frame.vod_time_s
+                newly_resolved = resolve_played_heroes_from_hud_portraits(
+                    frame.image_bgr,
+                    profile,
+                    slot_map,
+                    portrait_matcher=portrait_matcher,
+                    blue_draft_pool=b_pool,
+                    red_draft_pool=r_pool,
+                )
+                if newly_resolved:
+                    hud_portrait_heroes.update(newly_resolved)
+                    # Propagate newly resolved played heroes into draft_players so later slot_map retries keep them.
+                    by_canon = {
+                        (side, slot_map.canonical_slot(side, h_slot)): h_name
+                        for (side, h_slot), (h_name, _) in hud_portrait_heroes.items()
+                        if slot_map.canonical_slot(side, h_slot) is not None
+                    }
+                    if by_canon and draft_players:
+                        draft_players = [
+                            DraftPlayerRef(
+                                side=p.side,
+                                slot=p.slot,
+                                ign=p.ign,
+                                hero=p.hero or by_canon.get((p.side, p.slot)),
+                                draft_hero=p.draft_hero,
+                            )
+                            for p in draft_players
+                        ]
+                    if spell_tracker is not None:
+                        spell_tracker.apply_slot_map(slot_map)
+                    if item_detector is not None:
+                        item_detector.apply_slot_map(slot_map)
 
         if spell_tracker is not None:
             _, sp_evs = spell_tracker.process_frame(
@@ -777,18 +816,28 @@ def analyze_match(
                     source_url=vod,
                 )
             if hud_portrait_heroes:
+                used_heroes = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT hero FROM vod_players WHERE match_id = ? AND hero IS NOT NULL",
+                        (match_id,),
+                    ).fetchall()
+                }
                 for (side, hud_slot), (hero_name, hero_conf) in hud_portrait_heroes.items():
                     c_slot = slot_map.canonical_slot(side, hud_slot)
-                    if c_slot is not None:
-                        conn.execute(
-                            """
-                            UPDATE vod_players
-                            SET hero = COALESCE(hero, ?),
-                                hero_confidence = COALESCE(hero_confidence, ?)
-                            WHERE match_id = ? AND side = ? AND slot = ?
-                            """,
-                            (hero_name, hero_conf, match_id, side, c_slot),
-                        )
+                    if c_slot is None or hero_name in used_heroes:
+                        continue
+                    cur = conn.execute(
+                        """
+                        UPDATE vod_players
+                        SET hero = COALESCE(hero, ?),
+                            hero_confidence = COALESCE(hero_confidence, ?)
+                        WHERE match_id = ? AND side = ? AND slot = ? AND hero IS NULL
+                        """,
+                        (hero_name, hero_conf, match_id, side, c_slot),
+                    )
+                    if cur.rowcount > 0:
+                        used_heroes.add(hero_name)
                 conn.commit()
             with conn:
                 save_hud_frames_to_db(conn, match_id, raw_hud_frames, commit=False)

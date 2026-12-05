@@ -390,76 +390,146 @@ def resolve_played_heroes_from_hud_portraits(
     portrait_matcher,
     blue_draft_pool: Sequence[str] = (),
     red_draft_pool: Sequence[str] = (),
-    min_score: float = 0.48,
+    min_score: float = 0.62,
     min_margin: float = 0.08,
+    allow_catalog_fallback: bool = True,
+    catalog_min_score: float = 0.80,
+    catalog_min_margin: float = 0.06,
 ) -> Dict[Tuple[str, int], Tuple[str, float]]:
-    """Match live HUD circular portraits within each team's 5 drafted heroes (T-0133, NULL when unsure).
+    """Match live HUD side-strip portraits to played heroes (T-0164: NULL when unsure, 0 wrong).
 
-    Returns `{(side, hud_slot): (hero, confidence)}` for confidently matched slots and updates
-    `slot_map.bindings` in place where `hero` was previously `None`.
+    Stage 1 matches alive unmatched HUD portraits 1-to-1 within each team's drafted hero pool.
+    Stage 2 (optional, strict structural gate) checks the remaining catalog for any alive slot
+    still unmatched after Stage 1 (e.g. when a draft hero was unread), excluding all heroes
+    already assigned on either side. Updates `slot_map.bindings` in place where `hero` is `None`.
     """
-    from draftvision.detectors.minimap import get_hud_portrait_boxes
+    from draftvision.detectors.minimap import get_hud_portrait_boxes, inspect_hud_portraits
 
     if portrait_matcher is None:
         return {}
     h, w = frame_bgr.shape[:2]
     boxes = get_hud_portrait_boxes(profile, w, h)
+    dead_slots, _ = inspect_hud_portraits(frame_bgr, profile)
     resolved: Dict[Tuple[str, int], Tuple[str, float]] = {}
 
-    for side, pool in (("blue", blue_draft_pool), ("red", red_draft_pool)):
+    assigned_global: set[str] = {
+        b.hero for b in slot_map.bindings.values() if b.hero is not None
+    }
+    padded_crops: Dict[Tuple[str, int], np.ndarray] = {}
+    pad = 6
+    for side in ("blue", "red"):
         side_boxes = boxes.get(f"{side}_portraits") or []
-        clean_pool = list(dict.fromkeys(p for p in pool if p))
-        if len(side_boxes) != 5 or not clean_pool:
+        if len(side_boxes) != 5:
             continue
-        # Score each HUD portrait against that team's drafted heroes only.
-        mat: List[Dict[str, float]] = []
-        for x1, y1, x2, y2 in side_boxes:
-            crop = frame_bgr[y1:y2, x1:x2]
-            mat.append(portrait_matcher.score_hud_portrait(crop, candidate_heroes=clean_pool))
+        for hud_slot, (x1, y1, x2, y2) in enumerate(side_boxes):
+            if (side, hud_slot) in dead_slots:
+                continue
+            cur_b = slot_map.bindings.get((side, hud_slot))
+            if cur_b is not None and cur_b.hero is not None:
+                continue
+            padded_crops[(side, hud_slot)] = frame_bgr[
+                max(0, y1 - pad) : min(h, y2 + pad),
+                max(0, x1 - pad) : min(w, x2 + pad),
+            ]
 
-        # Exact optimal 1-to-1 assignment within the team's drafted pool.
+    def _bind(side: str, hud_slot: int, hero: str, conf: float) -> None:
+        resolved[(side, hud_slot)] = (hero, conf)
+        assigned_global.add(hero)
+        cur_b = slot_map.bindings.get((side, hud_slot))
+        if cur_b is not None and cur_b.hero is None:
+            slot_map.bindings[(side, hud_slot)] = HudSlotBinding(
+                side=cur_b.side,
+                hud_slot=cur_b.hud_slot,
+                canonical_slot=cur_b.canonical_slot,
+                ign=cur_b.ign,
+                hero=hero,
+                hud_ign_raw=cur_b.hud_ign_raw,
+                confidence=cur_b.confidence,
+            )
+
+    # Stage 1: exact optimal 1-to-1 assignment within each side's drafted pool.
+    for side, pool in (("blue", blue_draft_pool), ("red", red_draft_pool)):
+        clean_pool = [p for p in dict.fromkeys(pool) if p and p not in assigned_global]
+        unmatched_slots = [idx for idx in range(5) if (side, idx) in padded_crops]
+        if not clean_pool or not unmatched_slots:
+            continue
+        mat: Dict[int, Dict[str, float]] = {
+            idx: portrait_matcher.score_hud_portrait(
+                padded_crops[(side, idx)],
+                candidate_heroes=clean_pool,
+                min_grad_vec=0.35,
+                min_grad_mag=0.38,
+            )
+            for idx in unmatched_slots
+        }
         best_total = -1.0
-        best_assign: Tuple[Optional[str], ...] = (None,) * 5
+        best_assign: Tuple[Optional[str], ...] = (None,) * len(unmatched_slots)
 
-        def _dfs(idx: int, used: set[str], acc: float, cur: List[Optional[str]]) -> None:
+        def _dfs(pos: int, used: set[str], acc: float, cur: List[Optional[str]]) -> None:
             nonlocal best_total, best_assign
-            if idx == 5:
+            if pos == len(unmatched_slots):
                 if acc > best_total:
                     best_total = acc
                     best_assign = tuple(cur)
                 return
+            slot_i = unmatched_slots[pos]
             cur.append(None)
-            _dfs(idx + 1, used, acc, cur)
+            _dfs(pos + 1, used, acc, cur)
             cur.pop()
-            for hero, sc in mat[idx].items():
+            for hero, sc in mat[slot_i].items():
                 if hero in used or sc < min_score:
                     continue
                 used.add(hero)
                 cur.append(hero)
-                _dfs(idx + 1, used, acc + sc, cur)
+                _dfs(pos + 1, used, acc + sc, cur)
                 cur.pop()
                 used.remove(hero)
 
         _dfs(0, set(), 0.0, [])
-        for hud_slot, hero in enumerate(best_assign):
+        for pos, hero in enumerate(best_assign):
             if hero is None:
                 continue
+            hud_slot = unmatched_slots[pos]
             sc = mat[hud_slot].get(hero, 0.0)
             rivals = [v for k, v in mat[hud_slot].items() if k != hero]
             second = max(rivals) if rivals else 0.0
             if sc >= min_score and (sc - second) >= min_margin:
-                resolved[(side, hud_slot)] = (hero, round(sc, 4))
-                cur_b = slot_map.bindings.get((side, hud_slot))
-                if cur_b is not None and cur_b.hero is None:
-                    slot_map.bindings[(side, hud_slot)] = HudSlotBinding(
-                        side=cur_b.side,
-                        hud_slot=cur_b.hud_slot,
-                        canonical_slot=cur_b.canonical_slot,
-                        ign=cur_b.ign,
-                        hero=hero,
-                        hud_ign_raw=cur_b.hud_ign_raw,
-                        confidence=cur_b.confidence,
+                _bind(side, hud_slot, hero, round(sc, 4))
+
+    # Stage 2: strict full-catalog fallback for alive unmatched slots (e.g. missed draft pick).
+    if allow_catalog_fallback:
+        still_open = [key for key in sorted(padded_crops) if key not in resolved]
+        if still_open:
+            remaining_catalog = [
+                h_name for h_name in getattr(portrait_matcher, "_color_64", ()) if h_name not in assigned_global
+            ]
+            if remaining_catalog:
+                provisional: Dict[Tuple[str, int], Tuple[str, float]] = {}
+                by_hero: Dict[str, List[Tuple[Tuple[str, int], float]]] = {}
+                for key in still_open:
+                    scores = portrait_matcher.score_hud_portrait(
+                        padded_crops[key],
+                        candidate_heroes=remaining_catalog,
+                        min_grad_vec=0.50,
+                        min_grad_mag=0.50,
                     )
+                    if not scores:
+                        continue
+                    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+                    top_h, top_s = ranked[0]
+                    second_s = ranked[1][1] if len(ranked) > 1 else 0.0
+                    if top_s >= catalog_min_score and (top_s - second_s) >= catalog_min_margin:
+                        provisional[key] = (top_h, round(top_s, 4))
+                        by_hero.setdefault(top_h, []).append((key, round(top_s, 4)))
+                for hero, entries in by_hero.items():
+                    if len(entries) == 1:
+                        (s_side, s_slot), sc = entries[0]
+                        _bind(s_side, s_slot, hero, sc)
+                    else:
+                        ranked_e = sorted(entries, key=lambda x: x[1], reverse=True)
+                        if (ranked_e[0][1] - ranked_e[1][1]) >= catalog_min_margin:
+                            (s_side, s_slot), sc = ranked_e[0]
+                            _bind(s_side, s_slot, hero, sc)
     return resolved
 
 

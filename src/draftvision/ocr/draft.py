@@ -240,8 +240,8 @@ class PortraitTemplateMatcher:
         return (best_hero, min(1.0, round(best_score, 4)))
 
     @staticmethod
-    def _splash_gradient_ok(patch_bgr: np.ndarray, tmpl_bgr: np.ndarray, sz: int) -> bool:
-        """Verify structural edge alignment (oriented Sobel + magnitude NCC) to reject color-blob false matches (T-0152)."""
+    def _gradient_alignment(patch_bgr: np.ndarray, tmpl_bgr: np.ndarray) -> Tuple[float, float]:
+        """Compute oriented Sobel vector cosine similarity and gradient-magnitude Pearson correlation."""
         pg = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
         tg = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
         px = cv2.Sobel(pg, cv2.CV_32F, 1, 0, ksize=3)
@@ -253,15 +253,21 @@ class PortraitTemplateMatcher:
         pn = float(np.linalg.norm(pvec))
         tn = float(np.linalg.norm(tvec))
         if pn < 1e-4 or tn < 1e-4:
-            return False
+            return (0.0, 0.0)
         gv = float(np.dot(pvec, tvec) / (pn * tn))
         pm = np.hypot(px, py).ravel()
         tm = np.hypot(tx, ty).ravel()
         pm_std = float(pm.std())
         tm_std = float(tm.std())
         if pm_std < 1e-4 or tm_std < 1e-4:
-            return False
+            return (gv, 0.0)
         gm = float(np.dot(pm - pm.mean(), tm - tm.mean()) / (pm.size * pm_std * tm_std))
+        return (gv, gm)
+
+    @classmethod
+    def _splash_gradient_ok(cls, patch_bgr: np.ndarray, tmpl_bgr: np.ndarray, sz: int) -> bool:
+        """Verify structural edge alignment (oriented Sobel + magnitude NCC) to reject color-blob false matches (T-0152)."""
+        gv, gm = cls._gradient_alignment(patch_bgr, tmpl_bgr)
         if sz <= 24:
             return gv >= 0.62 and gm >= 0.58
         if sz <= 40:
@@ -438,12 +444,15 @@ class PortraitTemplateMatcher:
         crop_bgr: np.ndarray,
         *,
         candidate_heroes: Optional[Iterable[str]] = None,
+        scales: Sequence[int] = (36, 44, 52),
+        min_grad_vec: float = 0.35,
+        min_grad_mag: float = 0.38,
     ) -> Dict[str, float]:
-        """Circular-masked 64x64 color NCC similarity for live HUD hero portraits."""
+        """Shift-tolerant, flip-invariant live HUD portrait matcher across head + squarehead with edge verification (T-0164)."""
         if not self._color_64 or crop_bgr is None or crop_bgr.size == 0:
             return {}
-        c64 = cv2.resize(crop_bgr, (64, 64), interpolation=cv2.INTER_AREA)
-        if float(cv2.cvtColor(c64, cv2.COLOR_BGR2GRAY).std()) < 10.0:
+        c_big = cv2.resize(crop_bgr, (76, 76), interpolation=cv2.INTER_AREA)
+        if float(cv2.cvtColor(c_big, cv2.COLOR_BGR2GRAY).std()) < 10.0:
             return {}
         pool = (
             [h for h in candidate_heroes if h in self._color_64]
@@ -452,10 +461,32 @@ class PortraitTemplateMatcher:
         )
         scores: Dict[str, float] = {}
         for hero in pool:
-            t = self._color_64[hero]
-            s = float(cv2.matchTemplate(c64, t, cv2.TM_CCOEFF_NORMED, mask=self._mask_64_u8)[0, 0])
-            if np.isfinite(s):
-                scores[hero] = round(max(0.0, min(1.0, s)), 4)
+            best_v = -1.0
+            sources = [self._color_64[hero], *self._extra_color_squares.get(hero, ())]
+            for src in sources:
+                sh, sw = src.shape[:2]
+                mg = max(1, int(round(min(sh, sw) * 0.14)))
+                inner = src[mg : sh - mg, mg : sw - mg]
+                if inner.size == 0:
+                    continue
+                for t0 in (inner, cv2.flip(inner, 1)):
+                    for sz in scales:
+                        if sz > c_big.shape[0] or sz > c_big.shape[1]:
+                            continue
+                        t = cv2.resize(t0, (sz, sz), interpolation=cv2.INTER_AREA)
+                        r1 = cv2.matchTemplate(c_big, t, cv2.TM_CCOEFF_NORMED)
+                        r2 = 1.0 - cv2.matchTemplate(c_big, t, cv2.TM_SQDIFF_NORMED)
+                        comb = 0.65 * r1 + 0.35 * r2
+                        _, mv, _, ml = cv2.minMaxLoc(comb)
+                        v = float(mv)
+                        if v <= best_v or v < 0.45:
+                            continue
+                        px, py = ml
+                        gv, gm = self._gradient_alignment(c_big[py : py + sz, px : px + sz], t)
+                        if gv >= min_grad_vec and gm >= min_grad_mag:
+                            best_v = v
+            if best_v > 0.0:
+                scores[hero] = round(min(1.0, best_v), 4)
         return scores
 
 
