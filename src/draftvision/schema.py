@@ -311,6 +311,28 @@ CREATE INDEX IF NOT EXISTS idx_vod_minimap_match_clock ON vod_minimap_tracks(mat
 """
 
 
+_MIGRATE_V7_SPECS: Tuple[Tuple[str, str, str, Tuple[str, ...]], ...] = (
+    (
+        "vod_events",
+        "'ITEM_SEEN'",
+        _VOD_EVENTS_DDL,
+        (
+            "CREATE INDEX IF NOT EXISTS idx_vod_events_match_type "
+            "ON vod_events(match_id, event_type, game_clock_s)",
+        ),
+    ),
+    (
+        "vod_item_purchases",
+        "'unknown'",
+        _VOD_ITEM_PURCHASES_DDL,
+        (
+            "CREATE INDEX IF NOT EXISTS idx_vod_items_match_hero "
+            "ON vod_item_purchases(match_id, hero, game_clock_s)",
+        ),
+    ),
+)
+
+
 def _rebuild_table_preserving_rows(
     conn: sqlite3.Connection,
     table_name: str,
@@ -329,50 +351,98 @@ def _rebuild_table_preserving_rows(
         conn.execute(idx_sql)
 
 
-def _migrate_v7_to_v8(conn: sqlite3.Connection) -> None:
-    """Upgrade a v7 (0.7.0) DraftVision database to v8 (0.8.0) in place (T-0146).
+def _recover_or_refuse_leftover_old_tables(
+    conn: sqlite3.Connection,
+    existing_tables: Set[str],
+    path: Path | str,
+) -> None:
+    """Recover unambiguous leftover `*_v7_old` tables from an interrupted upgrade, or refuse with SchemaVersionError (T-0150)."""
+    known_old = {f"_{tbl}_v7_old": (tbl, marker, ddl, idxs) for tbl, marker, ddl, idxs in _MIGRATE_V7_SPECS}
+    leftovers = sorted(t for t in existing_tables if t.endswith("_v7_old") or (t.startswith("_vod_") and t.endswith("_old")))
+    if not leftovers:
+        return
+    unknown = [t for t in leftovers if t not in known_old]
+    if unknown:
+        raise SchemaVersionError(
+            f"Leftover migration table(s) {unknown} detected at {path}. Inspect and recover manually before opening."
+        )
 
-    Rebuilds `vod_events` and/or `vod_item_purchases` when their v7 CHECK constraints
-    predate `'ITEM_SEEN'` and item action `'unknown'`, preserving every existing row.
+    for old_name in leftovers:
+        tbl, marker, create_ddl, index_ddls = known_old[old_name]
+        old_cols = [row[1] for row in conn.execute(f"PRAGMA table_info({old_name})")]
+        old_count = int(conn.execute(f"SELECT COUNT(*) FROM {old_name}").fetchone()[0])
+        tbl_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+            (tbl,),
+        ).fetchone()
+        if tbl_row is not None:
+            cur_count = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            if cur_count > 0 and old_count > 0:
+                raise SchemaVersionError(
+                    f"Interrupted migration left rows in both {tbl} ({cur_count}) and {old_name} ({old_count}) at {path}. "
+                    "Inspect and recover manually before opening."
+                )
+            if cur_count == 0:
+                if marker not in (tbl_row[0] or ""):
+                    conn.execute(f"DROP TABLE {tbl}")
+                    conn.execute(create_ddl)
+                if old_cols and old_count > 0:
+                    col_list = ", ".join(old_cols)
+                    conn.execute(f"INSERT INTO {tbl} ({col_list}) SELECT {col_list} FROM {old_name}")
+            # If cur_count > 0 and old_count == 0, current table already holds all rows; safe to drop empty leftover.
+            conn.execute(f"DROP TABLE {old_name}")
+            for idx_sql in index_ddls:
+                conn.execute(idx_sql)
+        else:
+            conn.execute(create_ddl)
+            if old_cols and old_count > 0:
+                col_list = ", ".join(old_cols)
+                conn.execute(f"INSERT INTO {tbl} ({col_list}) SELECT {col_list} FROM {old_name}")
+            conn.execute(f"DROP TABLE {old_name}")
+            for idx_sql in index_ddls:
+                conn.execute(idx_sql)
+
+
+def _migrate_v7_to_v8(conn: sqlite3.Connection, existing_tables: Set[str], path: Path | str) -> None:
+    """Atomically upgrade a v7 (0.7.0) DraftVision database (or recover leftover `_v7_old` tables) to v8 (T-0146, T-0150).
+
+    Uses manual transaction mode with explicit `BEGIN IMMEDIATE` so DDL (`ALTER`/`CREATE`/`DROP`),
+    row copies, `vod_matches.schema_version`, and `PRAGMA user_version = 8` commit or roll back as one unit.
     """
-    ev_row = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vod_events'"
-    ).fetchone()
-    it_row = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vod_item_purchases'"
-    ).fetchone()
-    need_events = ev_row is not None and "'ITEM_SEEN'" not in (ev_row[0] or "")
-    need_items = it_row is not None and "'unknown'" not in (it_row[0] or "")
-
+    prev_iso = conn.isolation_level
     conn.execute("PRAGMA foreign_keys = OFF")
+    conn.isolation_level = None
+    in_tx = False
     try:
-        with conn:
-            if need_events:
-                _rebuild_table_preserving_rows(
-                    conn,
-                    "vod_events",
-                    _VOD_EVENTS_DDL,
-                    (
-                        "CREATE INDEX IF NOT EXISTS idx_vod_events_match_type "
-                        "ON vod_events(match_id, event_type, game_clock_s)",
-                    ),
-                )
-            if need_items:
-                _rebuild_table_preserving_rows(
-                    conn,
-                    "vod_item_purchases",
-                    _VOD_ITEM_PURCHASES_DDL,
-                    (
-                        "CREATE INDEX IF NOT EXISTS idx_vod_items_match_hero "
-                        "ON vod_item_purchases(match_id, hero, game_clock_s)",
-                    ),
-                )
-            conn.execute(
-                "UPDATE vod_matches SET schema_version = ? WHERE schema_version = '0.7.0'",
-                (SCHEMA_VERSION,),
-            )
-            conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
+        conn.execute("BEGIN IMMEDIATE")
+        in_tx = True
+
+        _recover_or_refuse_leftover_old_tables(conn, existing_tables, path)
+
+        for tbl, marker, create_ddl, index_ddls in _MIGRATE_V7_SPECS:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                (tbl,),
+            ).fetchone()
+            if row is not None and marker not in (row[0] or ""):
+                _rebuild_table_preserving_rows(conn, tbl, create_ddl, index_ddls)
+
+        conn.execute(
+            "UPDATE vod_matches SET schema_version = ? WHERE schema_version = '0.7.0'",
+            (SCHEMA_VERSION,),
+        )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
+        conn.execute("COMMIT")
+        in_tx = False
+    except Exception:
+        if in_tx:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
     finally:
+        conn.isolation_level = prev_iso
         conn.execute("PRAGMA foreign_keys = ON")
 
     fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
@@ -398,9 +468,18 @@ def open_db(path: Path | str) -> sqlite3.Connection:
         )
     }
     user_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    has_leftover_old = any(
+        t.endswith("_v7_old") or (t.startswith("_vod_") and t.endswith("_old")) for t in existing_tables
+    )
 
-    if existing_tables and user_ver == 7 and "vod_matches" in existing_tables:
-        _migrate_v7_to_v8(conn)
+    if existing_tables and "vod_matches" in existing_tables and (
+        user_ver == 7 or (user_ver == SCHEMA_USER_VERSION and has_leftover_old)
+    ):
+        try:
+            _migrate_v7_to_v8(conn, existing_tables, path)
+        except Exception:
+            conn.close()
+            raise
     elif existing_tables and user_ver != SCHEMA_USER_VERSION:
         conn.close()
         raise SchemaVersionError(

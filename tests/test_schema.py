@@ -289,3 +289,104 @@ def test_t0146_migrates_v7_db_from_03729fe_to_v8_preserving_rows(tmp_path):
         )
         migrated.commit()
         migrated.close()
+
+
+def test_t0150_migration_is_atomic_under_hard_kill_and_handles_leftover_old_tables(tmp_path):
+    """Hard-killing v7->v8 upgrade rolls back atomically; leftover _v7_old recovers or refuses cleanly (T-0150)."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    from draftvision.schema import DDL, SCHEMA_VERSION
+
+    v7_ddl = (
+        DDL.replace("'ITEM_SEEN', ", "")
+        .replace(", 'ITEM_SEEN'", "")
+        .replace("'bought', 'upgraded', 'sold', 'unknown'", "'bought', 'upgraded', 'sold'")
+        .replace(f"DEFAULT '{SCHEMA_VERSION}'", "DEFAULT '0.7.0'")
+    )
+
+    def _make_v7(db_path: Path) -> None:
+        raw = sqlite3.connect(str(db_path))
+        raw.executescript(v7_ddl)
+        raw.execute("PRAGMA user_version = 7")
+        raw.execute("INSERT INTO vod_matches (match_id, schema_version) VALUES ('m', '0.7.0')")
+        for i in range(25):
+            raw.execute(
+                "INSERT INTO vod_events (match_id, event_type, vod_time_s, dedup_key) VALUES ('m', 'KILL', ?, ?)",
+                (float(i), f"k{i}"),
+            )
+        for i in range(10):
+            raw.execute(
+                "INSERT INTO vod_item_purchases (match_id, side, equip_id, item_name, action, source, vod_time_s, dedup_key) "
+                "VALUES ('m', 'blue', 1, 'X', 'bought', 'toast', ?, ?)",
+                (float(i), f"i{i}"),
+            )
+        raw.commit()
+        raw.close()
+
+    # 1. Hard-kill via os._exit(9) at DDL/copy/drop/version steps -> SQLite rolls back every step atomically.
+    for trigger in ("INSERT INTO vod_events", "DROP TABLE _vod_events", "DROP TABLE _vod_item", "PRAGMA user_version = 8"):
+        db_path = tmp_path / f"kill_{trigger.replace(' ', '_')}.db"
+        _make_v7(db_path)
+        killer = (
+            "import os, sqlite3, draftvision.schema as S\n"
+            "real = sqlite3.connect\n"
+            "def con(*a, **k):\n"
+            "    c = real(*a, **k)\n"
+            f"    c.set_trace_callback(lambda q: os._exit(9) if q.startswith({trigger!r}) else None)\n"
+            "    return c\n"
+            "S.sqlite3.connect = con\n"
+            f"S.open_db({str(db_path)!r})\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", killer])
+        assert proc.returncode == 9
+
+        # After crash: still cleanly v7 with all 25 events, 10 items, and ZERO leftover _old tables!
+        chk = sqlite3.connect(str(db_path))
+        assert chk.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert chk.execute("SELECT COUNT(*) FROM vod_events").fetchone()[0] == 25
+        assert chk.execute("SELECT COUNT(*) FROM vod_item_purchases").fetchone()[0] == 10
+        leftovers = [r[0] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%_old'")]
+        assert leftovers == []
+        chk.close()
+
+        # Next open completes upgrade cleanly to v8 with every row preserved!
+        upgraded = open_db(db_path)
+        assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert upgraded.execute("SELECT COUNT(*) FROM vod_events").fetchone()[0] == 25
+        assert upgraded.execute("SELECT COUNT(*) FROM vod_item_purchases").fetchone()[0] == 10
+        upgraded.close()
+
+    # 2. Simulate DB already damaged by an earlier pre-fix crash: vod_events empty, rows in _vod_events_v7_old (even at v8).
+    damaged = tmp_path / "damaged_leftover.db"
+    _make_v7(damaged)
+    raw = sqlite3.connect(str(damaged))
+    raw.execute("ALTER TABLE vod_events RENAME TO _vod_events_v7_old")
+    raw.executescript(DDL)
+    raw.execute("PRAGMA user_version = 8")
+    raw.commit()
+    raw.close()
+
+    recovered = open_db(damaged)
+    assert recovered.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert recovered.execute("SELECT COUNT(*) FROM vod_events").fetchone()[0] == 25
+    assert recovered.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='_vod_events_v7_old'").fetchall() == []
+    recovered.execute(
+        "INSERT INTO vod_events (match_id, event_type, vod_time_s, dedup_key) VALUES ('m', 'ITEM_SEEN', 99.0, 'seen:1')"
+    )
+    recovered.commit()
+    recovered.close()
+
+    # 3. Ambiguous conflict: BOTH vod_events and _vod_events_v7_old hold rows -> refuse with SchemaVersionError!
+    conflict = tmp_path / "conflict_leftover.db"
+    _make_v7(conflict)
+    raw2 = sqlite3.connect(str(conflict))
+    raw2.execute("ALTER TABLE vod_events RENAME TO _vod_events_v7_old")
+    raw2.executescript(DDL)
+    raw2.execute("INSERT INTO vod_events (match_id, event_type, vod_time_s, dedup_key) VALUES ('m', 'KILL', 99.0, 'extra')")
+    raw2.execute("PRAGMA user_version = 8")
+    raw2.commit()
+    raw2.close()
+
+    with pytest.raises(SchemaVersionError, match="Interrupted migration"):
+        open_db(conflict)
