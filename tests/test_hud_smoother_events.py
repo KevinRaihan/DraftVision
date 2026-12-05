@@ -234,6 +234,72 @@ def test_t0141_reused_hud_reader_reads_red_turret_and_lord_zero_across_real_m6_c
     assert all(pair == (0, 0) for pair in results), f"Reused reader dropped 0s: {results}"
 
 
+def test_t0163_impossible_jump_low_conf_rise_and_later_lower_withdrawal_with_controls():
+    """T-0163: reject impossible jumps, weak low-conf rises, and reverted plateaus; keep real rises and valid cutaways."""
+    def _series(col: str, conf_col: str, vals_confs: list[tuple[int | None, float | None]], clocks: list[float] | None = None):
+        out = []
+        for i, (v, c) in enumerate(vals_confs):
+            clk = (700.0 + i) if clocks is None else clocks[i]
+            kw = {col: v, conf_col: c}
+            out.append(
+                HUDFrameReading(
+                    i, 1000.0 + i, "IN_GAME", True, clk, 0.99,
+                    0, 0, 0.99, 40000, 40000, 0.99,
+                    **kw,
+                )
+            )
+        return out
+
+    def _obj_events(frames):
+        return [
+            e for e in extract_core_events(smooth_hud_series(frames))
+            if e.event_type in ("LORD_TAKEN", "TURRET_DESTROYED", "TURTLE_TAKEN")
+        ]
+
+    # 1. Impossible jump: 0 -> 8 Lords in 1s (even at high conf 0.95 followed by None) -> 0 events.
+    imp = _series("red_lords", "lords_confidence", [(0, 0.95)] * 20 + [(8, 0.95)] * 6 + [(None, None)] * 20)
+    assert _obj_events(imp) == []
+
+    # Opposite control: +2 Lords across a 200s cutaway IS physically possible -> 2 windowed events.
+    cut_clocks = [700.0 + i for i in range(10)] + [905.0 + i for i in range(10)]
+    valid_cut = _series("red_lords", "lords_confidence", [(0, 0.95)] * 10 + [(2, 0.92)] * 10, clocks=cut_clocks)
+    assert len(_obj_events(valid_cut)) == 2
+
+    # 2. Low-confidence (0.57) turret rise for 6s or 10s followed by None -> 0 events.
+    for secs in (6, 10):
+        weak = _series("red_turrets", "turrets_confidence", [(0, 0.95)] * 20 + [(1, 0.57)] * secs + [(None, None)] * 20)
+        assert _obj_events(weak) == [], f"Weak {secs}s rise at 0.57 should produce 0 events"
+
+    # Opposite control A: low-conf rise later confirmed by high-conf (0.85) -> 1 event!
+    confirmed_later = _series("red_turrets", "turrets_confidence", [(0, 0.95)] * 20 + [(1, 0.57)] * 4 + [(1, 0.88)] * 10)
+    assert len(_obj_events(confirmed_later)) == 1
+
+    # Opposite control B: real Lord 0 -> 1 at 0.90 stays -> 1 event!
+    ctrl = _series("red_lords", "lords_confidence", [(0, 0.95)] * 20 + [(1, 0.90)] * 20)
+    evs_ctrl = _obj_events(ctrl)
+    assert len(evs_ctrl) == 1 and evs_ctrl[0].event_type == "LORD_TAKEN"
+
+    # 3. Later lower reading withdraws even a high-conf (0.90) 10s false plateau (0x20 -> 1x10 -> 0x20) -> 0 events!
+    reverted = _series("red_turrets", "turrets_confidence", [(0, 0.95)] * 20 + [(1, 0.90)] * 10 + [(0, 0.95)] * 20)
+    assert _obj_events(reverted) == []
+
+    # False early plateau (t=720) followed by 0s then a REAL rise (t=746) -> 1 event at ~746, NOT 720!
+    early_false_then_real = _series(
+        "red_turrets", "turrets_confidence",
+        [(0, 0.95)] * 20 + [(1, 0.90)] * 6 + [(0, 0.95)] * 20 + [(1, 0.92)] * 20,
+    )
+    evs_efr = _obj_events(early_false_then_real)
+    assert len(evs_efr) == 1 and evs_efr[0].game_clock_s >= 745.0
+
+    # Opposite control C: real rise (1x25) with brief 2-frame OCR glitch (0,0) then 1x25 -> NOT withdrawn!
+    real_with_glitch = _series(
+        "red_turrets", "turrets_confidence",
+        [(0, 0.95)] * 20 + [(1, 0.92)] * 25 + [(0, 0.80)] * 2 + [(1, 0.92)] * 25,
+    )
+    evs_gl = _obj_events(real_with_glitch)
+    assert len(evs_gl) == 1 and evs_gl[0].game_clock_s == 720.0
+
+
 def test_eval_matches_window_timed_events_by_containment():
     from draftvision.eval import _match_events_1to1
 

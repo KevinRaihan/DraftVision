@@ -133,29 +133,80 @@ def _median_with_conf(
     return (med, round(min(supporting), 4) if supporting else None)
 
 
+def _max_plausible_step(col_kind: Optional[str], dt_s: float) -> Optional[int]:
+    """Maximum physically possible monotonic counter increase over `dt_s` seconds of MLBB gameplay (T-0163)."""
+    dt = max(0.0, dt_s)
+    if col_kind == "lords":
+        # Lords spawn one at a time on a ~3-minute respawn timer.
+        return 1 + int(dt // 150.0)
+    if col_kind == "turtles":
+        # Turtles spawn one at a time on a 2-minute timer (max 3 total).
+        return 1 + int(dt // 90.0)
+    if col_kind == "turrets":
+        # Simultaneous double-lane push can drop 2 turrets together; more needs time.
+        return min(9, 2 + int(dt // 30.0))
+    if col_kind == "kills":
+        # A 5-player teamfight wipe can add up to 5 kills in a few seconds.
+        return 5 + int(dt // 10.0)
+    return None
+
+
+def _max_plausible_value(col_kind: Optional[str]) -> Optional[int]:
+    if col_kind == "turtles":
+        return 3
+    if col_kind == "turrets":
+        return 9
+    return None
+
+
 def _confirm_monotonic_column(
     values: List[Optional[int]],
     *,
     min_agree: int = 3,
+    confs: Optional[Sequence[Optional[float]]] = None,
+    clocks: Optional[Sequence[Optional[float]]] = None,
+    col_kind: Optional[str] = None,
+    low_conf_threshold: float = 0.70,
+    low_conf_min_reads: int = 15,
+    low_conf_min_span_s: float = 15.0,
 ) -> List[Optional[int]]:
-    """Enforce monotonic non-decreasing counters where every baseline/increase needs `min_agree` reads.
+    """Enforce monotonic non-decreasing counters with jump, confidence, and withdrawal guards (T-0134, T-0163).
 
-    A 1-frame or 2-frame spike at any position (including edges or adjacent to NULL) is nulled
-    without advancing `high_water`, so subsequent real increments are never hidden.
+    - Rejects physically impossible single-step jumps (e.g. 0->8 Lords in 1 s) and out-of-range values.
+    - Requires `min_agree` reads for baselines/rises; low-confidence rises (`< low_conf_threshold`)
+      require either a later high-confidence confirmation or sustained persistence (`>= 15` reads & `>= 15 s`).
+    - Withdraws any rise contradicted by a later sustained lower reading in the same game segment.
     """
     n = len(values)
     out: List[Optional[int]] = list(values)
     high_water: Optional[int] = None
+    high_water_clock: Optional[float] = None
+    max_val = _max_plausible_value(col_kind)
 
     for i in range(n):
         v = out[i]
         if v is None:
             continue
+        if max_val is not None and v > max_val:
+            out[i] = None
+            continue
         if high_water is not None and v < high_water:
             out[i] = None
             continue
         if high_water is not None and v == high_water:
+            if clocks is not None and clocks[i] is not None:
+                high_water_clock = clocks[i]
             continue
+
+        # T-0163: Reject physically impossible jumps from the last confirmed counter value.
+        if high_water is not None and v > high_water:
+            dt_s = 0.0
+            if clocks is not None and clocks[i] is not None and high_water_clock is not None:
+                dt_s = max(0.0, float(clocks[i]) - float(high_water_clock))
+            max_step = _max_plausible_step(col_kind, dt_s)
+            if max_step is not None and (v - high_water) > max_step:
+                out[i] = None
+                continue
 
         # Candidate initial baseline or increase (high_water is None or v > high_water).
         # Inspect up to `min_agree + 1` non-null readings (tolerating alternating None gaps like 5,None,5,None,5)
@@ -175,8 +226,8 @@ def _confirm_monotonic_column(
             if support >= min_agree or non_null_seen >= min_agree + 1:
                 break
         if support >= min_agree:
-            # T-0134 (E3/P8): Reject transient burst misreads (e.g. 5 -> 8,8,8 -> 5,5,5) that revert immediately below `v`.
             if high_water is not None and v > high_water and min_agree >= 2:
+                # 1. Immediate short-burst revert guard (T-0134 E3/P8: e.g. 5 -> 8,8,8 -> 5,5).
                 reverts = 0
                 stays = 0
                 post_seen = 0
@@ -195,7 +246,74 @@ def _confirm_monotonic_column(
                 if reverts >= 2 and reverts > stays:
                     out[i] = None
                     continue
+
+                # 2. Measure the full contiguous plateau of `>= v` starting at `i` (skipping None).
+                plateau_non_null = 0
+                plateau_end = i
+                plateau_first_clk: Optional[float] = clocks[i] if clocks is not None else None
+                plateau_last_clk: Optional[float] = plateau_first_clk
+                plateau_has_high_conf = False
+                plateau_has_any_conf = False
+                for k in range(i, n):
+                    vk = values[k]
+                    if vk is None:
+                        continue
+                    if vk < v:
+                        break
+                    plateau_non_null += 1
+                    plateau_end = k
+                    if clocks is not None and clocks[k] is not None:
+                        if plateau_first_clk is None:
+                            plateau_first_clk = clocks[k]
+                        plateau_last_clk = clocks[k]
+                    if confs is not None and confs[k] is not None:
+                        plateau_has_any_conf = True
+                        if float(confs[k]) >= low_conf_threshold:
+                            plateau_has_high_conf = True
+
+                # 3. Later lower-reading withdrawal (T-0163): monotonic counters never fall.
+                # If a sustained run of `< v` readings follows this plateau, withdraw the rise.
+                lower_run = 0
+                remaining_ge = 0
+                seen_lower_break = False
+                for k in range(plateau_end + 1, n):
+                    vk = values[k]
+                    if vk is None:
+                        continue
+                    if vk < v and not seen_lower_break:
+                        lower_run += 1
+                    elif vk >= v:
+                        seen_lower_break = True
+                        remaining_ge += 1
+                if lower_run >= min_agree and (
+                    remaining_ge == 0 or lower_run >= plateau_non_null or lower_run >= 5
+                ):
+                    out[i] = None
+                    continue
+
+                # 4. Low-confidence rise guard (T-0163): a rise supported ONLY by low-confidence reads
+                # (`< 0.70`) needs either a later high-confidence read `>= v` or long sustained persistence.
+                if confs is not None and plateau_has_any_conf and not plateau_has_high_conf:
+                    later_high_conf = any(
+                        values[k] is not None
+                        and values[k] >= v
+                        and confs[k] is not None
+                        and float(confs[k]) >= low_conf_threshold
+                        for k in range(plateau_end + 1, n)
+                    )
+                    if not later_high_conf:
+                        span_s = (
+                            (float(plateau_last_clk) - float(plateau_first_clk))
+                            if (plateau_first_clk is not None and plateau_last_clk is not None)
+                            else float(plateau_non_null - 1)
+                        )
+                        if plateau_non_null < low_conf_min_reads or span_s < low_conf_min_span_s:
+                            out[i] = None
+                            continue
+
             high_water = v
+            if clocks is not None and clocks[i] is not None:
+                high_water_clock = clocks[i]
         else:
             out[i] = None
     return out
@@ -246,9 +364,26 @@ def smooth_hud_series(
 
         # Confirm monotonic counters with 3-frame agreement (auto-scales down only for tiny <3-frame snippets).
         eff_agree = min(min_agree, n) if min_agree > 1 else 1
+        seg_clocks = [f.game_clock_s for f in valid_frames]
+        col_kinds = {
+            "blue_kills": "kills",
+            "red_kills": "kills",
+            "blue_turrets": "turrets",
+            "red_turrets": "turrets",
+            "blue_turtles": "turtles",
+            "red_turtles": "turtles",
+            "blue_lords": "lords",
+            "red_lords": "lords",
+        }
         for b_col, r_col, _ in _MONOTONIC_FIELDS:
             for col in (b_col, r_col):
-                confirmed = _confirm_monotonic_column(smoothed_cols[col], min_agree=eff_agree)
+                confirmed = _confirm_monotonic_column(
+                    smoothed_cols[col],
+                    min_agree=eff_agree,
+                    confs=smoothed_confs[col],
+                    clocks=seg_clocks,
+                    col_kind=col_kinds.get(col),
+                )
                 smoothed_cols[col] = confirmed
                 smoothed_confs[col] = [
                     smoothed_confs[col][i] if confirmed[i] is not None else None for i in range(n)
