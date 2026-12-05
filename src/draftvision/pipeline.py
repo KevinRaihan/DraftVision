@@ -844,8 +844,14 @@ def analyze_match(
             core_events = rebuild_derived_events(conn, match_id)
             if slot_map.resolved_count() > 0:
                 slot_map.save_to_db(conn, match_id)
-            if all_spell_events:
-                save_spell_events_to_db(conn, match_id, all_spell_events)
+            if enable_spells and spell_tracker is not None:
+                span_hi = start_s + duration_s if duration_s is not None else float("inf")
+                save_spell_events_to_db(
+                    conn,
+                    match_id,
+                    all_spell_events,
+                    vod_span=(start_s, span_hi),
+                )
             if enable_items and item_detector is not None:
                 span_hi = start_s + duration_s if duration_s is not None else float("inf")
                 save_item_purchases_to_db(conn, match_id, all_item_events, vod_span=(start_s, span_hi))

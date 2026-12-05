@@ -718,3 +718,60 @@ def test_t0162_covered_start_blue_and_red_replaces_poisoned_ref_and_keeps_casts(
             assert any(
                 e.side == side and e.hud_slot == slot and e.event_type == "ULT_USED" for e in emitted
             ), f"Lost ULT_USED for {side}[{slot}] after {cover_secs}s covered start"
+
+
+def test_t0153_spell_rerun_clears_window_even_when_empty_keeps_outside_and_preserves_window_edges():
+    """T-0153: rerun replaces casts in its window (including 0-cast reruns), keeps outside casts, and preserves edge-clipped casts."""
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m153', 'm6_world')")
+
+    def _ev(vod_s: float, clk_s: float, key: str, etype: str = "ULT_USED") -> SpellEvent:
+        return SpellEvent(
+            side="red",
+            slot=1,
+            hud_slot=1,
+            hero="Khaleed",
+            spell_name=None if etype == "ULT_USED" else "Flicker",
+            event_type=etype,
+            vod_time_s=vod_s,
+            game_clock_s=clk_s,
+            t_cast_s=clk_s,
+            t_cast_min_s=clk_s - 1.0,
+            t_cast_max_s=clk_s + 1.0,
+            observed_cd_s=None,
+            estimated_ready_s=None,
+            cooldown_source="observed_edge",
+            confidence=0.85,
+            dedup_key=key,
+        )
+
+    # Seed casts: before window (10s), start edge (42s), interior false (55s), end edge (78s), after window (95s).
+    seed = [
+        _ev(10.0, 360.0, "before-win"),
+        _ev(42.0, 392.0, "start-edge-true"),
+        _ev(55.0, 405.0, "interior-false"),
+        _ev(78.0, 428.0, "end-edge-true"),
+        _ev(95.0, 445.0, "after-win"),
+    ]
+    save_spell_events_to_db(conn, "m153", seed)
+    assert conn.execute("SELECT COUNT(*) FROM vod_spell_events WHERE match_id='m153'").fetchone()[0] == 5
+
+    # 1. Windowed rerun [40, 80) that finds 0 casts clears ONLY the interior false cast (55s),
+    #    keeping casts outside [40, 80) AND true casts cut by start (42s) and end (78s) edges!
+    save_spell_events_to_db(conn, "m153", [], vod_span=(40.0, 80.0))
+    keys_after_empty = {
+        r[0] for r in conn.execute("SELECT dedup_key FROM vod_spell_events WHERE match_id='m153'").fetchall()
+    }
+    assert keys_after_empty == {"before-win", "start-edge-true", "end-edge-true", "after-win"}
+
+    # 2. Windowed rerun [40, 80) with a replacement interior cast (60s) inserts the new cast while preserving edges/outside.
+    save_spell_events_to_db(conn, "m153", [_ev(60.0, 410.0, "interior-true")], vod_span=(40.0, 80.0))
+    keys_after_replace = {
+        r[0] for r in conn.execute("SELECT dedup_key FROM vod_spell_events WHERE match_id='m153'").fetchall()
+    }
+    assert keys_after_replace == {"before-win", "start-edge-true", "interior-true", "end-edge-true", "after-win"}
+
+    # 3. Full-video rerun [0, inf) finding 0 casts clears ALL stale rows (including start/end edge rows).
+    save_spell_events_to_db(conn, "m153", [], vod_span=(0.0, float("inf")))
+    assert conn.execute("SELECT COUNT(*) FROM vod_spell_events WHERE match_id='m153'").fetchone()[0] == 0
+    conn.close()

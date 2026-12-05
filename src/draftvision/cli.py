@@ -511,7 +511,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
             if slot_map.resolved_count() > 0:
                 slot_map.save_to_db(conn, args.match_id)
-            save_spell_events_to_db(conn, args.match_id, all_events)
+            span_hi = args.start + args.duration if args.duration is not None else float("inf")
+            save_spell_events_to_db(conn, args.match_id, all_events, vod_span=(args.start, span_hi))
             conn.close()
 
         detected_spells = {

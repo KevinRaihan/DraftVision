@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 from collections import Counter
@@ -1699,8 +1700,32 @@ def save_spell_events_to_db(
     events: Iterable[SpellEvent],
     *,
     ready_match_tol_s: float = 6.0,
+    vod_span: Optional[Tuple[float, float]] = None,
+    start_edge_guard_s: float = 6.0,
+    end_edge_guard_s: float = 4.0,
 ) -> int:
-    """Persist `SpellEvent` rows idempotently into `vod_spell_events`, matching and enriching open casts (T-0116/T-0135)."""
+    """Persist `SpellEvent` rows idempotently into `vod_spell_events`, matching and enriching open casts (T-0116/T-0135/T-0153).
+
+    When `vod_span=(lo, hi)` is provided, old rows inside the reliably observed interior of that
+    window are cleared before inserting new rows (even when `events` is empty), while rows outside
+    the window and true casts near an artificial mid-VOD window edge (`lo > 0` or finite `hi`) are
+    preserved so overlapping windowed reruns never drop edge-clipped casts.
+    """
+    if vod_span is not None:
+        lo, hi = float(vod_span[0]), float(vod_span[1])
+        clear_lo = lo + start_edge_guard_s if lo > 0.0 else lo
+        clear_hi = hi - end_edge_guard_s if math.isfinite(hi) else float("inf")
+        if clear_lo < clear_hi:
+            if math.isfinite(clear_hi):
+                conn.execute(
+                    "DELETE FROM vod_spell_events WHERE match_id = ? AND vod_time_s >= ? AND vod_time_s < ?",
+                    (match_id, clear_lo, clear_hi),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM vod_spell_events WHERE match_id = ? AND vod_time_s >= ?",
+                    (match_id, clear_lo),
+                )
     inserted = 0
     for e in events:
         eff_hud_slot = e.hud_slot if e.hud_slot is not None else e.slot
