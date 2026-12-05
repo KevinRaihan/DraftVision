@@ -386,3 +386,144 @@ def test_t0142_real_m6_clip_covered_turret_never_false_destroys_and_real_conf() 
     assert len(all_evs) == len({e.dedup_key for e in all_evs}), f"Duplicate turret loss: {all_evs}"
     assert len(all_evs) >= 2
     assert all(ev.confidence is not None and 0.0 < ev.confidence < 1.0 for ev in all_evs)
+
+
+def test_t0151_turret_watcher_destroyed_prior_seed_alive_and_order_safe_reconciliation() -> None:
+    """T-0151: destroyed_prior never resurrects, seed_side_alive enables covered-start tracking, and
+    reconcile_turret_events_in_db verifies exact turret_id/lane payloads and leaves lane NULL when order is ambiguous.
+    """
+    import json
+    from draftvision.events import rebuild_derived_events
+    from draftvision.ocr.hud import HUDFrameReading, save_hud_frames_to_db
+    from draftvision.pipeline import reconcile_turret_events_in_db
+
+    top_anchor = next(a for a in TURRET_ANCHORS if a.turret_id == "blue_top_outer")
+    bot_anchor = next(a for a in TURRET_ANCHORS if a.turret_id == "blue_bot_outer")
+
+    mm_empty = np.full((300, 300, 3), (60, 75, 50), dtype=np.uint8)
+    mm_top_blip = mm_empty.copy()
+    cx, cy = int(round(top_anchor.x * 300)), int(round(top_anchor.y * 300))
+    cv2.circle(mm_top_blip, (cx, cy), 6, (230, 190, 20), -1)
+
+    # 1. A turret already absent at start enters destroyed_prior and must NEVER resurrect on a later blip.
+    watcher = TurretWatcher(anchors=(top_anchor,), destroy_confirm_frames=3, alive_confirm_frames=2)
+    for k in range(3):
+        assert watcher.update(mm_empty, scene="IN_GAME", is_valid=True, vod_time_s=float(k), game_clock_s=400.0 + k) == []
+    assert watcher.state["blue_top_outer"] == "destroyed_prior"
+    # Later blue minion/effect blip followed by empty frames must NOT emit a phantom TURRET_DESTROYED!
+    for k in range(3, 6):
+        assert watcher.update(mm_top_blip, scene="IN_GAME", is_valid=True, vod_time_s=float(k), game_clock_s=400.0 + k) == []
+    for k in range(6, 12):
+        assert watcher.update(mm_empty, scene="IN_GAME", is_valid=True, vod_time_s=float(k), game_clock_s=400.0 + k) == []
+    assert watcher.state["blue_top_outer"] == "destroyed_prior"
+
+    # 2. When HUD proves red_turrets == 0, seed_side_alive marks blue turrets standing so a covered-at-start
+    # turret still emits TURRET_DESTROYED once empty for destroy_confirm_frames.
+    seeded = TurretWatcher(anchors=(top_anchor, bot_anchor), destroy_confirm_frames=3, alive_confirm_frames=2)
+    seeded.seed_side_alive("blue")
+    assert seeded.state["blue_top_outer"] == "standing"
+    emitted = []
+    for k in range(3):
+        emitted.extend(seeded.update(mm_empty, scene="IN_GAME", is_valid=True, vod_time_s=float(k), game_clock_s=402.0 + k))
+    assert {e.payload["turret_id"] for e in emitted} == {"blue_top_outer", "blue_bot_outer"}
+
+    def _make_two_close_hud_turrets_db(match_id: str):
+        conn = open_db(":memory:")
+        conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES (?, 'm6_world')", (match_id,))
+        # red_turrets: 0 -> 1 at clk=403.0, 1 -> 2 at clk=406.0 (3 seconds apart, same cluster).
+        frames = []
+        for i in range(15):
+            clk = 398.0 + i
+            rt = 0 if clk < 403.0 else (1 if clk < 406.0 else 2)
+            frames.append(
+                HUDFrameReading(
+                    i, float(i), "IN_GAME", True, clk, 0.95, 3, 5, 0.95, 16000, 19000, 0.95,
+                    0, rt, 0.95, 1, 1, 0.95, 0, 0, 0.95,
+                )
+            )
+        save_hud_frames_to_db(conn, match_id, frames)
+        rebuild_derived_events(conn, match_id)
+        return conn
+
+    def _fetch_turret_payloads(conn, match_id: str):
+        rows = conn.execute(
+            """
+            SELECT dedup_key, game_clock_s, payload_json
+            FROM vod_events
+            WHERE match_id = ? AND event_type = 'TURRET_DESTROYED'
+            ORDER BY game_clock_s ASC, event_id ASC
+            """,
+            (match_id,),
+        ).fetchall()
+        return [(r[0], float(r[1]), json.loads(r[2])) for r in rows]
+
+    # 3. Strictly ordered minimap detections (top at 403.5, bot at 406.5) bind exact payloads in chronological order.
+    c_ok = _make_two_close_hud_turrets_db("m_ok")
+    reconcile_turret_events_in_db(
+        c_ok,
+        "m_ok",
+        [
+            VodEvent(
+                "TURRET_DESTROYED", 403.5, 48.5, side="red", confidence=0.80,
+                dedup_key="turret_destroyed:blue_top_outer",
+                payload={"turret_id": "blue_top_outer", "owner_side": "blue", "lane": "top", "tier": "outer"},
+            ),
+            VodEvent(
+                "TURRET_DESTROYED", 406.5, 51.5, side="red", confidence=0.80,
+                dedup_key="turret_destroyed:blue_bot_outer",
+                payload={"turret_id": "blue_bot_outer", "owner_side": "blue", "lane": "bot", "tier": "outer"},
+            ),
+        ],
+    )
+    rows_ok = _fetch_turret_payloads(c_ok, "m_ok")
+    assert [(k, clk, p.get("turret_id"), p.get("lane")) for k, clk, p in rows_ok] == [
+        ("turret_destroyed:red:1", 403.0, "blue_top_outer", "top"),
+        ("turret_destroyed:red:2", 406.0, "blue_bot_outer", "bot"),
+    ]
+    c_ok.close()
+
+    # 4. Opposite case A: only bot outer observed (top missed) + phantom late blip must NOT swap bot onto red:1;
+    # both rows leave turret_id and lane NULL because order cannot be known.
+    c_one = _make_two_close_hud_turrets_db("m_one")
+    reconcile_turret_events_in_db(
+        c_one,
+        "m_one",
+        [
+            VodEvent(
+                "TURRET_DESTROYED", 406.5, 51.5, side="red", confidence=0.80,
+                dedup_key="turret_destroyed:blue_bot_outer",
+                payload={"turret_id": "blue_bot_outer", "owner_side": "blue", "lane": "bot", "tier": "outer"},
+            ),
+        ],
+    )
+    rows_one = _fetch_turret_payloads(c_one, "m_one")
+    assert [(k, clk, p.get("turret_id"), p.get("lane")) for k, clk, p in rows_one] == [
+        ("turret_destroyed:red:1", 403.0, None, None),
+        ("turret_destroyed:red:2", 406.0, None, None),
+    ]
+    c_one.close()
+
+    # 5. Opposite case B: two minimap collapses observed at the exact same game clock -> order unknown -> lane NULL.
+    c_tie = _make_two_close_hud_turrets_db("m_tie")
+    reconcile_turret_events_in_db(
+        c_tie,
+        "m_tie",
+        [
+            VodEvent(
+                "TURRET_DESTROYED", 406.0, 51.0, side="red", confidence=0.80,
+                dedup_key="turret_destroyed:blue_top_outer",
+                payload={"turret_id": "blue_top_outer", "owner_side": "blue", "lane": "top", "tier": "outer"},
+            ),
+            VodEvent(
+                "TURRET_DESTROYED", 406.0, 51.0, side="red", confidence=0.80,
+                dedup_key="turret_destroyed:blue_bot_outer",
+                payload={"turret_id": "blue_bot_outer", "owner_side": "blue", "lane": "bot", "tier": "outer"},
+            ),
+        ],
+    )
+    rows_tie = _fetch_turret_payloads(c_tie, "m_tie")
+    assert [(k, clk, p.get("turret_id"), p.get("lane")) for k, clk, p in rows_tie] == [
+        ("turret_destroyed:red:1", 403.0, None, None),
+        ("turret_destroyed:red:2", 406.0, None, None),
+    ]
+    c_tie.close()

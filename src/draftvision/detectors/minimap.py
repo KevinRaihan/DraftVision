@@ -193,6 +193,14 @@ class TurretWatcher:
         self._missing_clear_fracs: Dict[str, List[float]] = {a.turret_id: [] for a in self.anchors}
         self.events: List[VodEvent] = []
 
+    def seed_side_alive(self, owner_side: str) -> None:
+        """Mark still-unknown turrets on `owner_side` as standing when HUD proves 0 turrets have fallen (T-0151)."""
+        for a in self.anchors:
+            if a.owner_side == owner_side and self.state[a.turret_id] == "unknown":
+                self._seen_alive[a.turret_id] = True
+                self.state[a.turret_id] = "standing"
+                self.alive[a.turret_id] = True
+
     def standing_count(self, owner_side: str) -> int:
         return sum(1 for a in self.anchors if a.owner_side == owner_side and self.state[a.turret_id] == "standing")
 
@@ -223,7 +231,7 @@ class TurretWatcher:
         emitted: List[VodEvent] = []
         for anchor in self.anchors:
             tid = anchor.turret_id
-            if self.state[tid] == "destroyed":
+            if self.state[tid] in ("destroyed", "destroyed_prior"):
                 continue
             # If a hero minimap icon is sitting on or near the turret, hold state rather than falsely toggling it.
             if any(math.hypot(hx - anchor.x, hy - anchor.y) <= 0.085 for hx, hy in hero_positions):

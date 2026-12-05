@@ -208,32 +208,88 @@ def reconcile_turret_events_in_db(
                   OR dedup_key LIKE 'g%:turret\\_destroyed:blue\\_%' ESCAPE '\\'
                   OR dedup_key LIKE 'g%:turret\\_destroyed:red\\_%' ESCAPE '\\'
               )
-            ORDER BY game_clock_s ASC
+            ORDER BY game_clock_s ASC, event_id ASC
             """,
             (match_id, side),
         ).fetchall()
-        used_mm: set[int] = set()
-        for row in hud_rows:
-            h_id, h_clk, h_pay = row[0], row[1], row[2]
-            if h_clk is None:
+
+        # Deduplicate minimap events by turret_id (keep earliest observed clock per turret).
+        by_tid: Dict[str, VodEvent] = {}
+        for mev in side_mm:
+            if mev.game_clock_s is None:
                 continue
-            best_idx = None
-            best_dt = 25.0
-            for idx, mev in enumerate(side_mm):
-                if idx in used_mm or mev.game_clock_s is None:
-                    continue
-                dt = abs(float(mev.game_clock_s) - float(h_clk))
-                if dt <= best_dt:
-                    best_dt = dt
-                    best_idx = idx
-            if best_idx is not None:
-                used_mm.add(best_idx)
-                mev = side_mm[best_idx]
+            tid = str((mev.payload or {}).get("turret_id") or mev.dedup_key)
+            prev_m = by_tid.get(tid)
+            if prev_m is None or float(mev.game_clock_s) < float(prev_m.game_clock_s):
+                by_tid[tid] = mev
+        unique_mm = sorted(by_tid.values(), key=lambda e: (float(e.game_clock_s), float(e.vod_time_s)))
+
+        # Cluster HUD turret rows occurring close together (<= 10 s apart) so order-preserving matching
+        # can verify whether lane order is uniquely determined, leaving lane NULL when ambiguous (T-0151).
+        timed_hud = [r for r in hud_rows if r[1] is not None]
+        clusters: List[List] = []
+        for row in timed_hud:
+            if not clusters or (float(row[1]) - float(clusters[-1][-1][1])) > 10.0:
+                clusters.append([row])
+            else:
+                clusters[-1].append(row)
+
+        used_tids: set[str] = set()
+        for cluster in clusters:
+            t_lo = float(cluster[0][1])
+            t_hi = float(cluster[-1][1])
+            cands = [
+                mev
+                for mev in unique_mm
+                if str((mev.payload or {}).get("turret_id") or mev.dedup_key) not in used_tids
+                and (t_lo - 5.0) <= float(mev.game_clock_s) <= (t_hi + 10.0)
+            ]
+            if not cands:
+                # No minimap turret events in this part's window for this cluster: preserve prior enrichment.
+                continue
+
+            assigned_pairs: List[Tuple[int, str, Optional[VodEvent]]] = []
+            if len(cluster) == 1:
+                h_id, h_clk, h_pay = cluster[0]
+                ranked = sorted(cands, key=lambda m: abs(float(m.game_clock_s) - float(h_clk)))
+                if len(ranked) == 1 or (
+                    abs(float(ranked[1].game_clock_s) - float(h_clk))
+                    - abs(float(ranked[0].game_clock_s) - float(h_clk))
+                    >= 1.5
+                ):
+                    assigned_pairs.append((h_id, h_pay, ranked[0]))
+                else:
+                    assigned_pairs.append((h_id, h_pay, None))
+            else:
+                # k >= 2 turrets fell close together: only bind lanes when all k distinct turrets are observed
+                # with strictly increasing timestamps matching chronological order; otherwise leave lane NULL!
+                cands_sorted = sorted(cands, key=lambda m: (float(m.game_clock_s), float(m.vod_time_s)))
+                strictly_ordered = len(cands_sorted) == len(cluster) and all(
+                    float(cands_sorted[j].game_clock_s) < float(cands_sorted[j + 1].game_clock_s)
+                    for j in range(len(cands_sorted) - 1)
+                )
+                within_each = strictly_ordered and all(
+                    -5.0 <= (float(cands_sorted[j].game_clock_s) - float(cluster[j][1])) <= 10.0
+                    for j in range(len(cluster))
+                )
+                if within_each:
+                    for j, (h_id, _, h_pay) in enumerate(cluster):
+                        assigned_pairs.append((h_id, h_pay, cands_sorted[j]))
+                else:
+                    for h_id, _, h_pay in cluster:
+                        assigned_pairs.append((h_id, h_pay, None))
+
+            for h_id, h_pay, mev in assigned_pairs:
                 merged_pay = json.loads(h_pay) if h_pay else {}
-                if mev.payload:
+                if mev is not None and mev.payload:
+                    tid = str(mev.payload.get("turret_id") or mev.dedup_key)
+                    used_tids.add(tid)
                     merged_pay.update(
                         {k: v for k, v in mev.payload.items() if k in ("turret_id", "owner_side", "lane", "tier")}
                     )
+                else:
+                    for k in ("turret_id", "owner_side", "lane", "tier"):
+                        merged_pay.pop(k, None)
                 conn.execute(
                     "UPDATE vod_events SET payload_json = ? WHERE event_id = ?",
                     (json.dumps(merged_pay, sort_keys=True), h_id),
@@ -308,9 +364,27 @@ def analyze_match(
     )
 
     draft_players: List[DraftPlayerRef] = []
+    prior_seed_blue_alive = False
+    prior_seed_red_alive = False
     if db_path and match_id and Path(db_path).exists():
         _c = open_db(db_path)
         draft_players = load_draft_players_from_db(_c, match_id)
+        prior_hud = _c.execute(
+            """
+            SELECT blue_turrets, red_turrets, turrets_confidence
+            FROM vod_hud_frames
+            WHERE match_id = ? AND is_valid = 1 AND vod_time_s <= ?
+              AND (blue_turrets IS NOT NULL OR red_turrets IS NOT NULL)
+            ORDER BY vod_time_s DESC
+            LIMIT 1
+            """,
+            (match_id, start_s + 0.5),
+        ).fetchone()
+        if prior_hud is not None and (prior_hud[2] is None or float(prior_hud[2]) >= 0.70):
+            if prior_hud[1] == 0:
+                prior_seed_blue_alive = True
+            if prior_hud[0] == 0:
+                prior_seed_red_alive = True
         _c.close()
 
     fsm = SceneStateMachine()
@@ -349,6 +423,10 @@ def analyze_match(
                 blue_heroes=bh,
                 red_heroes=rh,
             )
+            if prior_seed_blue_alive:
+                minimap_tracker.turrets.seed_side_alive("blue")
+            if prior_seed_red_alive:
+                minimap_tracker.turrets.seed_side_alive("red")
 
     if profile is not None:
         _init_trackers(profile)
@@ -613,6 +691,13 @@ def analyze_match(
             all_item_events.extend(it_evs)
 
         if minimap_tracker is not None:
+            if dec.is_valid and raw_hud_frames:
+                last_hud = raw_hud_frames[-1]
+                if last_hud.turrets_confidence is None or float(last_hud.turrets_confidence) >= 0.70:
+                    if last_hud.red_turrets == 0:
+                        minimap_tracker.turrets.seed_side_alive("blue")
+                    if last_hud.blue_turrets == 0:
+                        minimap_tracker.turrets.seed_side_alive("red")
             pts, t_evs = minimap_tracker.process_frame(
                 frame.image_bgr,
                 scene=dec.scene,
