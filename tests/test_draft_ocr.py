@@ -414,3 +414,72 @@ def test_t0140_m6_lineup_3segment_clip_binds_all_10_heroes_including_kelra_irith
     assert [s.hero for s in lu.blue_picks] == ["Granger", "Carmilla", "Zhuxin", "Hayabusa", "Hilda"]
     assert [s.hero for s in lu.red_picks] == ["Edith", "Alpha", "Yve", "Khaleed", "Irithel"]
     assert lu.red_picks[4].hero_confidence is not None and lu.red_picks[4].hero_confidence >= 0.77
+
+
+def test_t0152_smooth_color_blob_never_matches_portrait_without_edge_structure(tmp_path: Path):
+    """T-0152: structural Sobel gate rejects smooth color-blob false matches when true hero is absent."""
+    import numpy as np
+
+    resolver = HeroResolver(["Claude", "Zhuxin"])
+    heroes_dir = tmp_path / "heroes"
+    heroes_dir.mkdir()
+    # Portrait with bright center on dark background plus crisp internal facial edges.
+    portrait = np.full((100, 100, 3), 25, dtype=np.uint8)
+    cv2.circle(portrait, (50, 48), 26, (180, 170, 160), -1)
+    cv2.line(portrait, (32, 38), (44, 44), (30, 30, 30), 2)
+    cv2.line(portrait, (68, 38), (56, 44), (30, 30, 30), 2)
+    cv2.line(portrait, (40, 62), (60, 62), (40, 40, 80), 2)
+    cv2.imwrite(str(heroes_dir / "claude.png"), portrait)
+
+    # Smooth blurred gradient card with matching overall dark-to-bright blob but NO matching internal edges.
+    blob = np.full((240, 160, 3), 25, dtype=np.uint8)
+    cv2.circle(blob, (80, 110), 46, (175, 165, 155), -1)
+    blob = cv2.GaussianBlur(blob, (31, 31), 12.0)
+
+    matcher = PortraitTemplateMatcher(heroes_dir, resolver)
+    hero, _ = matcher.match_splash(blob, scales=(20, 28, 38, 48, 58))
+    assert hero is None
+
+
+@pytest.mark.local
+def test_t0152_missing_true_hero_returns_none_never_wrong_hero_on_real_draft_and_lineup():
+    """T-0152 opposite case: removing the true hero from portraits leaves every draft/lineup slot empty (0 wrong)."""
+    from draftvision.ocr.draft import _split_horizontal
+    from tests._local import require_local_paths
+
+    m6_345 = REPO_ROOT / "outputs" / "phase3_cal" / "m6_345s.png"
+    mpl_10080 = REPO_ROOT / "outputs" / "phase3_cal" / "mpl_10080s.png"
+    require_local_paths(M6_DRAFT_FRAME, m6_345, mpl_10080, CATALOG_PATH, HEROES_DIR)
+
+    resolver = HeroResolver.from_catalog(CATALOG_PATH)
+    matcher = PortraitTemplateMatcher(HEROES_DIR, resolver)
+    all_heroes = list(matcher._color_squares.keys())
+
+    p_m6 = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    p_gf = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16_gf.yaml")
+
+    cases = [
+        (p_m6, "draft", "picks", M6_DRAFT_FRAME, 0.78, (20, 28, 38, 48, 58), 0.77, 0.035,
+         {"blue": ["Zhuxin", "Hayabusa", "Hilda", "Carmilla", "Granger"],
+          "red": ["Irithel", "Khaleed", "Edith", "Alpha", "Yve"]}),
+        (p_m6, "lineup", "cards", m6_345, 0.45, (46, 58, 70, 82), 0.77, 0.03,
+         {"blue": ["Granger", "Carmilla", "Zhuxin", "Hayabusa", "Hilda"],
+          "red": ["Edith", "Alpha", "Yve", "Khaleed", "Irithel"]}),
+        (p_gf, "draft", "picks", mpl_10080, 0.78, (20, 28, 38, 48, 58), 0.77, 0.035,
+         {"blue": ["Pharsa", "Uranus", "Lancelot", "Harith", "Grock"],
+          "red": ["Khaleed", "Granger", "Kimmy", "Yu Zhong", "Hayabusa"]}),
+    ]
+    for prof, grp, suf, img_path, yfrac, scales, ms, mm, truth in cases:
+        im = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+        assert im is not None
+        h, w = im.shape[:2]
+        for side in ("blue", "red"):
+            x1, y1, x2, y2 = prof.get(grp, f"{side}_{suf}").to_pixels(w, h)
+            for idx, card in enumerate(_split_horizontal(im[y1:y2, x1:x2], 5)):
+                crop = card[: int(card.shape[0] * yfrac), :]
+                true_hero = truth[side][idx]
+                without_true = [hero for hero in all_heroes if hero != true_hero]
+                matched, sc = matcher.match_splash(
+                    crop, candidate_heroes=without_true, scales=scales, min_score=ms, min_margin=mm
+                )
+                assert matched is None, f"{img_path.name} {side}{idx} (true={true_hero}) falsely matched {matched} ({sc})"

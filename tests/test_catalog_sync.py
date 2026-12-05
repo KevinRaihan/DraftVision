@@ -130,3 +130,87 @@ def test_t0140_sync_catalog_fetches_and_downloads_hero_squarehead(tmp_path: Path
     assert (assets_dir / "heroes_square" / "irithel.png").exists()
     saved = json.loads((cat_dir / "catalog.json").read_text())
     assert saved["heroes"][0]["squarehead_url"] == "https://img/sq_43.png"
+    assert summary["partial"] is False
+    assert summary["square_portraits"]["missing"] == []
+
+
+def test_t0152_sync_catalog_retries_429_and_reports_missing_square_portraits_with_nonzero_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    """T-0152: paced hero detail fetches retry 429s; partial sync lists missing heroes and CLI exits non-zero."""
+    from draftvision import cli
+    from draftvision.catalog import sync as sync_mod
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    class _Resp:
+        def __init__(self, payload=None, content=None, ctype="application/json", status_code=200, headers=None):
+            self._payload = payload
+            self.content = content or b""
+            self.headers = {"Content-Type": ctype, **(headers or {})}
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._payload
+
+    calls = {"60": 0, "84": 0}
+    sleeps: list[float] = []
+
+    class _Sess:
+        headers: dict = {}
+
+        def get(self, url, params=None, timeout=30):
+            if url.endswith("/api/heroes"):
+                return _Resp({
+                    "data": {
+                        "records": [
+                            {"data": {"hero_id": 60, "hero": {"data": {"name": "Hanabi", "head": "https://img/h60.png"}}}},
+                            {"data": {"hero_id": 84, "hero": {"data": {"name": "Ling", "head": "https://img/h84.png"}}}},
+                        ]
+                    }
+                })
+            if url.endswith("/api/heroes/60"):
+                calls["60"] += 1
+                if calls["60"] == 1:
+                    return _Resp(status_code=429, headers={"Retry-After": "3"})
+                return _Resp({"data": {"records": [{"data": {"hero": {"data": {"squarehead": "https://img/sq60.png"}}}}]}})
+            if url.endswith("/api/heroes/84"):
+                calls["84"] += 1
+                return _Resp(status_code=429)
+            if url.endswith("/api/academy/equipment/expanded"):
+                return _Resp({"data": {"records": [{"data": {"equipid": 1301, "equipname": "Boots", "equiptype": "3", "equiptypename": "Movement", "targetequipid": "", "equipicon": "https://img/1301.png"}}]}})
+            if url.endswith("/api/academy/spells") or url.endswith("/api/academy/emblems"):
+                return _Resp({"data": {"records": []}})
+            return _Resp(content=png_bytes, ctype="image/png")
+
+    cat_dir = tmp_path / "catalog"
+    assets_dir = tmp_path / "assets"
+    summary = sync_mod.sync_catalog(
+        cat_dir,
+        assets_dir,
+        session=_Sess(),
+        max_workers=2,
+        detail_delay_s=0.25,
+        detail_retries=3,
+        sleep_fn=sleeps.append,
+    )
+    # Hero 60 succeeded on retry (respecting Retry-After=3.0); pacing delay 0.25s ran between hero 60 and hero 84.
+    assert calls["60"] == 2
+    assert calls["84"] == 3
+    assert 3.0 in sleeps and 0.25 in sleeps
+    assert (assets_dir / "heroes_square" / "hanabi.png").exists()
+    assert not (assets_dir / "heroes_square" / "ling.png").exists()
+    assert summary["partial"] is True
+    assert summary["square_portraits"]["available"] == 1
+    assert summary["square_portraits"]["missing"] == ["Ling"]
+
+    # CLI exits non-zero (2) and prints a warning listing the missing hero on a partial sync.
+    monkeypatch.setattr(cli, "sync_catalog", lambda *a, **kw: summary)
+    rc = cli.main(["sync-assets", "--out", str(cat_dir), "--assets-dir", str(assets_dir)])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "Ling" in captured.err and "partial" in captured.err.lower()

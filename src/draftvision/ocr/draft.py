@@ -239,6 +239,35 @@ class PortraitTemplateMatcher:
             return (None, max(0.0, round(best_score, 4)))
         return (best_hero, min(1.0, round(best_score, 4)))
 
+    @staticmethod
+    def _splash_gradient_ok(patch_bgr: np.ndarray, tmpl_bgr: np.ndarray, sz: int) -> bool:
+        """Verify structural edge alignment (oriented Sobel + magnitude NCC) to reject color-blob false matches (T-0152)."""
+        pg = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        tg = cv2.cvtColor(tmpl_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        px = cv2.Sobel(pg, cv2.CV_32F, 1, 0, ksize=3)
+        py = cv2.Sobel(pg, cv2.CV_32F, 0, 1, ksize=3)
+        tx = cv2.Sobel(tg, cv2.CV_32F, 1, 0, ksize=3)
+        ty = cv2.Sobel(tg, cv2.CV_32F, 0, 1, ksize=3)
+        pvec = np.concatenate([px.ravel(), py.ravel()])
+        tvec = np.concatenate([tx.ravel(), ty.ravel()])
+        pn = float(np.linalg.norm(pvec))
+        tn = float(np.linalg.norm(tvec))
+        if pn < 1e-4 or tn < 1e-4:
+            return False
+        gv = float(np.dot(pvec, tvec) / (pn * tn))
+        pm = np.hypot(px, py).ravel()
+        tm = np.hypot(tx, ty).ravel()
+        pm_std = float(pm.std())
+        tm_std = float(tm.std())
+        if pm_std < 1e-4 or tm_std < 1e-4:
+            return False
+        gm = float(np.dot(pm - pm.mean(), tm - tm.mean()) / (pm.size * pm_std * tm_std))
+        if sz <= 24:
+            return gv >= 0.62 and gm >= 0.58
+        if sz <= 40:
+            return gv >= 0.38 and gm >= 0.42
+        return gv >= 0.28 and gm >= 0.38
+
     def score_splash(
         self,
         crop_bgr: np.ndarray,
@@ -246,7 +275,7 @@ class PortraitTemplateMatcher:
         candidate_heroes: Optional[Iterable[str]] = None,
         scales: Sequence[int] = (24, 34, 46, 58),
     ) -> Dict[str, float]:
-        """Multi-scale inscribed-square color+NCC splash portrait similarity (2x downscaled)."""
+        """Multi-scale inscribed-square color+NCC splash portrait similarity with structural edge verification."""
         if not self._color_squares or crop_bgr is None or crop_bgr.size == 0:
             return {}
         ch, cw = crop_bgr.shape[:2]
@@ -272,8 +301,13 @@ class PortraitTemplateMatcher:
                         t = cv2.resize(t0_img, (sz, sz), interpolation=cv2.INTER_AREA)
                         r1 = cv2.matchTemplate(card_s, t, cv2.TM_CCOEFF_NORMED)
                         r2 = 1.0 - cv2.matchTemplate(card_s, t, cv2.TM_SQDIFF_NORMED)
-                        v = float((0.55 * r1 + 0.45 * r2).max())
-                        if v > best_s:
+                        comb = 0.55 * r1 + 0.45 * r2
+                        _, mv, _, ml = cv2.minMaxLoc(comb)
+                        v = float(mv)
+                        if v <= best_s or v < 0.45:
+                            continue
+                        px, py = ml
+                        if self._splash_gradient_ok(card_s[py : py + sz, px : px + sz], t, sz):
                             best_s = v
             if best_s > 0.0:
                 scores[hero] = round(min(1.0, best_s), 4)
@@ -702,8 +736,6 @@ def parse_draft_frame(
                         hero, hero_conf, match_kind = resolved_c, round(float(c_conf), 4), "classifier"
                 elif matcher is not None:
                     m_hero, m_conf = matcher.match_splash(portrait, scales=(20, 28, 38, 48, 58))
-                    if m_hero is None:
-                        m_hero, m_conf = matcher.match(portrait)
                     if m_hero is not None:
                         hero, hero_conf, match_kind = m_hero, m_conf, "portrait_ncc"
             picks_by_side[side].append(

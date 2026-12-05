@@ -242,6 +242,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             skip_existing=not args.force,
         )
         print(json.dumps(summary, indent=2))
+        if summary.get("partial"):
+            sq = summary.get("square_portraits") or {}
+            missing = sq.get("missing") or []
+            failed_icons = int((summary.get("icons") or {}).get("failed") or 0)
+            parts = []
+            if missing:
+                parts.append(
+                    f"missing {len(missing)}/{sq.get('total')} square hero portraits: {', '.join(missing)}"
+                )
+            if failed_icons:
+                parts.append(f"{failed_icons} icon download(s) failed")
+            print(f"WARNING: partial asset sync ({'; '.join(parts)})", file=sys.stderr)
+            return 2
         return 0
 
     if args.command == "calibrate":

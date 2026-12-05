@@ -6,11 +6,12 @@ import json
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import requests
 
@@ -324,31 +325,58 @@ def _download_one(
     return "downloaded"
 
 
+def _retry_after_seconds(resp: object, fallback_s: float) -> float:
+    headers = getattr(resp, "headers", None) or {}
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw is not None:
+        try:
+            val = float(str(raw).strip())
+            if val > 0:
+                return min(60.0, val)
+        except ValueError:
+            pass
+    return fallback_s
+
+
 def _fetch_hero_squarehead_url(
     session: requests.Session,
     base_url: str,
     hero_id: int,
-) -> Optional[str]:
-    """Fetch a hero's square draft portrait URL (`squarehead`) from Rone Arena's hero detail endpoint (T-0140)."""
-    import time
-
-    for attempt in range(2):
+    *,
+    max_attempts: int = 5,
+    base_backoff_s: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Fetch a hero's square draft portrait URL (`squarehead`) with retry & backoff (T-0152)."""
+    last_err: Optional[str] = None
+    for attempt in range(max_attempts):
         try:
             resp = session.get(f"{base_url}/api/heroes/{hero_id}", timeout=DEFAULT_TIMEOUT_S)
-            if resp.status_code == 429 and attempt == 0:
-                time.sleep(1.5)
-                continue
+            status = getattr(resp, "status_code", 200)
+            if status in (429, 500, 502, 503, 504):
+                last_err = f"HTTP {status}"
+                if attempt + 1 < max_attempts:
+                    delay = _retry_after_seconds(resp, base_backoff_s * (2**attempt))
+                    sleep_fn(delay)
+                    continue
+                return (None, last_err)
             resp.raise_for_status()
             records = resp.json().get("data", {}).get("records") or []
             if not records:
-                return None
+                return (None, "empty_records")
             d = records[0].get("data") or {}
             hd = (d.get("hero") or {}).get("data") or {}
             url = hd.get("squarehead") or d.get("head")
-            return str(url) if url else None
-        except Exception:
-            return None
-    return None
+            if url:
+                return (str(url), None)
+            return (None, "missing_squarehead_field")
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+            if attempt + 1 < max_attempts:
+                sleep_fn(base_backoff_s * (2**attempt))
+                continue
+            return (None, last_err)
+    return (None, last_err or "unknown_error")
 
 
 def sync_catalog(
@@ -360,6 +388,9 @@ def sync_catalog(
     skip_existing: bool = True,
     max_workers: int = 8,
     session: Optional[requests.Session] = None,
+    detail_delay_s: float = 0.45,
+    detail_retries: int = 5,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Dict:
     """Fetch canonical MLBB heroes, 152 items, 12 spells, and 26 emblems from Rone Arena."""
     own_session = session is None
@@ -395,17 +426,30 @@ def sync_catalog(
                 HeroEntry(h.hero_id, h.name, h.safe_name, h.head_url, h.squarehead_url or existing_sq.get(h.hero_id))
                 for h in heroes
             ]
+        sq_errors: Dict[int, str] = {}
         if heroes and any(h.squarehead_url is None for h in heroes):
-            def _enrich_one(h: HeroEntry) -> HeroEntry:
+            enriched: List[HeroEntry] = []
+            fetched_calls = 0
+            for h in heroes:
                 if h.squarehead_url is not None:
-                    return h
-                sq_url = _fetch_hero_squarehead_url(sess, base_url, h.hero_id)
-                if not sq_url:
-                    return h
-                return HeroEntry(h.hero_id, h.name, h.safe_name, h.head_url, sq_url)
-
-            with ThreadPoolExecutor(max_workers=min(3, max_workers)) as pool:
-                heroes = list(pool.map(_enrich_one, heroes))
+                    enriched.append(h)
+                    continue
+                if fetched_calls > 0 and detail_delay_s > 0:
+                    sleep_fn(detail_delay_s)
+                fetched_calls += 1
+                sq_url, err = _fetch_hero_squarehead_url(
+                    sess,
+                    base_url,
+                    h.hero_id,
+                    max_attempts=detail_retries,
+                    sleep_fn=sleep_fn,
+                )
+                if sq_url:
+                    enriched.append(HeroEntry(h.hero_id, h.name, h.safe_name, h.head_url, sq_url))
+                else:
+                    sq_errors[h.hero_id] = err or "unavailable"
+                    enriched.append(h)
+            heroes = enriched
         equipment = parse_equipment_payload(equip_records)
         spells = parse_spells_payload(spell_records)
         emblems = parse_emblems_payload(emblem_records)
@@ -441,8 +485,9 @@ def sync_catalog(
         os.replace(tmp_cat, out_file)
 
         icon_stats = {"downloaded": 0, "skipped": 0, "failed": 0}
+        failed_sq_slugs: Dict[str, str] = {}
+        assets_root = Path(assets_dir)
         if download_icons:
-            assets_root = Path(assets_dir)
             jobs: List[Tuple[str, Path]] = []
             for h in heroes:
                 if h.head_url:
@@ -472,25 +517,62 @@ def sync_catalog(
                     tls.session = ws
                 return ws
 
-            def _run(job: Tuple[str, Path]) -> Tuple[str, Optional[str]]:
+            def _run(job: Tuple[str, Path]) -> Tuple[str, Optional[str], Path]:
                 url, dest = job
                 try:
-                    return (_download_one(_worker_session(), url, dest, skip_existing=skip_existing), None)
+                    return (_download_one(_worker_session(), url, dest, skip_existing=skip_existing), None, dest)
                 except Exception as exc:
-                    return ("failed", f"{dest.name}: {type(exc).__name__}: {exc}")
+                    return ("failed", f"{dest.name}: {type(exc).__name__}: {exc}", dest)
 
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                for outcome, err in pool.map(_run, jobs):
+                for outcome, err, dest in pool.map(_run, jobs):
                     icon_stats[outcome] += 1
-                    if err and len(sample_errors) < 5:
-                        sample_errors.append(err)
+                    if err:
+                        if dest.parent.name == "heroes_square":
+                            failed_sq_slugs[dest.stem] = err
+                        if len(sample_errors) < 5:
+                            sample_errors.append(err)
             if sample_errors:
                 icon_stats["sample_errors"] = sample_errors
+
+        missing_sq_details: List[Dict[str, object]] = []
+        present_sq = 0
+        for h in heroes:
+            if not h.squarehead_url:
+                missing_sq_details.append(
+                    {"hero_id": h.hero_id, "name": h.name, "reason": sq_errors.get(h.hero_id, "missing_url")}
+                )
+            elif download_icons:
+                sq_path = assets_root / "heroes_square" / f"{h.safe_name}.png"
+                if sq_path.exists() and sq_path.stat().st_size > 0:
+                    present_sq += 1
+                else:
+                    missing_sq_details.append(
+                        {
+                            "hero_id": h.hero_id,
+                            "name": h.name,
+                            "reason": failed_sq_slugs.get(h.safe_name, "download_failed"),
+                        }
+                    )
+            else:
+                present_sq += 1
+
+        missing_sq_names = [str(item["name"]) for item in missing_sq_details]
+        partial = bool(missing_sq_details or icon_stats["failed"] > 0)
 
         return {
             "catalog_file": str(out_file),
             "counts": catalog_payload["counts"],
             "icons": icon_stats,
+            "square_portraits": {
+                "total": len(heroes),
+                "with_url": sum(1 for h in heroes if h.squarehead_url),
+                "available": present_sq,
+                "missing_count": len(missing_sq_details),
+                "missing": missing_sq_names,
+                "missing_details": missing_sq_details,
+            },
+            "partial": partial,
         }
     finally:
         if own_session:
