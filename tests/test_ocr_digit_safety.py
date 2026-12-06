@@ -56,6 +56,12 @@ class TestClockAndGoldParsers:
     def test_clock_mixed_rejects(self, text):
         assert parse_game_clock(text) is None
 
+    @pytest.mark.parametrize("text", ["③1:20", "12:30 ③", "1:20 ③", "③ 12:30", "12:30 ٣"])
+    def test_clock_separate_non_ascii_digit_rejects(self, text):
+        # The circled/Arabic digit is apart from the clock, so _CLOCK_RE still matches the ASCII
+        # part; only the whole-reading non-ASCII guard stops it reading 80 s / 750 s (T-0173).
+        assert parse_game_clock(text) is None
+
     @pytest.mark.parametrize("text", BAD_TEXTS + ["1③", "١٢K", "１２K", "١٢,٣٤٥", "12,٣٤٥", "12,345③"])
     def test_gold_rejects(self, text):
         assert parse_gold_value(text) is None
@@ -138,6 +144,29 @@ class TestPostgameRowParser:
 
     @pytest.mark.parametrize("text", ["١٢٣٤٥", "１２３４５", "12345③"])
     def test_damage_rejects(self, text):
+        row = self._row(text, "hero_damage", 74.0)
+        assert row.hero_damage is None
+
+    @pytest.mark.parametrize("text", ["12,345 ③", "③ 12,345", "12345 ٣"])
+    def test_gold_separate_non_ascii_digit_rejects(self, text):
+        # Digit apart from the number: the gold regex still extracts 12345, so only the
+        # whole-reading non-ASCII guard keeps it NULL (T-0173 post-game gold guard).
+        row = self._row(text, "gold", 55.0)
+        assert row.gold is None
+
+    @pytest.mark.parametrize("text", ["12.5 ③", "③ 12.5"])
+    def test_mvp_score_separate_non_ascii_digit_rejects(self, text):
+        row = self._row(text, "mvp", 85.0)
+        assert row.mvp_score is None
+
+    @pytest.mark.parametrize("text", ["MVP ③", "MVP ٣"])
+    def test_mvp_flag_separate_non_ascii_digit_rejects(self, text):
+        # 'MVP ③' must not set the MVP flag: the token regex sees 'MVP', the guard sees ③ (T-0173).
+        row = self._row(text, "mvp", 85.0)
+        assert row.is_mvp is None
+
+    @pytest.mark.parametrize("text", ["12345 ③", "③ 12345"])
+    def test_damage_separate_non_ascii_digit_rejects(self, text):
         row = self._row(text, "hero_damage", 74.0)
         assert row.hero_damage is None
 

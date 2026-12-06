@@ -267,3 +267,29 @@ def test_kill_during_ign_source_migration_rolls_back_and_reopens_clean(tmp_path)
     assert reopened.execute("PRAGMA user_version").fetchone()[0] == 9
     assert reopened.execute("SELECT ign FROM vod_players").fetchone()[0] == "Px7"
     reopened.close()
+
+
+def test_lineup_parser_drops_hero_without_confidence():
+    """T-0174: parse_lineup_frame itself drops a matched hero whose confidence is None, so the
+    draft-merge path never picks up a hero with no reading confidence (not just save_lineup_to_db)."""
+
+    class _StubMatcher:
+        def __init__(self):
+            self.calls = 0
+
+        def match_team_splashes(self, crops, candidate_heroes=None, scales=(46, 58, 70, 82)):
+            self.calls += 1
+            if self.calls == 1:  # blue side: a portrait matched with no confidence
+                return [("Fanny", None)] + [(None, None)] * 4
+            return [(None, None)] * 5
+
+    frame = np.zeros((200, 400, 3), dtype=np.uint8)
+    lu = parse_lineup_frame(
+        frame,
+        _profile(),
+        HeroResolver(["Fanny"]),
+        matcher=_StubMatcher(),
+        vision_engine=_StubVision(_caps_mapping()),
+    )
+    assert lu.blue_picks[0].hero is None
+    assert lu.blue_picks[0].hero_confidence is None

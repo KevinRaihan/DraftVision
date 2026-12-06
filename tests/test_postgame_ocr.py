@@ -599,3 +599,77 @@ def test_t0170_match_postgame_ign_head_variant_strips_long_trailing_digit_token(
     assert _match_postgame_ign_to_known("BRUSKO 123456", candidates, used_slots=set()) == (1, "BRUSKO")
     # Control: the bare IGN matches without any trailing token.
     assert _match_postgame_ign_to_known("BRUSKO", candidates, used_slots=set()) == (1, "BRUSKO")
+
+
+def test_t0173_k_gold_reread_rejects_separate_non_ascii_digit():
+    """T-0173 K-gold re-read guard: a RapidOCR re-read with a non-ASCII digit apart from the number
+    stays NULL; without the guard the integer regex invents 12345. A clean ASCII re-read is kept."""
+    import numpy as np
+    from pathlib import Path
+    from draftvision.ocr.postgame import parse_postgame_frame
+    from draftvision.profiles import load_profile
+
+    repo = Path(__file__).resolve().parent.parent
+    prof = load_profile(repo / "profiles" / "m6_world.yaml")
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    class _FakeVision:
+        def read_boxes(self, crop, upscale=1.5):
+            return []
+
+        def read_crops_parallel(self, crops, max_workers=4, upscale=2.0):
+            return {
+                "blue_0": [
+                    OCRBox("SKYLAR", 0.98, (260, 100, 120, 24)),
+                    OCRBox("3/2/5", 0.99, (260, 55, 90, 24)),
+                    OCRBox("?.?X", 0.25, (430, 55, 80, 24)),
+                ],
+                "blue_1": [
+                    OCRBox("F1 IDOK", 0.92, (260, 100, 120, 24)),
+                    OCRBox("1/3/4", 0.99, (260, 55, 90, 24)),
+                    OCRBox("?.?X", 0.25, (430, 55, 80, 24)),
+                ],
+            }
+
+    class _FakeRapid:
+        def __init__(self):
+            self.calls = 0
+
+        def read_line(self, crop):
+            self.calls += 1
+            return {1: ("12345 ③", 0.9), 2: ("12345", 0.9)}[self.calls]
+
+    pg = parse_postgame_frame(frame, prof, vision_engine=_FakeVision(), rapid_engine=_FakeRapid())
+    b0, b1 = pg.rows[0], pg.rows[1]
+    assert b0.gold is None  # separate circled digit -> unreadable, never 12345
+    assert b1.gold == 12345  # clean ASCII integer re-read still recovered
+
+
+def test_t0174_postgame_keeps_draft_ign_source_when_name_already_read():
+    """T-0174 ign_source CASE: a name already read from the draft keeps source 'draft' when the
+    results screen re-reads it. Forcing 'postgame' would mislabel the draft reading."""
+    from draftvision.ocr.postgame import PostGamePlayerRow, PostGameResult, backfill_players_from_postgame
+
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m_src', 'm6_world')")
+    conn.execute(
+        "INSERT INTO vod_players (match_id, side, slot, ign, ign_source, ign_confidence) "
+        "VALUES ('m_src', 'blue', 0, 'Px7', 'draft', 0.5)"
+    )
+    conn.commit()
+    pg = PostGameResult(
+        rows=[
+            PostGamePlayerRow(
+                "blue", 0, ign="Px7", hero="Fanny", kills=1, deaths=2, assists=3, gold=5000,
+                confidence=0.95, field_confidences={"hero": 0.9, "ign": 0.9},
+            )
+        ],
+        blue_kills=1, red_kills=None, blue_gold=5000, red_gold=None,
+        winner_side=None, reconciled_with_hud=None,
+    )
+    backfill_players_from_postgame(conn, "m_src", pg)
+    row = conn.execute(
+        "SELECT ign, ign_source, ign_confidence FROM vod_players WHERE match_id='m_src' AND side='blue' AND slot=0"
+    ).fetchone()
+    assert tuple(row) == ("Px7", "draft", 0.5)
+    conn.close()
