@@ -502,3 +502,100 @@ def test_t0170_save_postgame_binds_unmatched_rows_to_blank_placeholders_without_
         (4, 1, 4, 2, 4900),
     ]
     conn.close()
+
+
+def test_t0170_k_gold_reread_rejects_values_outside_500_50000():
+    """T-0170 range guard: a RapidOCR K-gold re-read outside 500..50000 is not a plausible post-game
+    gold total and stays NULL; an in-range re-read is still stored. Removing the range check would
+    invent gold 400 ('0.4K') and 60000 ('60K')."""
+    import numpy as np
+    from pathlib import Path
+    from draftvision.ocr.postgame import parse_postgame_frame
+    from draftvision.profiles import load_profile
+
+    repo = Path(__file__).resolve().parent.parent
+    prof = load_profile(repo / "profiles" / "m6_world.yaml")
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    class _FakeVision:
+        def read_boxes(self, crop, upscale=1.5):
+            return []
+
+        def read_crops_parallel(self, crops, max_workers=4, upscale=2.0):
+            # Vision misreads every K-gold box (unreadable) so the RapidOCR re-read fires for each row.
+            return {
+                "blue_0": [
+                    OCRBox("SKYLAR", 0.98, (260, 100, 120, 24)),
+                    OCRBox("3/2/5", 0.99, (260, 55, 90, 24)),
+                    OCRBox("?.?X", 0.25, (430, 55, 80, 24)),
+                ],
+                "blue_1": [
+                    OCRBox("F1 IDOK", 0.92, (260, 100, 120, 24)),
+                    OCRBox("1/3/4", 0.99, (260, 55, 90, 24)),
+                    OCRBox("?.?X", 0.25, (430, 55, 80, 24)),
+                ],
+                "blue_2": [
+                    OCRBox("/ RINZ", 0.95, (260, 100, 120, 24)),
+                    OCRBox("1/3/5", 0.99, (260, 55, 90, 24)),
+                    OCRBox("?.?X", 0.25, (430, 55, 80, 24)),
+                ],
+            }
+
+    class _FakeRapid:
+        def __init__(self):
+            self.calls = 0
+
+        def read_line(self, crop):
+            self.calls += 1
+            return {1: ("0.4K", 0.9), 2: ("60K", 0.9), 3: ("4.3K", 0.9965)}[self.calls]
+
+    pg = parse_postgame_frame(frame, prof, vision_engine=_FakeVision(), rapid_engine=_FakeRapid())
+    b0, b1, b2 = pg.rows[0], pg.rows[1], pg.rows[2]
+    assert b0.gold is None  # 400 < 500 -> not stored
+    assert b1.gold is None  # 60000 > 50000 -> not stored
+    assert b2.gold == 4300  # in-range re-read still recovered
+
+
+def test_t0170_no_identity_side_keeps_postgame_rows_beyond_blank_placeholders():
+    """T-0170 identity guard: when no vod_players row on a side has any identity, post-game rows are
+    kept at their own slots even if blank placeholders cover fewer slots than the screen shows.
+    Removing the guard runs the binding machinery, which drops the rows with no free placeholder."""
+    from draftvision.ocr.postgame import PostGamePlayerRow, PostGameResult
+
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m170_noid', 'm6_world')")
+    # Only two blank placeholder slots exist on blue; none carries an ign/hero/hud identity.
+    for sl in (0, 1):
+        conn.execute("INSERT INTO vod_players (match_id, side, slot) VALUES ('m170_noid', 'blue', ?)", (sl,))
+    conn.commit()
+
+    pg = PostGameResult(
+        rows=[
+            PostGamePlayerRow("blue", i, ign=f"BLUE_{i}", kills=i, deaths=1, assists=2, gold=5000 + i * 100, confidence=0.95)
+            for i in range(5)
+        ],
+        blue_kills=10,
+        red_kills=None,
+        blue_gold=26000,
+        red_gold=None,
+        winner_side="red",
+        reconciled_with_hud=None,
+    )
+    save_postgame_to_db(conn, "m170_noid", pg)
+    rows = conn.execute(
+        "SELECT slot, kills, gold FROM vod_player_postgame WHERE match_id='m170_noid' AND side='blue' ORDER BY slot"
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [(i, i, 5000 + i * 100) for i in range(5)]
+    conn.close()
+
+
+def test_t0170_match_postgame_ign_head_variant_strips_long_trailing_digit_token():
+    """T-0170 head variant: a trailing digit token longer than the 1-3 digits _clean_card_label strips
+    is removed by the head variant so the IGN still matches. Removing the head variant leaves only
+    variants scoring < 0.72, so the row would stay unmatched."""
+    from draftvision.ocr.postgame import _match_postgame_ign_to_known
+
+    candidates = [(1, "BRUSKO")]
+    assert _match_postgame_ign_to_known("BRUSKO 123456", candidates, used_slots=set()) == (1, "BRUSKO")
+    # Control: the bare IGN matches without any trailing token.
+    assert _match_postgame_ign_to_known("BRUSKO", candidates, used_slots=set()) == (1, "BRUSKO")
