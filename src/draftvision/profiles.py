@@ -305,9 +305,14 @@ class ProfileMatchScore:
 
 
 def _parse_int_digits(text: Optional[str]) -> Optional[int]:
+    from draftvision.ocr.engines import has_non_ascii_digit
+
     if not text:
         return None
-    digits = re.sub(r"[^\d]", "", text.replace("O", "0").replace("o", "0").replace("I", "1").replace("l", "1"))
+    cleaned = text.replace("O", "0").replace("o", "0").replace("I", "1").replace("l", "1")
+    if has_non_ascii_digit(cleaned):
+        return None
+    digits = re.sub(r"[^0-9]", "", cleaned)
     if not digits or len(digits) > 3:
         return None
     return int(digits)

@@ -18,6 +18,7 @@ from draftvision.catalog.spells import (
     SPELLS_BY_NAME,
     back_project_cast_window,
 )
+from draftvision.ocr.engines import has_non_ascii_digit, is_ascii_digits
 from draftvision.profiles import LayoutProfile, ROI
 
 GAMEPLAY_SCENES = frozenset({"IN_GAME", "SCOREBOARD"})
@@ -223,7 +224,7 @@ def parse_countdown_text(text: Optional[str], *, max_cd_s: int = 120) -> Optiona
         return None
     cleaned = text.strip().translate(_DIGIT_CONFUSION_MAP)
     cleaned = re.sub(r"[\s.,'\"`\-_]+", "", cleaned)
-    if not cleaned or not cleaned.isdigit():
+    if not cleaned or not is_ascii_digits(cleaned):
         return None
     if len(cleaned) > 3:
         return None
@@ -263,13 +264,15 @@ def read_countdown_candidates(
         if not text or conf < min_confidence:
             continue
         cleaned = re.sub(r"[\s.,'\"`\-_]+", "", text.strip().translate(_DIGIT_CONFUSION_MAP))
+        if has_non_ascii_digit(cleaned):
+            continue
         values: List[int] = []
         full = False
-        if cleaned.isdigit() and len(cleaned) <= 3 and 1 <= int(cleaned) <= max_cd_s:
+        if is_ascii_digits(cleaned) and len(cleaned) <= 3 and 1 <= int(cleaned) <= max_cd_s:
             values.append(int(cleaned))
             full = True
         if not full:
-            for run in re.findall(r"\d+", cleaned):
+            for run in re.findall(r"[0-9]+", cleaned):
                 if len(run) <= 3 and 1 <= int(run) <= max_cd_s:
                     values.append(int(run))
                 for i in range(len(run)):

@@ -14,6 +14,8 @@ import numpy as np
 from draftvision.ocr.engines import (
     FixedFontDigitMatcher,
     RapidOCREngine,
+    has_non_ascii_digit,
+    is_ascii_digits,
     parse_game_clock,
     parse_gold_value,
 )
@@ -61,7 +63,9 @@ def parse_counter_int(text: Optional[str], *, min_val: int = 0, max_val: int = 9
     if not text:
         return None
     cleaned = text.replace("O", "0").replace("o", "0").replace("I", "1").replace("l", "1")
-    digits = re.sub(r"[^\d]", "", cleaned)
+    if has_non_ascii_digit(cleaned):
+        return None
+    digits = re.sub(r"[^0-9]", "", cleaned)
     if not digits or len(digits) > 3:
         return None
     val = int(digits)
@@ -230,22 +234,22 @@ class HUDReader:
                     cleaned = "7"
                 else:
                     return (None, 0.0)
-            elif up_clean.isdigit() and up_clean != cleaned and up_conf >= 0.65:
+            elif is_ascii_digits(up_clean) and up_clean != cleaned and up_conf >= 0.65:
                 return (None, 0.0)
 
         # If periodic Tier-2 recheck disagrees with a learned Tier-1 template, evict the wrong template (T-0124).
         if (
             needs_reverify
             and t1_before_reverify is not None
-            and cleaned.isdigit()
+            and is_ascii_digits(cleaned)
             and t2_conf >= self.min_confidence
             and t1_before_reverify != cleaned
         ):
             self.tier1.evict(roi_tag, set(t1_before_reverify) | set(cleaned))
-        elif cleaned.isdigit() and not self.tier1.verify(roi_tag, work_crop, cleaned):
+        elif is_ascii_digits(cleaned) and not self.tier1.verify(roi_tag, work_crop, cleaned):
             return (None, 0.0)
 
-        if cleaned.isdigit() and t2_conf >= 0.85 and not disagreed:
+        if is_ascii_digits(cleaned) and t2_conf >= 0.85 and not disagreed:
             self.tier1.learn(
                 roi_tag,
                 work_crop,

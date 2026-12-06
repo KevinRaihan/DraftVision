@@ -11,8 +11,20 @@ import cv2
 import numpy as np
 from PIL import Image
 
-_CLOCK_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:;.]\s*(\d{2})(?!\d)")
-_GOLD_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*([kK])?")
+_CLOCK_RE = re.compile(r"(?<![0-9])([0-9]{1,2})\s*[:;.]\s*([0-9]{2})(?![0-9])")
+_GOLD_RE = re.compile(r"([0-9]+(?:[.,][0-9]+)?)\s*([kK])?")
+
+
+def has_non_ascii_digit(text: str) -> bool:
+    """Digit-like Unicode outside ASCII 0-9: isdigit() accepts chars int() rejects (③),
+    int() silently converts others (١, １), and isnumeric() adds more (⑫, ½); any such
+    char makes the whole reading unreadable rather than partially convertible."""
+    return any(ch.isnumeric() and not ("0" <= ch <= "9") for ch in text)
+
+
+def is_ascii_digits(text: str) -> bool:
+    """True only for a non-empty run of ASCII 0-9; the sole digit form OCR may convert."""
+    return bool(text) and all("0" <= ch <= "9" for ch in text)
 
 
 @dataclass(frozen=True)
@@ -27,6 +39,8 @@ def parse_game_clock(text: Optional[str]) -> Optional[float]:
     if not text:
         return None
     cleaned = text.replace("O", "0").replace("o", "0").replace("I", "1").replace("l", "1")
+    if has_non_ascii_digit(cleaned):
+        return None
     match = _CLOCK_RE.search(cleaned)
     if not match:
         return None
@@ -42,8 +56,10 @@ def parse_gold_value(text: Optional[str]) -> Optional[int]:
     if not text:
         return None
     cleaned = text.strip().replace("O", "0").replace("o", "0")
+    if has_non_ascii_digit(cleaned):
+        return None
     if "," in cleaned and "k" not in cleaned.lower():
-        digits = re.sub(r"[^\d]", "", cleaned)
+        digits = re.sub(r"[^0-9]", "", cleaned)
         return int(digits) if digits else None
     match = _GOLD_RE.search(cleaned)
     if not match:
@@ -180,7 +196,7 @@ class FixedFontDigitMatcher:
         if not bank:
             return True
         cleaned = re.sub(r"\s+", "", text)
-        if not cleaned or not cleaned.isdigit():
+        if not cleaned or not is_ascii_digits(cleaned):
             return False
         binary = self._binarize(crop_bgr)
         glyphs = self._segment_glyphs(binary)
@@ -215,7 +231,7 @@ class FixedFontDigitMatcher:
         reads on a still HUD cannot poison the template bank (T-0124).
         """
         cleaned = re.sub(r"\s+", "", text)
-        if not cleaned or not cleaned.isdigit():
+        if not cleaned or not is_ascii_digits(cleaned):
             return False
         binary = self._binarize(crop_bgr)
         glyphs = self._segment_glyphs(binary)

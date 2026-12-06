@@ -13,15 +13,22 @@ import numpy as np
 
 from draftvision.hud_slots import ign_similarity
 from draftvision.ocr.draft import HeroResolver
-from draftvision.ocr.engines import AppleVisionEngine, OCRBox, RapidOCREngine, parse_gold_value
+from draftvision.ocr.engines import (
+    AppleVisionEngine,
+    OCRBox,
+    RapidOCREngine,
+    has_non_ascii_digit,
+    is_ascii_digits,
+    parse_gold_value,
+)
 from draftvision.profiles import LayoutProfile
 from draftvision.schema import draft_fingerprints
 
-_KDA_RE = re.compile(r"(\d{1,2})\s*/\s*(\d{1,2})\s*/\s*(\d{1,2})")
-_PCT_RE = re.compile(r"(\d{1,3})\s*%")
-_MVP_SCORE_RE = re.compile(r"\b(\d{1,2}\.\d)\b")
-_GOLD_K_RE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*[kK]\b")
-_INT_STAT_RE = re.compile(r"\b(\d{1,3}(?:,\d{3})+|\d{4,6})\b")
+_KDA_RE = re.compile(r"([0-9]{1,2})\s*/\s*([0-9]{1,2})\s*/\s*([0-9]{1,2})")
+_PCT_RE = re.compile(r"([0-9]{1,3})\s*%")
+_MVP_SCORE_RE = re.compile(r"\b([0-9]{1,2}\.[0-9])\b")
+_GOLD_K_RE = re.compile(r"\b([0-9]+(?:[.,][0-9]+)?)\s*[kK]\b")
+_INT_STAT_RE = re.compile(r"\b([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,6})\b")
 
 # Non-overlapping per-column x-bands within each team's half of the 5v5 stats table (T-0120).
 # Gold strictly ends before 0.68; MVP starts at 0.70; each damage column has its own band so an
@@ -186,6 +193,8 @@ def _parse_single_player_tokens(
         rx = _rel_x(b, half_origin, half_width, mirror=mirror)
         if not _in_band(rx, bands.get("kda")):
             continue
+        if has_non_ascii_digit(b.text):
+            continue
         kda_m = _KDA_RE.search(b.text)
         if kda_m:
             kills, deaths, assists = int(kda_m.group(1)), int(kda_m.group(2)), int(kda_m.group(3))
@@ -196,6 +205,8 @@ def _parse_single_player_tokens(
     for b in ordered:
         rx = _rel_x(b, half_origin, half_width, mirror=mirror)
         if not _in_band(rx, bands.get("kp")):
+            continue
+        if has_non_ascii_digit(b.text):
             continue
         pct_m = _PCT_RE.search(b.text)
         if pct_m:
@@ -211,6 +222,8 @@ def _parse_single_player_tokens(
     for idx_b, b in enumerate(ordered):
         rx = _rel_x(b, half_origin, half_width, mirror=mirror)
         txt = b.text.strip()
+        if has_non_ascii_digit(txt):
+            continue
         if "/" in txt or "%" in txt:
             continue
         if _in_band(rx, bands.get("gold")):
@@ -238,6 +251,8 @@ def _parse_single_player_tokens(
             continue
         rx = _rel_x(b, half_origin, half_width, mirror=mirror)
         txt = b.text.strip()
+        if has_non_ascii_digit(txt):
+            continue
         if re.search(r"\bMVP\b", txt, re.IGNORECASE) and _in_band(rx, bands.get("mvp")):
             is_mvp = 1
             field_confs["is_mvp"] = round(b.confidence, 4)
@@ -259,6 +274,8 @@ def _parse_single_player_tokens(
             continue
         rx = _rel_x(b, half_origin, half_width, mirror=mirror)
         txt = b.text.strip()
+        if has_non_ascii_digit(txt):
+            continue
         if "/" in txt or "%" in txt or _GOLD_K_RE.search(txt):
             continue
         im = _INT_STAT_RE.search(txt)
@@ -274,7 +291,7 @@ def _parse_single_player_tokens(
             elif turret_damage is None and _in_band(rx, bands.get("turret_damage")):
                 turret_damage = val
                 field_confs["turret_damage"] = conf
-        elif txt.isdigit() and gpm is None and _in_band(rx, bands.get("gpm")):
+        elif is_ascii_digits(txt) and gpm is None and _in_band(rx, bands.get("gpm")):
             val = int(txt)
             if 200 <= val <= 1500:
                 gpm = float(val)
@@ -545,12 +562,12 @@ def _parse_kda_box_geometrically(
         conf = 0.0
         if rapid is not None:
             r_txt, r_conf = rapid.read_line(padded)
-            if r_txt and r_txt.strip().isdigit():
+            if r_txt and is_ascii_digits(r_txt.strip()):
                 txt, conf = r_txt.strip(), float(r_conf)
         if txt is None:
             vboxes = vision.read_boxes(padded, upscale=1.0)
             joined = "".join(b.text.strip() for b in vboxes)
-            if joined.isdigit():
+            if is_ascii_digits(joined):
                 txt = joined
                 conf = min(float(b.confidence) for b in vboxes)
         if txt is None:
@@ -671,6 +688,8 @@ def parse_postgame_frame(
                         if not r_txt:
                             continue
                         r_txt_s = r_txt.strip()
+                        if has_non_ascii_digit(r_txt_s):
+                            continue
                         g_val: Optional[int] = None
                         if _GOLD_K_RE.search(r_txt_s):
                             g_cand = parse_gold_value(r_txt_s)
