@@ -10,8 +10,8 @@ from typing import Callable, Iterable, Optional, Sequence, Set, Tuple
 
 from draftvision.catalog.spells import CANONICAL_SPELL_NAMES
 
-SCHEMA_VERSION = "0.8.0"
-SCHEMA_USER_VERSION = 8
+SCHEMA_VERSION = "0.9.0"
+SCHEMA_USER_VERSION = 9
 
 
 class SchemaVersionError(RuntimeError):
@@ -159,6 +159,7 @@ CREATE TABLE IF NOT EXISTS vod_players (
     slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 4),
     hud_slot INTEGER CHECK (hud_slot BETWEEN 0 AND 4 OR hud_slot IS NULL),
     ign TEXT,
+    ign_source TEXT CHECK (ign_source IN ('draft', 'lineup', 'hud', 'postgame') OR ign_source IS NULL),
     draft_hero TEXT,
     draft_hero_confidence REAL CHECK (draft_hero_confidence BETWEEN 0.0 AND 1.0 OR draft_hero_confidence IS NULL),
     hero TEXT,
@@ -407,7 +408,7 @@ def _migrate_v7_to_v8(conn: sqlite3.Connection, existing_tables: Set[str], path:
     """Atomically upgrade a v7 (0.7.0) DraftVision database (or recover leftover `_v7_old` tables) to v8 (T-0146, T-0150).
 
     Uses manual transaction mode with explicit `BEGIN IMMEDIATE` so DDL (`ALTER`/`CREATE`/`DROP`),
-    row copies, `vod_matches.schema_version`, and `PRAGMA user_version = 8` commit or roll back as one unit.
+    row copies, `vod_matches.schema_version`, and the `PRAGMA user_version` bump commit or roll back as one unit.
     """
     prev_iso = conn.isolation_level
     conn.execute("PRAGMA foreign_keys = OFF")
@@ -450,6 +451,33 @@ def _migrate_v7_to_v8(conn: sqlite3.Connection, existing_tables: Set[str], path:
         raise SchemaVersionError(f"Foreign key check failed after v7->v8 migration: {fk_errors[:5]}")
 
 
+def _migrate_v8_to_v9(conn: sqlite3.Connection) -> None:
+    """Add `vod_players.ign_source` (T-0174) so name priority can rank draft/HUD/post-game reads above line-up reads."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(vod_players)")}
+    if "ign_source" in cols:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
+        return
+    prev_iso = conn.isolation_level
+    conn.isolation_level = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("ALTER TABLE vod_players ADD COLUMN ign_source TEXT CHECK (ign_source IN ('draft', 'lineup', 'hud', 'postgame') OR ign_source IS NULL)")
+        conn.execute(
+            "UPDATE vod_matches SET schema_version = ? WHERE schema_version = '0.8.0'",
+            (SCHEMA_VERSION,),
+        )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.isolation_level = prev_iso
+
+
 def open_db(path: Path | str) -> sqlite3.Connection:
     """Open an ADR-0007 DraftVision SQLite database and enforce schema version compatibility."""
     db_path = Path(path)
@@ -473,20 +501,23 @@ def open_db(path: Path | str) -> sqlite3.Connection:
     )
 
     if existing_tables and "vod_matches" in existing_tables and (
-        user_ver == 7 or (user_ver == SCHEMA_USER_VERSION and has_leftover_old)
+        user_ver == 7 or (user_ver in (8, SCHEMA_USER_VERSION) and has_leftover_old)
     ):
         try:
             _migrate_v7_to_v8(conn, existing_tables, path)
         except Exception:
             conn.close()
             raise
-    elif existing_tables and user_ver != SCHEMA_USER_VERSION:
+    elif existing_tables and user_ver not in (8, SCHEMA_USER_VERSION):
         conn.close()
         raise SchemaVersionError(
             f"Incompatible DraftVision database schema (user_version={user_ver}, "
             f"expected {SCHEMA_USER_VERSION} / {SCHEMA_VERSION}) at {path}. "
             "Recreate or migrate the database before opening."
         )
+
+    if existing_tables and "vod_players" in existing_tables:
+        _migrate_v8_to_v9(conn)
 
     conn.executescript(DDL)
     conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")

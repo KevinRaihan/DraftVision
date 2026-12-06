@@ -1046,10 +1046,14 @@ def backfill_players_from_postgame(
         ign_conf = row.field_confidences.get("ign", row.confidence) if canonical_ign is not None else None
         conn.execute(
             """
-            INSERT INTO vod_players (match_id, side, slot, ign, hero, hero_confidence, ign_confidence)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO vod_players (match_id, side, slot, ign, ign_source, hero, hero_confidence, ign_confidence)
+            VALUES (?, ?, ?, ?, 'postgame', ?, ?, ?)
             ON CONFLICT(match_id, side, slot) DO UPDATE SET
                 ign=COALESCE(vod_players.ign, excluded.ign),
+                ign_source=CASE
+                    WHEN vod_players.ign IS NULL AND excluded.ign IS NOT NULL THEN 'postgame'
+                    ELSE vod_players.ign_source
+                END,
                 ign_confidence=COALESCE(vod_players.ign_confidence, excluded.ign_confidence),
                 hero=COALESCE(excluded.hero, vod_players.hero),
                 hero_confidence=COALESCE(excluded.hero_confidence, vod_players.hero_confidence)

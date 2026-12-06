@@ -1151,13 +1151,46 @@ def parse_lineup_frame(
     ocr_map = vision.read_crops_parallel(crops, max_workers=4, upscale=2.0)
 
     def _clean_team(boxes: Sequence[OCRBox]) -> Tuple[Optional[str], Optional[float]]:
-        valid = [b for b in boxes if b.text.strip() and any(ch.isalpha() for ch in b.text)]
+        valid = [
+            b
+            for b in boxes
+            if b.text.strip() and any(ch.isalpha() for ch in b.text) and all(ord(ch) < 128 for ch in b.text)
+        ]
         if not valid:
             return (None, None)
         return (" ".join(b.text.strip() for b in valid), round(min(b.confidence for b in valid), 4))
 
     blue_team, blue_team_conf = _clean_team(ocr_map.get("blue_team_name", ()))
     red_team, red_team_conf = _clean_team(ocr_map.get("red_team_name", ()))
+
+    # The printed IGN band is one typeset block: ASCII glyphs, complete boxes (a box clipped by
+    # the card edge is a bleed from the neighbour, not a name), and one dominant letter case.
+    # Readings outside that typeset (Cyrillic hallucinations, '-Daxx' edge bleeds, title-case
+    # fabrications among capitals) are not the printed name and stay unreadable.
+    ign_boxes_by_card: Dict[Tuple[str, int], List[OCRBox]] = {}
+    for side in ("blue", "red"):
+        for idx in range(5):
+            crop = crops[f"{side}_ign_{idx}"]
+            cw = float(crop.shape[1])
+            ign_boxes_by_card[(side, idx)] = [
+                b
+                for b in ocr_map.get(f"{side}_ign_{idx}", ())
+                if b.text.strip()
+                and any(ch.isalpha() for ch in b.text)
+                and all(ord(ch) < 128 for ch in b.text)
+                and b.bbox[0] > 1.0
+                and b.bbox[0] + b.bbox[2] < cw - 1.0
+            ]
+
+    def _upper_case(text: str) -> bool:
+        return all(ch.isupper() for ch in text if ch.isalpha())
+
+    upper_n = sum(1 for bs in ign_boxes_by_card.values() for b in bs if _upper_case(b.text))
+    mixed_n = sum(1 for bs in ign_boxes_by_card.values() for b in bs if not _upper_case(b.text))
+    if upper_n != mixed_n:
+        keep_upper = upper_n > mixed_n
+        for key, bs in ign_boxes_by_card.items():
+            ign_boxes_by_card[key] = [b for b in bs if _upper_case(b.text) == keep_upper]
 
     picks_by_side: Dict[str, List[DraftSlot]] = {"blue": [], "red": []}
     for side, pool in (("blue", blue_draft_pool), ("red", red_draft_pool)):
@@ -1167,10 +1200,7 @@ def parse_lineup_frame(
             else [(None, None)] * 5
         )
         for idx in range(5):
-            ign_boxes = [
-                b for b in ocr_map.get(f"{side}_ign_{idx}", ())
-                if b.text.strip() and any(ch.isalpha() for ch in b.text)
-            ]
+            ign_boxes = ign_boxes_by_card[(side, idx)]
             ign = None
             ign_conf = None
             if ign_boxes:
@@ -1178,6 +1208,8 @@ def parse_lineup_frame(
                 ign = best_b.text.strip()
                 ign_conf = round(best_b.confidence, 4)
             hero, hero_conf = matched_heroes[idx]
+            if hero_conf is None:
+                hero = None
             picks_by_side[side].append(
                 DraftSlot(
                     side=side,
@@ -1287,31 +1319,31 @@ def save_draft_to_db(
         ),
     )
 
+    rank_new = (
+        "CASE excluded.ign_source WHEN 'lineup' THEN 1 WHEN 'draft' THEN 3 "
+        "WHEN 'hud' THEN 3 WHEN 'postgame' THEN 3 ELSE 2 END"
+    )
+    rank_old = rank_new.replace("excluded.", "vod_players.")
+    ign_wins = (
+        f"excluded.ign IS NOT NULL AND (vod_players.ign IS NULL OR {rank_new} > {rank_old} "
+        f"OR ({rank_new} = {rank_old} "
+        "AND COALESCE(excluded.ign_confidence, -1.0) >= COALESCE(vod_players.ign_confidence, -1.0)))"
+    )
     for slot in (*draft.blue_picks, *draft.red_picks):
         played_hero = slot.hero if heroes_are_final else None
         played_conf = slot.hero_confidence if heroes_are_final else None
+        ign_source = "lineup" if heroes_are_final else "draft"
         conn.execute(
-            """
+            f"""
             INSERT INTO vod_players (
-                match_id, side, slot, ign, draft_hero, draft_hero_confidence,
+                match_id, side, slot, ign, ign_source, draft_hero, draft_hero_confidence,
                 hero, hero_confidence, ign_confidence
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(match_id, side, slot) DO UPDATE SET
-                ign=CASE
-                    WHEN excluded.ign IS NOT NULL AND (
-                        vod_players.ign IS NULL
-                        OR COALESCE(excluded.ign_confidence, -1.0) >= COALESCE(vod_players.ign_confidence, -1.0)
-                    ) THEN excluded.ign
-                    ELSE vod_players.ign
-                END,
-                ign_confidence=CASE
-                    WHEN excluded.ign IS NOT NULL AND (
-                        vod_players.ign IS NULL
-                        OR COALESCE(excluded.ign_confidence, -1.0) >= COALESCE(vod_players.ign_confidence, -1.0)
-                    ) THEN excluded.ign_confidence
-                    ELSE vod_players.ign_confidence
-                END,
+                ign=CASE WHEN {ign_wins} THEN excluded.ign ELSE vod_players.ign END,
+                ign_source=CASE WHEN {ign_wins} THEN excluded.ign_source ELSE vod_players.ign_source END,
+                ign_confidence=CASE WHEN {ign_wins} THEN excluded.ign_confidence ELSE vod_players.ign_confidence END,
                 draft_hero=CASE
                     WHEN excluded.draft_hero IS NOT NULL AND (
                         vod_players.draft_hero IS NULL
@@ -1346,6 +1378,7 @@ def save_draft_to_db(
                 slot.side,
                 slot.slot,
                 slot.ign,
+                ign_source,
                 slot.hero,
                 slot.hero_confidence,
                 played_hero,
@@ -1537,7 +1570,7 @@ def save_lineup_to_db(
     for side, cards in (("blue", lineup.blue_picks), ("red", lineup.red_picks)):
         used_slots: set[int] = set()
         for card in cards:
-            if card.hero is None:
+            if card.hero is None or card.hero_confidence is None:
                 continue
             target_slot: Optional[int] = None
             if card.ign:
@@ -1563,7 +1596,7 @@ def save_lineup_to_db(
                 SET hero = ?, hero_confidence = ?
                 WHERE match_id = ? AND side = ? AND slot = ?
                 """,
-                (card.hero, card.hero_confidence or 0.75, match_id, side, target_slot),
+                (card.hero, card.hero_confidence, match_id, side, target_slot),
             )
             updated += cur.rowcount
 

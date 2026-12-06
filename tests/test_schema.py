@@ -235,7 +235,7 @@ def test_t0146_migrates_v7_db_from_03729fe_to_v8_preserving_rows(tmp_path):
     raw.close()
 
     conn = open_db(v7_db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_USER_VERSION == 8
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_USER_VERSION == 9
     assert conn.execute("SELECT schema_version FROM vod_matches WHERE match_id='m1'").fetchone()[0] == SCHEMA_VERSION
     assert conn.execute("SELECT dedup_key FROM vod_item_purchases WHERE match_id='m1'").fetchall()[0][0] == "keep:item"
     assert conn.execute("SELECT dedup_key FROM vod_events WHERE match_id='m1'").fetchall()[0][0] == "keep:kill"
@@ -278,7 +278,7 @@ def test_t0146_migrates_v7_db_from_03729fe_to_v8_preserving_rows(tmp_path):
             check=True,
         )
         migrated = open_db(db_03729fe)
-        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 9
         migrated.execute(
             "INSERT INTO vod_item_purchases (match_id, side, hud_slot, equip_id, item_name, action, source, vod_time_s, confidence, dedup_key) "
             "VALUES ('m0', 'blue', 0, 1, 'X', 'unknown', 'toast', 1.0, 0.9, 'k0')"
@@ -325,7 +325,7 @@ def test_t0150_migration_is_atomic_under_hard_kill_and_handles_leftover_old_tabl
         raw.close()
 
     # 1. Hard-kill via os._exit(9) at DDL/copy/drop/version steps -> SQLite rolls back every step atomically.
-    for trigger in ("INSERT INTO vod_events", "DROP TABLE _vod_events", "DROP TABLE _vod_item", "PRAGMA user_version = 8"):
+    for trigger in ("INSERT INTO vod_events", "DROP TABLE _vod_events", "DROP TABLE _vod_item", "PRAGMA user_version = 9"):
         db_path = tmp_path / f"kill_{trigger.replace(' ', '_')}.db"
         _make_v7(db_path)
         killer = (
@@ -352,7 +352,7 @@ def test_t0150_migration_is_atomic_under_hard_kill_and_handles_leftover_old_tabl
 
         # Next open completes upgrade cleanly to v8 with every row preserved!
         upgraded = open_db(db_path)
-        assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 9
         assert upgraded.execute("SELECT COUNT(*) FROM vod_events").fetchone()[0] == 25
         assert upgraded.execute("SELECT COUNT(*) FROM vod_item_purchases").fetchone()[0] == 10
         upgraded.close()
@@ -368,7 +368,7 @@ def test_t0150_migration_is_atomic_under_hard_kill_and_handles_leftover_old_tabl
     raw.close()
 
     recovered = open_db(damaged)
-    assert recovered.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert recovered.execute("PRAGMA user_version").fetchone()[0] == 9
     assert recovered.execute("SELECT COUNT(*) FROM vod_events").fetchone()[0] == 25
     assert recovered.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='_vod_events_v7_old'").fetchall() == []
     recovered.execute(
