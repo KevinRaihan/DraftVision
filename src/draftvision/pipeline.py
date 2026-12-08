@@ -65,6 +65,7 @@ from draftvision.ocr.postgame import (
     PostGameResult,
     count_postgame_core_values,
     parse_postgame_frame,
+    reconcile_player_igns,
     reconcile_postgame_with_hud,
     save_postgame_to_db,
 )
@@ -992,6 +993,8 @@ def analyze_match(
         conn = open_db(db_path)
         try:
             ensure_match_row(conn, match_id, source_url=vod, profile_name=profile.name)
+            agg_draft = None
+            lu_res = None
             if draft_results:
                 agg_draft = aggregate_draft_sequence(draft_results, resolver=resolver)
                 save_draft_to_db(
@@ -1056,8 +1059,17 @@ def analyze_match(
             if all_minimap_tracks:
                 save_minimap_tracks_to_db(conn, match_id, all_minimap_tracks)
             reconcile_turret_events_in_db(conn, match_id, all_turret_events)
+            pg_slots = None
             if postgame_result is not None:
-                save_postgame_to_db(conn, match_id, postgame_result)
+                pg_slots = save_postgame_to_db(conn, match_id, postgame_result)
+            reconcile_player_igns(
+                conn,
+                match_id,
+                draft=agg_draft,
+                lineup=lu_res,
+                postgame=postgame_result,
+                postgame_slots=pg_slots,
+            )
 
             # Backfill confirmed played heroes from vod_players onto spell/item/minimap rows that still have hero IS NULL.
             for tbl in ("vod_spell_events", "vod_item_purchases", "vod_minimap_tracks"):

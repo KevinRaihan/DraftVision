@@ -11,8 +11,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from draftvision.hud_slots import ign_similarity
-from draftvision.ocr.draft import HeroResolver
+from draftvision.hud_slots import _norm_ign, ign_similarity
+from draftvision.ocr.draft import DraftResult, HeroResolver
 from draftvision.ocr.engines import (
     AppleVisionEngine,
     OCRBox,
@@ -890,11 +890,15 @@ def save_postgame_to_db(
     result: PostGameResult,
     *,
     backfill_players: bool = True,
-) -> None:
-    """Persist non-empty post-game rows aligned to canonical `vod_players.slot` (T-0120/T-0165)."""
+) -> Optional[Dict[Tuple[str, int], Tuple[Optional[int], Optional[str]]]]:
+    """Persist non-empty post-game rows aligned to canonical `vod_players.slot` (T-0120/T-0165).
+
+    Returns the `(side, row.slot) -> (target_slot, canonical_ign)` mapping so callers can
+    attribute each results-screen reading to the canonical player slot (T-0186).
+    """
     non_empty_rows = [row for row in result.rows if _row_has_any_stats(row)]
     if not non_empty_rows:
-        return
+        return None
     if result.winner_side is not None:
         conn.execute(
             "UPDATE vod_matches SET winner_side = COALESCE(?, winner_side) WHERE match_id = ?",
@@ -957,6 +961,7 @@ def save_postgame_to_db(
     if backfill_players:
         backfill_players_from_postgame(conn, match_id, result, commit=False)
     conn.commit()
+    return slot_mapping
 
 
 def _match_postgame_ign_to_known(
@@ -1101,3 +1106,107 @@ def backfill_players_from_postgame(
     if commit:
         conn.commit()
     return updated
+
+
+def reconcile_player_igns(
+    conn: sqlite3.Connection,
+    match_id: str,
+    *,
+    draft: Optional[DraftResult] = None,
+    lineup: Optional[DraftResult] = None,
+    postgame: Optional[PostGameResult] = None,
+    postgame_slots: Optional[Dict[Tuple[str, int], Tuple[Optional[int], Optional[str]]]] = None,
+) -> int:
+    """Cross-check draft, line-up and results-screen IGN readings per canonical slot (T-0186).
+
+    A single reader can misread a name and, with few frames, store that minority spelling at the
+    engine's top score. Reconciliation only acts when two or more independent readers cover a slot.
+    The results screen binds every row and prints each name clearly, so when it has a reading its
+    spelling is authoritative and replaces a differing draft/line-up misread. With no results
+    reading, similar spellings cluster as agreement (keep the highest real score); disagreeing
+    readers store NULL, never a guess. Confidence is always a real OCR score of the kept spelling.
+    """
+    readings: Dict[Tuple[str, int], List[Tuple[str, str, float]]] = {}
+
+    def add(side: str, slot: Optional[int], source: str, ign: Optional[str], conf: Optional[float]) -> None:
+        if ign is None or slot is None:
+            return
+        readings.setdefault((side, int(slot)), []).append(
+            (source, ign, float(conf) if conf is not None else 0.0)
+        )
+
+    for source, res in (("draft", draft), ("lineup", lineup)):
+        if res is None:
+            continue
+        for s in list(res.blue_picks) + list(res.red_picks):
+            add(s.side, s.slot, source, s.ign, s.ign_confidence)
+    if postgame is not None and postgame_slots:
+        for row in postgame.rows:
+            if not row.ign:
+                continue
+            mapped = postgame_slots.get((row.side, row.slot))
+            if mapped is None:
+                continue
+            target_slot, _ = mapped
+            add(row.side, target_slot, "postgame", row.ign, row.field_confidences.get("ign", row.confidence))
+
+    if not readings:
+        return 0
+
+    source_rank = {"postgame": 3, "draft": 2, "lineup": 1}
+
+    def distinct_sources(cl: List[Tuple[str, str, float]]) -> set:
+        return {src for src, _, _ in cl}
+
+    def best_reading(items: List[Tuple[str, str, float]]) -> Tuple[str, str, float]:
+        return max(items, key=lambda it: (it[2], source_rank.get(it[0], 0)))
+
+    def cluster(items: List[Tuple[str, str, float]]) -> List[List[Tuple[str, str, float]]]:
+        clusters: List[List[Tuple[str, str, float]]] = []
+        for item in items:
+            for cl in clusters:
+                if any(ign_similarity(item[1], other[1]) >= 0.85 for other in cl):
+                    cl.append(item)
+                    break
+            else:
+                clusters.append([item])
+        return clusters
+
+    def keep(spelling: str, pool: List[Tuple[str, str, float]]) -> Tuple[str, float, str]:
+        same = [it for it in pool if _norm_ign(it[1]) == _norm_ign(spelling)]
+        best = best_reading(same)
+        return spelling, round(best[2], 4), best[0]
+
+    changed = 0
+    rows = conn.execute(
+        "SELECT side, slot, ign, ign_confidence, ign_source FROM vod_players WHERE match_id = ?",
+        (match_id,),
+    ).fetchall()
+    for side, slot, cur_ign, cur_conf, cur_src in rows:
+        rd = readings.get((side, int(slot)))
+        if not rd or len(distinct_sources(rd)) < 2:
+            continue
+        pg = [it for it in rd if it[0] == "postgame"]
+        if pg:
+            # Results-screen spelling is authoritative; confidence is the highest real reading of
+            # that same name (only the results row itself when the draft/line-up read differs).
+            spelling = best_reading(pg)[1]
+            chosen_ign, chosen_conf, chosen_src = keep(spelling, rd)
+        else:
+            clusters = cluster(rd)
+            if len(clusters) == 1:
+                chosen_ign, chosen_conf, chosen_src = keep(best_reading(clusters[0])[1], clusters[0])
+            else:
+                # No results reading and the draft/line-up readers disagree: store NULL, never a guess.
+                chosen_ign = chosen_conf = chosen_src = None
+        if chosen_ign == cur_ign and chosen_conf == cur_conf and chosen_src == cur_src:
+            continue
+        conn.execute(
+            "UPDATE vod_players SET ign = ?, ign_confidence = ?, ign_source = ? "
+            "WHERE match_id = ? AND side = ? AND slot = ?",
+            (chosen_ign, chosen_conf, chosen_src, match_id, side, slot),
+        )
+        changed += 1
+    if changed:
+        conn.commit()
+    return changed
