@@ -1,4 +1,4 @@
-"""Hardware-accelerated ffmpeg VideoToolbox raw frame streamer (zero temp JPEGs on disk)."""
+"""Deterministic ffmpeg raw frame streamer (zero temp JPEGs on disk)."""
 
 from __future__ import annotations
 
@@ -100,14 +100,16 @@ def build_ffmpeg_stream_cmd(
     duration_s: Optional[float] = None,
     width: int = 1920,
     height: int = 1080,
-    hwaccel: Optional[str] = "videotoolbox",
+    hwaccel: Optional[str] = None,
     pre_seek_s: Optional[float] = None,
 ) -> list[str]:
     """Build the ffmpeg command streaming raw bgr24 frames to stdout.
 
-    The scale keeps the source aspect ratio and pads to the analysis size, so
-    non-16:9 sources are letterboxed instead of stretched (T-0106). showinfo
-    puts each output frame's real PTS on stderr for timestamping.
+    Uses software decoding and single-threaded filtergraph by default so output
+    pixels are bit-exact across runs and independent of hardware-decoder load
+    (T-0204). The scale keeps the source aspect ratio and pads to the analysis
+    size, so non-16:9 sources are letterboxed instead of stretched (T-0106).
+    showinfo puts each output frame's real PTS on stderr for timestamping.
     """
     if fps <= 0:
         raise ValueError(f"fps must be positive, got {fps}")
@@ -134,22 +136,26 @@ def build_ffmpeg_stream_cmd(
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
         f"showinfo"
     )
-    cmd.extend(["-vf", vf, "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
+    cmd.extend(["-filter_threads", "1", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
     return cmd
 
 
 _PTS_RE = re.compile(r"pts_time:(-?[0-9]+(?:\.[0-9]+)?)")
+_STDERR_EOF = object()
 
 
-def _drain_stderr(proc: subprocess.Popen, pts_queue: "queue.Queue[float]", tail: deque) -> None:
+def _drain_stderr(proc: subprocess.Popen, pts_queue: "queue.Queue[object]", tail: deque) -> None:
     assert proc.stderr is not None
-    for line in proc.stderr:
-        text = line.decode("utf-8", "replace").rstrip()
-        tail.append(text)
-        if "Parsed_showinfo" in text:
-            m = _PTS_RE.search(text)
-            if m:
-                pts_queue.put(float(m.group(1)))
+    try:
+        for line in proc.stderr:
+            text = line.decode("utf-8", "replace").rstrip()
+            tail.append(text)
+            if "Parsed_showinfo" in text:
+                m = _PTS_RE.search(text)
+                if m:
+                    pts_queue.put(float(m.group(1)))
+    finally:
+        pts_queue.put(_STDERR_EOF)
 
 
 def stream_frames(
@@ -160,7 +166,7 @@ def stream_frames(
     duration_s: Optional[float] = None,
     width: int = 1920,
     height: int = 1080,
-    hwaccel: Optional[str] = "videotoolbox",
+    hwaccel: Optional[str] = None,
     max_frames: Optional[int] = None,
 ) -> Iterator[Frame]:
     """Stream raw BGR frames from a local video or YouTube URL via ffmpeg pipe."""
@@ -203,12 +209,13 @@ def stream_frames(
             bufsize=frame_bytes * 2,
         )
         assert proc.stdout is not None
-        pts_queue: "queue.Queue[float]" = queue.Queue()
+        pts_queue: "queue.Queue[object]" = queue.Queue()
         tail: deque = deque(maxlen=40)
         reader = threading.Thread(target=_drain_stderr, args=(proc, pts_queue, tail), daemon=True)
         reader.start()
         exhausted = False
         overshot = False
+        stderr_eof = False
         idx = 0
         try:
             while max_frames is None or idx < max_frames:
@@ -216,10 +223,16 @@ def stream_frames(
                 if raw is None:
                     exhausted = True
                     break
-                vod_time: Optional[float] = None
-                try:
-                    vod_time = pts_queue.get(timeout=5.0)
-                except queue.Empty:
+                # Wait for showinfo's real PTS (or stderr EOF) without a wall-clock timeout so CPU load
+                # never fabricates timestamps or desynchronizes subsequent frames (T-0204).
+                if not stderr_eof:
+                    pts_item = pts_queue.get()
+                    if pts_item is _STDERR_EOF:
+                        stderr_eof = True
+                        vod_time = start_s + idx / fps
+                    else:
+                        vod_time = float(pts_item)
+                else:
                     vod_time = start_s + idx / fps
                 if idx == 0 and effective_pre_seek > 0 and vod_time > start_s + overshoot_tol_s:
                     overshot = True

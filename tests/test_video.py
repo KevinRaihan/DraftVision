@@ -149,3 +149,223 @@ def test_t0161_pre_seek_before_start_and_long_gop_ts_recovery(tmp_path: Path):
             assert [f.vod_time_s for f in frames] == [start + k for k in range(5)], f"{path.name}@{start}"
             assert abs(_encoded_sec(frames[0].image_bgr) - start) < 0.8
             assert abs(_encoded_sec(frames[-1].image_bgr) - (start + 4.0)) < 0.8
+
+
+def test_t0204_stream_cmd_defaults_to_deterministic_software_decode():
+    """T-0204: default ffmpeg decode must avoid hardware-decoder pixel drift and pin filter_threads=1."""
+    cmd = build_ffmpeg_stream_cmd("clip.mp4", fps=1.0)
+    assert "-hwaccel" not in cmd
+    assert "-filter_threads" in cmd
+    assert cmd[cmd.index("-filter_threads") + 1] == "1"
+
+    # Opposite case: an explicit non-None hwaccel is still honored when requested.
+    explicit = build_ffmpeg_stream_cmd("clip.mp4", fps=1.0, hwaccel="vaapi")
+    assert "-hwaccel" in explicit
+    assert explicit[explicit.index("-hwaccel") + 1] == "vaapi"
+
+
+def test_t0204_stream_frames_pts_has_no_wall_clock_timeout(monkeypatch):
+    """T-0204: frame timestamps and window frame choice must wait for showinfo PTS, never a wall-clock timeout."""
+    import io
+    import queue
+    import threading
+    import time
+
+    import numpy as np
+    import draftvision.video as video_mod
+
+    w, h = 16, 16
+    frame_bytes = w * h * 3
+    raw_frames = [
+        np.full((h, w, 3), fill_value=v, dtype=np.uint8).tobytes()
+        for v in (10, 90, 180)
+    ]
+    pts_lines = [
+        b"[Parsed_showinfo_3 @ 0x1] n:0 pts:125 pts_time:1.250\n",
+        b"[Parsed_showinfo_3 @ 0x1] n:1 pts:575 pts_time:5.750\n",
+        b"[Parsed_showinfo_3 @ 0x1] n:2 pts:1050 pts_time:10.500\n",
+    ]
+
+    class _DelayedStderr:
+        def __init__(self, lines):
+            self._lines = list(lines)
+
+        def __iter__(self):
+            for ln in self._lines:
+                time.sleep(0.03)
+                yield ln
+
+        def close(self):
+            pass
+
+    seen_cmds: list = []
+
+    class _FakeProc:
+        def __init__(self, cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            self.stdout = io.BytesIO(b"".join(raw_frames))
+            self.stderr = _DelayedStderr(pts_lines)
+            self.returncode = 0
+
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    # If stream_frames passes any wall-clock timeout to pts_queue.get(), immediately fail it as
+    # queue.Empty (simulating heavy CPU load exceeding the timeout), which would fabricate
+    # vod_time = 2.0 for frame 0 and wrongly include a pre-start frame (pts_time=1.25 < start_s=2.0).
+    orig_get = queue.Queue.get
+
+    def _timeout_sensitive_get(self, block=True, timeout=None):
+        if timeout is not None:
+            raise queue.Empty()
+        return orig_get(self, block=block, timeout=None)
+
+    monkeypatch.setattr(video_mod.subprocess, "Popen", _FakeProc)
+    monkeypatch.setattr(queue.Queue, "get", _timeout_sensitive_get)
+
+    frames = list(stream_frames("fake.mp4", fps=1.0, start_s=2.0, duration_s=9.0, width=w, height=h))
+    assert seen_cmds and "-hwaccel" not in seen_cmds[0]
+    assert [f.vod_time_s for f in frames] == [5.75, 10.5]
+    assert [int(f.image_bgr[0, 0, 0]) for f in frames] == [90, 180]
+
+    # Opposite case: when stderr closes without showinfo lines, stream_frames unblocks cleanly via EOF sentinel.
+    class _EmptyStderrProc(_FakeProc):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.stderr = io.BytesIO(b"")
+
+    monkeypatch.setattr(video_mod.subprocess, "Popen", _EmptyStderrProc)
+    out: list = []
+    err: list = []
+
+    def _run():
+        try:
+            out.extend(stream_frames("fake.mp4", fps=2.0, start_s=0.0, width=w, height=h))
+        except Exception as exc:  # pragma: no cover - surfaced below
+            err.append(exc)
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    th.join(timeout=2.0)
+    assert not th.is_alive(), "stream_frames hung when stderr closed without showinfo lines"
+    assert not err
+    assert [f.vod_time_s for f in out] == [0.0, 0.5, 1.0]
+
+
+def test_t0204_stream_frames_is_bit_exact_across_runs(tmp_path: Path):
+    """T-0204: repeated decodes of the same video return identical PTS and bit-exact frame bytes."""
+    mp4 = tmp_path / "det.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+            "-i", "testsrc2=size=640x360:rate=30:d=3",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            str(mp4),
+        ],
+        check=True,
+    )
+    runs = [
+        [(f.index, f.vod_time_s, f.image_bgr.tobytes()) for f in stream_frames(str(mp4), fps=2.0, width=320, height=180)]
+        for _ in range(3)
+    ]
+    assert len(runs[0]) >= 5
+    assert runs[0] == runs[1] == runs[2]
+
+
+def test_t0204_analyze_match_rows_do_not_depend_on_wall_clock(tmp_path: Path, monkeypatch):
+    """T-0204: analyze_match frame choice and stored rows are identical regardless of wall-clock jumps."""
+    import json
+    import sqlite3
+    import numpy as np
+    from draftvision import pipeline
+    from draftvision.ocr.draft import DraftResult, DraftSlot
+    from draftvision.ocr.postgame import PostGamePlayerRow, PostGameResult
+    from draftvision.scene import SceneObservation
+    from draftvision.video import Frame
+
+    cat = tmp_path / "catalog.json"
+    cat.write_text(json.dumps({"heroes": []}))
+
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    frames = [
+        Frame(0, 0.0, blank),
+        Frame(1, 5.0, blank),
+        Frame(2, 10.0, blank),
+        Frame(3, 15.0, blank),
+        Frame(4, 20.0, blank),
+    ]
+
+    def _fake_observe(img, profile, clock_reader, *, frame_idx, vod_time_s, text_reader=None, replay_reader=None):
+        if frame_idx <= 1:
+            return SceneObservation(frame_idx=frame_idx, vod_time_s=vod_time_s, has_draft_ui=True)
+        if frame_idx == 2:
+            return SceneObservation(frame_idx=frame_idx, vod_time_s=vod_time_s, has_minimap=True, clock_s=60.0, clock_confidence=0.95)
+        return SceneObservation(frame_idx=frame_idx, vod_time_s=vod_time_s, has_postgame_ui=True)
+
+    draft_res = DraftResult(
+        blue_picks=[DraftSlot(side="blue", slot=0, ign="V1PER", ign_confidence=0.97, hero=None, hero_confidence=0.0)],
+        red_picks=[DraftSlot(side="red", slot=0, ign="Talen", ign_confidence=1.0, hero=None, hero_confidence=0.0)],
+        blue_bans=[], red_bans=[], blue_team="ALPH", red_team="BETA",
+        fp_picks=None, fp_full=None,
+    )
+    pg_res = PostGameResult(
+        rows=[
+            PostGamePlayerRow(side="blue", slot=0, ign="VIPER", kills=3, deaths=1, assists=4, gold=11000, confidence=1.0, field_confidences={"ign": 1.0}),
+            PostGamePlayerRow(side="red", slot=0, ign="TALEN", kills=1, deaths=3, assists=2, gold=9000, confidence=1.0, field_confidences={"ign": 1.0}),
+        ],
+        blue_kills=3, red_kills=1, blue_gold=11000, red_gold=9000,
+        winner_side="blue", reconciled_with_hud=None,
+    )
+
+    monkeypatch.setattr(pipeline, "stream_frames", lambda *a, **kw: iter(frames))
+    monkeypatch.setattr(pipeline, "observe_frame", _fake_observe)
+    monkeypatch.setattr(pipeline, "parse_draft_frame", lambda *a, **kw: draft_res)
+    monkeypatch.setattr(pipeline, "parse_postgame_frame", lambda *a, **kw: pg_res)
+
+    def _run_once(db_file: Path, clock_step: float):
+        tick = [100.0]
+
+        def _fake_perf():
+            tick[0] += clock_step
+            return tick[0]
+
+        monkeypatch.setattr(pipeline.time, "perf_counter", _fake_perf)
+        summary = pipeline.analyze_match(
+            "fake.mp4",
+            profile_path=str(Path(__file__).resolve().parents[1] / "profiles" / "m6_world.yaml"),
+            db_path=db_file,
+            match_id="m_det",
+            fps=0.2,
+            catalog_path=cat,
+            heroes_dir=tmp_path / "no_heroes",
+            enable_spells=False,
+            enable_items=False,
+            enable_minimap=False,
+            enable_draft=True,
+            enable_postgame=True,
+        )
+        assert summary.error is None
+        conn = sqlite3.connect(db_file)
+        snap = {
+            "players": conn.execute("SELECT side, slot, ign, ign_source, ign_confidence FROM vod_players ORDER BY side, slot").fetchall(),
+            "postgame": conn.execute("SELECT side, slot, kills, deaths, assists, gold, confidence FROM vod_player_postgame ORDER BY side, slot").fetchall(),
+            "hud": conn.execute("SELECT frame_idx, vod_time_s, scene, is_valid FROM vod_hud_frames ORDER BY frame_idx").fetchall(),
+        }
+        conn.close()
+        return snap
+
+    snap_fast = _run_once(tmp_path / "fast.db", clock_step=0.01)
+    snap_slow = _run_once(tmp_path / "slow.db", clock_step=120.0)
+    assert snap_fast == snap_slow
+    named = [r for r in snap_fast["players"] if r[2] is not None]
+    assert named == [("blue", 0, "V1PER", "draft", 0.97), ("red", 0, "Talen", "draft", 1.0)]
+    assert len(snap_fast["postgame"]) == 2
