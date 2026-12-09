@@ -794,7 +794,7 @@ class PlayerSpellTracker:
                                 tev.cooldown_source = cw.cooldown_source
                     self._tentative_events.clear()
         else:
-            # Darkened on-cooldown frames require strong confidence + margin and >= 2 votes (blocks K1NGKONG Arrival FP).
+            # Darkened on-cooldown frames require strong confidence + margin and >= 2 votes (blocks false Arrival matches).
             margin_ok = reading.spell_margin == 0.0 or reading.spell_margin >= 0.08
             if reading.spell_confidence >= 0.56 and margin_ok:
                 self._spell_votes[reading.spell_name] += 1

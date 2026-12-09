@@ -123,8 +123,6 @@ def _is_edge_role_noise_token(tok: str) -> bool:
     """Return True for short OCR artifacts produced by lane role icons or level badges next to a name."""
     if not tok:
         return True
-    if not any(ch.isalnum() for ch in tok):
-        return True
     if _EDGE_SINGLE_LETTER_RE.fullmatch(tok):
         return True
     if _EDGE_DIGIT_CODE_RE.fullmatch(tok):
@@ -139,8 +137,8 @@ def _clean_card_label(text: str) -> str:
     s = text.strip()
     s = re.sub(r"^[^A-Za-z0-9]+\s*", "", s)
     s = re.sub(r"\s*[^A-Za-z0-9]+$", "", s)
-    # Strip isolated leading/trailing role-badge or level artifacts (e.g. 'F1 IDOK', '1Z Kiboy', 'V. LMU', 'Alberttt e'),
-    # while never eating spaced single-letter spellings like 'S A N Z'.
+    # Strip isolated leading/trailing role-badge or level artifacts (e.g. 'F1 ZARO', '1Z Dorin', 'V. Morv', 'Corven e'),
+    # while never eating spaced single-letter spellings like 'Q A Z X'.
     for _ in range(3):
         toks = s.split()
         if len(toks) < 2:
@@ -1007,7 +1005,7 @@ def _match_postgame_ign_to_known(
     if not raw_ign:
         return (None, None)
     variants = [raw_ign.strip()]
-    # Leading/trailing symbol and role-icon artifacts (e.g. 'F1 IDOK', 'FZ1 BRUSKO', 'XORN 21', 'WARLORD "/').
+    # Leading/trailing symbol and role-icon artifacts (e.g. 'F1 ZARO', 'FZ1 MORVEN', 'KORN 21', 'DRAVENK "/').
     stripped_edges = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", raw_ign.strip()).strip()
     if stripped_edges and stripped_edges not in variants:
         variants.append(stripped_edges)
@@ -1240,7 +1238,7 @@ def reconcile_player_igns(
             add(s.side, s.slot, source, s.ign, s.ign_confidence)
     if postgame is not None and postgame_slots:
         for row in postgame.rows:
-            if not row.ign or not row.ign.strip():
+            if not row.ign:
                 continue
             mapped = postgame_slots.get((row.side, row.slot))
             if mapped is None:
@@ -1312,6 +1310,14 @@ def reconcile_player_igns(
         compact = 0 if (" " in ign) else 1
         return (conf, has_lower, mixed_scr, compact, source_rank.get(src, 0))
 
+    def _has_folded_digit(text: str) -> bool:
+        return "1" in text or "0" in text
+
+    def can_distinguish_lookalikes(it: Tuple[str, str, float]) -> bool:
+        """True when a reading comes from a screen that is not capitals-only (can tell case and 1/I/l, 0/O apart)."""
+        src, ign, _ = it
+        return any(ch.islower() for ch in ign) or screen_has_lower.get(src, False)
+
     def pick_from_cluster(cl: List[Tuple[str, str, float]]) -> Tuple[str, float, str]:
         clean_pool = [
             it for it in cl
@@ -1319,15 +1325,18 @@ def reconcile_player_igns(
         ]
         pool = clean_pool if clean_pool else cl
         best = max(pool, key=rank_key)
-        # Preserve a mixed-case spelling when the highest-confidence read came from an ALL-CAPS-only
-        # screen and spells the exact same letters differing only in case.
-        if not any(ch.islower() for ch in best[1]) and not screen_has_lower.get(best[0], False):
-            case_matches = [
-                it for it in pool
-                if any(ch.islower() for ch in it[1]) and it[1].lower() == best[1].lower()
-            ]
-            if case_matches:
-                best = max(case_matches, key=rank_key)
+        # When spellings agree only through folding (1/I/l, 0/O, case), take those characters from
+        # a reading that can distinguish them, whatever the capitals-only reading's confidence (T-0205).
+        folded_best = _fold_ign_lookalike(best[1])
+        folded_peers = [it for it in pool if _fold_ign_lookalike(it[1]) == folded_best]
+        if not can_distinguish_lookalikes(best):
+            distinguishable = [it for it in folded_peers if can_distinguish_lookalikes(it)]
+            if distinguishable:
+                best = max(distinguishable, key=rank_key)
+            else:
+                digit_peers = [it for it in folded_peers if _has_folded_digit(it[1])]
+                if digit_peers:
+                    best = max(digit_peers, key=rank_key)
         spelling = best[1]
         # Confidence always comes from a real reading of the kept exact spelling, never another spelling.
         same = [it for it in pool if it[1] == spelling]
@@ -1358,11 +1367,28 @@ def reconcile_player_igns(
             # Real disagreement without a strict multi-source majority: store NULL, never a guess.
             chosen_ign = chosen_conf = chosen_src = None
 
+        cur_is_caps_only = (
+            cur_ign is not None
+            and not any(ch.islower() for ch in cur_ign)
+            and (cur_src is None or not screen_has_lower.get(cur_src, False))
+        )
+        is_caps_refinement = (
+            chosen_ign is not None
+            and cur_is_caps_only
+            and _fold_ign_lookalike(chosen_ign) == _fold_ign_lookalike(cur_ign)
+            and (
+                any(ch.islower() for ch in chosen_ign)
+                or screen_has_lower.get(chosen_src or "", False)
+                or (not _has_folded_digit(cur_ign) and _has_folded_digit(chosen_ign))
+            )
+        )
         # Never replace a stored reading with a lower-confidence one (unless a strict multi-source majority
-        # overrode a lone misread, or a real disagreement cleared it to NULL).
+        # overrode a lone misread, a capitals-only reading is refined by a distinguishable screen, or a real
+        # disagreement cleared it to NULL).
         if (
             chosen_ign is not None
             and not is_majority_override
+            and not is_caps_refinement
             and cur_ign is not None
             and cur_conf is not None
             and chosen_conf < float(cur_conf)
