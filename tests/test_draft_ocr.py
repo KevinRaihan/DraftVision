@@ -51,11 +51,11 @@ def test_parse_card_ocr_boxes_separates_ign_and_hero_and_never_guesses_from_ign(
     boxes = [
         OCRBox("9.8%", 0.99, (10, 5, 40, 15)),
         OCRBox("PICK/BAN", 0.99, (10, 20, 60, 15)),
-        OCRBox("AeronnShikii", 0.96, (10, 60, 100, 18)),
+        OCRBox("Vexlor", 0.96, (10, 60, 100, 18)),
         OCRBox("Zhu Xin", 0.92, (15, 82, 80, 16)),
     ]
     ign, ign_c, hero, hero_c, kind = parse_card_ocr_boxes(boxes, r)
-    assert ign == "AeronnShikii" and ign_c == 0.96
+    assert ign == "Vexlor" and ign_c == 0.96
     assert hero == "Zhuxin" and hero_c == 0.92 and kind == "exact"
 
     # Fuzzy hero label is discounted and labelled.
@@ -95,8 +95,8 @@ def test_ban_collision_guard_and_idempotent_save_draft_to_db():
 
     conn = open_db(":memory:")
     draft = DraftResult(
-        blue_team="TLID",
-        red_team="FNOP",
+        blue_team="SOLA",
+        red_team="VEXA",
         blue_picks=blue_picks,
         red_picks=red_picks,
         blue_bans=["Alice", None, None, None, None],
@@ -137,7 +137,7 @@ def test_ban_collision_guard_and_idempotent_save_draft_to_db():
     )
     save_draft_to_db(conn, "m6_g5", empty_draft, vod_time_s=305.0, profile_name="m6_world")
     m = conn.execute("SELECT blue_team, red_team, fp_picks FROM vod_matches WHERE match_id='m6_g5'").fetchone()
-    assert m["blue_team"] == "TLID" and m["red_team"] == "FNOP" and m["fp_picks"] is not None and len(m["fp_picks"]) == 64
+    assert m["blue_team"] == "SOLA" and m["red_team"] == "VEXA" and m["fp_picks"] is not None and len(m["fp_picks"]) == 64
     p0 = conn.execute(
         "SELECT ign, draft_hero, hero FROM vod_players WHERE match_id='m6_g5' AND side='blue' AND slot=0"
     ).fetchone()
@@ -181,23 +181,23 @@ def test_save_draft_keeps_higher_confidence_nulls_cross_frame_conflicts_and_pers
     """T-0119: higher confidence wins, cross-frame pick/ban conflicts become NULL, team confidence stored."""
     conn = open_db(":memory:")
     d1 = DraftResult(
-        blue_team="TLID",
-        red_team="FNOP",
+        blue_team="SOLA",
+        red_team="VEXA",
         blue_team_confidence=0.96,
         red_team_confidence=0.94,
         blue_picks=[
-            DraftSlot("blue", 0, "Aeronn", "Fanny", 0.95, 0.98),
-            DraftSlot("blue", 1, "Widy", "Hylos", 0.95, 0.90),
-            DraftSlot("blue", 2, "Yez", None, 0.95, None),
-            DraftSlot("blue", 3, "Fav", None, 0.95, None),
-            DraftSlot("blue", 4, "Aran", None, 0.95, None),
+            DraftSlot("blue", 0, "Vexlor", "Fanny", 0.95, 0.98),
+            DraftSlot("blue", 1, "Wexin", "Hylos", 0.95, 0.90),
+            DraftSlot("blue", 2, "Solv", None, 0.95, None),
+            DraftSlot("blue", 3, "Kael", None, 0.95, None),
+            DraftSlot("blue", 4, "Dorin", None, 0.95, None),
         ],
         red_picks=[
-            DraftSlot("red", 0, "Kirk", "Gloo", 0.95, 0.92),
-            DraftSlot("red", 1, "King", None, 0.95, None),
-            DraftSlot("red", 2, "Frince", None, 0.95, None),
-            DraftSlot("red", 3, "Brusko", None, 0.95, None),
-            DraftSlot("red", 4, "Kelra", None, 0.95, None),
+            DraftSlot("red", 0, "Orin", "Gloo", 0.95, 0.92),
+            DraftSlot("red", 1, "Krun", None, 0.95, None),
+            DraftSlot("red", 2, "Bram", None, 0.95, None),
+            DraftSlot("red", 3, "Morven", None, 0.95, None),
+            DraftSlot("red", 4, "Talen", None, 0.95, None),
         ],
         blue_bans=["Chou", "Hayabusa", None, None, None],
         red_bans=["Alice", None, None, None, None],
@@ -212,7 +212,7 @@ def test_save_draft_keeps_higher_confidence_nulls_cross_frame_conflicts_and_pers
     # creates a cross-frame duplicate pick of Hylos in red:1, AND picks Chou (banned in frame 1) in red:2!
     d2 = DraftResult(
         blue_team="WRONG_BLUE",
-        red_team="FNOP_BETTER",
+        red_team="VEXA_BETTER",
         blue_team_confidence=0.50,
         red_team_confidence=0.99,
         blue_picks=[
@@ -242,16 +242,16 @@ def test_save_draft_keeps_higher_confidence_nulls_cross_frame_conflicts_and_pers
     m = conn.execute(
         "SELECT blue_team, blue_team_confidence, red_team, red_team_confidence FROM vod_matches WHERE match_id='m_conf'"
     ).fetchone()
-    assert (m["blue_team"], m["blue_team_confidence"]) == ("TLID", 0.96)
-    assert (m["red_team"], m["red_team_confidence"]) == ("FNOP_BETTER", 0.99)
+    assert (m["blue_team"], m["blue_team_confidence"]) == ("SOLA", 0.96)
+    assert (m["red_team"], m["red_team_confidence"]) == ("VEXA_BETTER", 0.99)
 
-    # Higher-confidence Fanny (0.98) and Aeronn (0.95) kept over Ling (0.60) / WrongIGN (0.50);
+    # Higher-confidence Fanny (0.98) and Vexlor (0.95) kept over Ling (0.60) / WrongIGN (0.50);
     # T-0133: draft card hero lives in draft_hero while played hero stays NULL until post-swap confirmation.
     p_b0 = conn.execute(
         "SELECT ign, draft_hero, draft_hero_confidence, hero FROM vod_players WHERE match_id='m_conf' AND side='blue' AND slot=0"
     ).fetchone()
     assert (p_b0["ign"], p_b0["draft_hero"], p_b0["draft_hero_confidence"], p_b0["hero"]) == (
-        "Aeronn",
+        "Vexlor",
         "Fanny",
         0.98,
         None,
@@ -283,46 +283,46 @@ def test_aggregate_votes_one_canonical_ign_spelling():
         return DraftSlot("blue", 1, ign, "Carmilla", conf, 0.9)
 
     frames = [
-        DraftResult("TLID", "FNOP", [DraftSlot("blue", 0, "AeronnShikii", "Granger", 0.9, 0.9), slot("Widy", 1.0),
+        DraftResult("SOLA", "VEXA", [DraftSlot("blue", 0, "Vexlor", "Granger", 0.9, 0.9), slot("Wexin", 1.0),
                                       DraftSlot("blue", 2, None, None, None, None), DraftSlot("blue", 3, None, None, None, None),
                                       DraftSlot("blue", 4, None, None, None, None)],
                     [DraftSlot("red", i, None, None, None, None) for i in range(5)],
                     [None] * 5, [None] * 5, None, None),
-        DraftResult("TLID", "FNOP", [DraftSlot("blue", 0, "AeronnShikii", "Granger", 0.9, 0.9), slot("Wickla", 0.5),
+        DraftResult("SOLA", "VEXA", [DraftSlot("blue", 0, "Vexlor", "Granger", 0.9, 0.9), slot("Wexkla", 0.5),
                                       DraftSlot("blue", 2, None, None, None, None), DraftSlot("blue", 3, None, None, None, None),
                                       DraftSlot("blue", 4, None, None, None, None)],
                     [DraftSlot("red", i, None, None, None, None) for i in range(5)],
                     [None] * 5, [None] * 5, None, None),
-        DraftResult("TLID", "FNOP", [DraftSlot("blue", 0, "AeronnShikii", "Granger", 0.9, 0.9), slot("usa", 1.0),
+        DraftResult("SOLA", "VEXA", [DraftSlot("blue", 0, "Vexlor", "Granger", 0.9, 0.9), slot("usa", 1.0),
                                       DraftSlot("blue", 2, None, None, None, None), DraftSlot("blue", 3, None, None, None, None),
                                       DraftSlot("blue", 4, None, None, None, None)],
                     [DraftSlot("red", i, None, None, None, None) for i in range(5)],
                     [None] * 5, [None] * 5, None, None),
     ]
     agg = aggregate_draft_sequence([(100.0 + i, d) for i, d in enumerate(frames)])
-    assert agg.blue_picks[1].ign == "Widy"
+    assert agg.blue_picks[1].ign == "Wexin"
 
     def slot2(ign, conf):
         return DraftSlot("blue", 1, ign, "Uranus", conf, 0.9)
 
     close_variants = [
-        DraftResult("ONIC", "AE", [slot2("Lutpiii", 0.5)], [DraftSlot("red", 0, None, None, None, None)],
+        DraftResult("NOVA", "KRUX", [slot2("Lorpvii", 0.5)], [DraftSlot("red", 0, None, None, None, None)],
                     [None] * 5, [None] * 5, None, None),
-        DraftResult("ONIC", "AE", [slot2("Lutpili", 1.0)], [DraftSlot("red", 0, None, None, None, None)],
+        DraftResult("NOVA", "KRUX", [slot2("Lorpvli", 1.0)], [DraftSlot("red", 0, None, None, None, None)],
                     [None] * 5, [None] * 5, None, None),
-        DraftResult("ONIC", "AE", [slot2("Lutpiii", 0.5)], [DraftSlot("red", 0, None, None, None, None)],
+        DraftResult("NOVA", "KRUX", [slot2("Lorpvii", 0.5)], [DraftSlot("red", 0, None, None, None, None)],
                     [None] * 5, [None] * 5, None, None),
     ]
     agg2 = aggregate_draft_sequence([(200.0 + i, d) for i, d in enumerate(close_variants)])
-    assert agg2.blue_picks[1].ign == "Lutpiii"
+    assert agg2.blue_picks[1].ign == "Lorpvii"
 
 
 def test_t0146_ign_voting_keeps_all_reads_and_most_frequent_spelling_wins():
     """Most frequent IGN spelling wins even when an earlier or higher-conf misread exists (T-0146)."""
     def _dr(ign: str, conf: float) -> DraftResult:
         return DraftResult(
-            "TLID",
-            "FNOP",
+            "SOLA",
+            "VEXA",
             [DraftSlot("blue", 0, ign, None, conf, None)] + [DraftSlot("blue", i, None, None, None, None) for i in range(1, 5)],
             [DraftSlot("red", i, None, None, None, None) for i in range(5)],
             [None] * 5,
@@ -332,12 +332,12 @@ def test_t0146_ign_voting_keeps_all_reads_and_most_frequent_spelling_wins():
         )
 
     cases = [
-        ([("SANFORDD", 0.55)] + [("SANFORD", 0.99)] * 9, "SANFORD", 0.99),
-        ([("SKYWEE", 0.50)] + [("SKYLEE", 0.99)] * 9, "SKYLEE", 0.99),
-        ([("K1NGKONGG", 0.60)] + [("K1NGKONG", 0.99)] * 9, "K1NGKONG", 0.99),
-        ([("Widy", 0.95)] * 50 + [("WidYla", 1.0)], "Widy", 0.95),
-        ([("Sanford", 0.95)] * 50 + [("Gragas", 1.0)], "Sanford", 0.95),
-        ([("Lutpili", 1.0)] + [("Lutpiii", 0.85)] * 2, "Lutpiii", 0.85),
+        ([("SOLVARKK", 0.55)] + [("SOLVARK", 0.99)] * 9, "SOLVARK", 0.99),
+        ([("SKYWER", 0.50)] + [("SKYVER", 0.99)] * 9, "SKYVER", 0.99),
+        ([("K1NGRUNN", 0.60)] + [("K1NGRUN", 0.99)] * 9, "K1NGRUN", 0.99),
+        ([("Wexin", 0.95)] * 50 + [("WexYla", 1.0)], "Wexin", 0.95),
+        ([("Solvark", 0.95)] * 50 + [("Gromek", 1.0)], "Solvark", 0.95),
+        ([("Lorpvli", 1.0)] + [("Lorpvii", 0.85)] * 2, "Lorpvii", 0.85),
     ]
     for reads, want_ign, want_conf in cases:
         agg = aggregate_draft_sequence([(float(i), _dr(ign, c)) for i, (ign, c) in enumerate(reads)])
@@ -491,11 +491,11 @@ def test_t0161_aggregate_team_vote_prefers_clean_read_over_repeated_noisy_reads(
 
     empty_b = [DraftSlot("blue", i, None, None, None, None, None) for i in range(5)]
     empty_r = [DraftSlot("red", i, None, None, None, None, None) for i in range(5)]
-    noisy1 = DraftResult("ONIC", "n03 AE", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.99)
-    noisy2 = DraftResult("ONIC", "n03 AE", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.98)
-    clean1 = DraftResult("ONIC", "AE", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.85)
+    noisy1 = DraftResult("NOVA", "n03 KRUX", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.99)
+    noisy2 = DraftResult("NOVA", "n03 KRUX", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.98)
+    clean1 = DraftResult("NOVA", "KRUX", empty_b, empty_r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.85)
     agg = aggregate_draft_sequence([(1.0, noisy1), (2.0, noisy2), (3.0, clean1)])
-    assert agg.red_team == "AE"
+    assert agg.red_team == "KRUX"
 
 
 def test_t0169_parse_draft_frame_skips_match_splash_on_bright_white_unpicked_card(tmp_path):
@@ -596,7 +596,7 @@ def test_t0169_aggregate_draft_few_frames_rejects_single_weak_portrait_misread_a
             else:
                 b.append(DraftSlot("blue", i, f"P{i}", None, 0.99, None, None))
         r = [DraftSlot("red", i, f"R{i}", None, 0.99, None, None) for i in range(5)]
-        return DraftResult("ONIC", "RRQ", b, r, [None] * 5, [None] * 5, None, None, None, 0.99, 0.99)
+        return DraftResult("NOVA", "ZARA", b, r, [None] * 5, [None] * 5, None, None, None, 0.99, 0.99)
 
     # Rule A: 5 draft frames (few frames), slot 3 is empty on 4 frames and has 1 weak portrait_ncc (0.80) -> stays NULL.
     seq_few = [

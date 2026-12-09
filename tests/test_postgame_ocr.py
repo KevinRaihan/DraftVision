@@ -13,7 +13,7 @@ def test_parse_postgame_lines_xband_binding_per_field_conf_and_ign_guard():
     width, height = 1000, 500
     boxes = [
         # Blue side (left half: x in 0..500)
-        OCRBox("AeronnShikii", 0.95, (20, 20, 90, 20)),
+        OCRBox("Vexlor", 0.95, (20, 20, 90, 20)),
         OCRBox("Zhuxin", 0.96, (125, 20, 60, 20)),
         OCRBox("2/2/6", 0.99, (220, 20, 50, 20)),
         OCRBox("10.2K", 0.97, (300, 20, 50, 20)),
@@ -30,36 +30,36 @@ def test_parse_postgame_lines_xband_binding_per_field_conf_and_ign_guard():
         OCRBox("3/1/7", 0.99, (220, 220, 50, 20)),
         OCRBox("45,200", 0.93, (350, 220, 45, 20)),
 
-        OCRBox("Faviannn", 0.95, (20, 320, 80, 20)),
+        OCRBox("Kaelen", 0.95, (20, 320, 80, 20)),
         OCRBox("6/3/2", 0.99, (220, 320, 50, 20)),
         OCRBox("11.0K", 0.97, (300, 320, 50, 20)),
 
-        OCRBox("Aran", 0.95, (20, 420, 60, 20)),
+        OCRBox("Dorin", 0.95, (20, 420, 60, 20)),
         OCRBox("2/4/7", 0.99, (220, 420, 50, 20)),
         OCRBox("8.4K", 0.97, (300, 420, 50, 20)),
 
         # Red side (right half: x in 500..1000)
         OCRBox("VICTORY", 0.99, (700, 2, 80, 14)),
-        OCRBox("Kelra", 0.98, (530, 20, 60, 20)),
+        OCRBox("Talen", 0.98, (530, 20, 60, 20)),
         OCRBox("5/2/7", 0.99, (640, 20, 50, 20)),
         OCRBox("13.1K", 0.97, (740, 20, 50, 20)),
         OCRBox("MVP", 0.99, (845, 20, 35, 20)),
         OCRBox("10.8", 0.98, (885, 20, 35, 20)),
         OCRBox("85%", 0.96, (930, 20, 40, 20)),
 
-        OCRBox("Brusko", 0.95, (530, 120, 60, 20)),
+        OCRBox("Morven", 0.95, (530, 120, 60, 20)),
         OCRBox("3/6/8", 0.99, (640, 120, 50, 20)),
         OCRBox("8.5K", 0.97, (740, 120, 50, 20)),
 
-        OCRBox("SuperFrince", 0.95, (530, 220, 90, 20)),
+        OCRBox("BramVex", 0.95, (530, 220, 90, 20)),
         OCRBox("1/3/9", 0.99, (640, 220, 50, 20)),
         OCRBox("9.0K", 0.97, (740, 220, 50, 20)),
 
-        OCRBox("K1NGKONG", 0.95, (530, 320, 90, 20)),
+        OCRBox("K1NGRUN", 0.95, (530, 320, 90, 20)),
         OCRBox("3/1/6", 0.99, (640, 320, 50, 20)),
         OCRBox("11.2K", 0.97, (740, 320, 50, 20)),
 
-        OCRBox("Kirk", 0.95, (530, 420, 60, 20)),
+        OCRBox("Orin", 0.95, (530, 420, 60, 20)),
         OCRBox("1/1/6", 0.99, (640, 420, 50, 20)),
         OCRBox("9.2K", 0.97, (740, 420, 50, 20)),
     ]
@@ -84,7 +84,7 @@ def test_parse_postgame_lines_xband_binding_per_field_conf_and_ign_guard():
     assert pg.rows[2].gold is None and pg.rows[2].hero_damage == 45200
 
     # Red slot 0: MVP + score parsed strictly inside MVP band
-    assert pg.rows[5].ign == "Kelra" and pg.rows[5].is_mvp == 1 and pg.rows[5].mvp_score == 10.8
+    assert pg.rows[5].ign == "Talen" and pg.rows[5].is_mvp == 1 and pg.rows[5].mvp_score == 10.8
 
     # Reconcile matching & mismatched HUD
     rec_ok = reconcile_postgame_with_hud(pg, hud_blue_kills=13, hud_red_kills=13, hud_red_gold=50500)
@@ -112,7 +112,7 @@ def test_t0120_empty_hero_damage_stays_null_without_shifting_damage_taken_and_po
     width, height = 1000, 500
     # Blue slot 0 has NO hero_damage (band 0.68..0.80 empty), HAS damage_taken=68,400 at rx=0.84, turret_damage=5,100 at rx=0.94!
     boxes = [
-        OCRBox("Kelra", 0.95, (20, 20, 60, 20)),
+        OCRBox("Talen", 0.95, (20, 20, 60, 20)),
         OCRBox("5/1/4", 0.99, (200, 20, 50, 20)),
         OCRBox("13.1K", 0.97, (275, 20, 45, 20)),   # rx = 0.595 (gold band 0.48..0.68)
         OCRBox("68,400", 0.94, (405, 20, 35, 20)),  # rx = 0.845 (damage_taken band 0.80..0.90)
@@ -127,19 +127,19 @@ def test_t0120_empty_hero_damage_stays_null_without_shifting_damage_taken_and_po
     assert r0.field_confidences["damage_taken"] == 0.94
     assert r0.field_confidences["turret_damage"] == 0.92
 
-    # Late-draft aggregate_draft_sequence overrides pre-swap hero (Kelra: Yve -> Irithel) on confident later frame!
+    # Late-draft aggregate_draft_sequence overrides pre-swap hero (Talen: Yve -> Irithel) on confident later frame!
     d_early = DraftResult(
-        blue_team="TLID",
-        red_team="FNOP",
+        blue_team="SOLA",
+        red_team="VEXA",
         blue_team_confidence=0.9,
         red_team_confidence=0.9,
         blue_picks=[DraftSlot("blue", i, f"B{i}", None, 0.9, None) for i in range(5)],
         red_picks=[
-            DraftSlot("red", 0, "Kirk", "Irithel", 0.95, 0.92),
-            DraftSlot("red", 1, "K1NGKONG", "Alpha", 0.95, 0.95),
-            DraftSlot("red", 2, "Super Frince", None, 0.95, None),
-            DraftSlot("red", 3, "Brusko", "Khaleed", 0.95, 0.95),
-            DraftSlot("red", 4, "Kelra", "Yve", 0.95, 0.95),
+            DraftSlot("red", 0, "Orin", "Irithel", 0.95, 0.92),
+            DraftSlot("red", 1, "K1NGRUN", "Alpha", 0.95, 0.95),
+            DraftSlot("red", 2, "Bram Vex", None, 0.95, None),
+            DraftSlot("red", 3, "Morven", "Khaleed", 0.95, 0.95),
+            DraftSlot("red", 4, "Talen", "Yve", 0.95, 0.95),
         ],
         blue_bans=[None] * 5,
         red_bans=[None] * 5,
@@ -147,17 +147,17 @@ def test_t0120_empty_hero_damage_stays_null_without_shifting_damage_taken_and_po
         fp_full=None,
     )
     d_late = DraftResult(
-        blue_team="TLID",
-        red_team="FNOP",
+        blue_team="SOLA",
+        red_team="VEXA",
         blue_team_confidence=0.9,
         red_team_confidence=0.9,
         blue_picks=[DraftSlot("blue", i, f"B{i}", None, 0.9, None) for i in range(5)],
         red_picks=[
-            DraftSlot("red", 0, "Kirk", "Edith", 0.95, 0.95),
-            DraftSlot("red", 1, "K1NGKONG", None, 0.95, None),
-            DraftSlot("red", 2, "Super Frince", "Yve", 0.95, 0.95),
-            DraftSlot("red", 3, "Brusko", None, 0.95, None),
-            DraftSlot("red", 4, "Kelra", "Irithel", 0.95, 0.96),
+            DraftSlot("red", 0, "Orin", "Edith", 0.95, 0.95),
+            DraftSlot("red", 1, "K1NGRUN", None, 0.95, None),
+            DraftSlot("red", 2, "Bram Vex", "Yve", 0.95, 0.95),
+            DraftSlot("red", 3, "Morven", None, 0.95, None),
+            DraftSlot("red", 4, "Talen", "Irithel", 0.95, 0.96),
         ],
         blue_bans=[None] * 5,
         red_bans=[None] * 5,
@@ -167,11 +167,11 @@ def test_t0120_empty_hero_damage_stays_null_without_shifting_damage_taken_and_po
     agg = aggregate_draft_sequence([(300.0, d_early), (315.0, d_late)])
     red_map = {s.ign: s.hero for s in agg.red_picks}
     assert red_map == {
-        "Kirk": "Edith",
-        "K1NGKONG": "Alpha",
-        "Super Frince": "Yve",
-        "Brusko": "Khaleed",
-        "Kelra": "Irithel",
+        "Orin": "Edith",
+        "K1NGRUN": "Alpha",
+        "Bram Vex": "Yve",
+        "Morven": "Khaleed",
+        "Talen": "Irithel",
     }
 
     # Post-game backfill updates pre-swap draft hero in SQLite by matching IGN!
@@ -181,8 +181,8 @@ def test_t0120_empty_hero_damage_stays_null_without_shifting_damage_taken_and_po
 
     pg_swap = PostGameResult(
         rows=[
-            PostGamePlayerRow("red", 0, ign="Kelra", hero="Irithel", kills=6, deaths=0, assists=4, gold=14000, confidence=0.95, field_confidences={"hero": 0.98, "ign": 0.99}),
-            PostGamePlayerRow("red", 2, ign="Super Frince", hero="Yve", kills=2, deaths=1, assists=9, gold=11000, confidence=0.95, field_confidences={"hero": 0.97, "ign": 0.99}),
+            PostGamePlayerRow("red", 0, ign="Talen", hero="Irithel", kills=6, deaths=0, assists=4, gold=14000, confidence=0.95, field_confidences={"hero": 0.98, "ign": 0.99}),
+            PostGamePlayerRow("red", 2, ign="Bram Vex", hero="Yve", kills=2, deaths=1, assists=9, gold=11000, confidence=0.95, field_confidences={"hero": 0.97, "ign": 0.99}),
         ],
         blue_kills=None,
         red_kills=None,
@@ -192,10 +192,10 @@ def test_t0120_empty_hero_damage_stays_null_without_shifting_damage_taken_and_po
         reconciled_with_hud=None,
     )
     save_postgame_to_db(conn, "m_swap", pg_swap)
-    kelra_hero = conn.execute(
-        "SELECT hero FROM vod_players WHERE match_id='m_swap' AND side='red' AND ign='Kelra'"
+    talen_hero = conn.execute(
+        "SELECT hero FROM vod_players WHERE match_id='m_swap' AND side='red' AND ign='Talen'"
     ).fetchone()[0]
-    assert kelra_hero == "Irithel"
+    assert talen_hero == "Irithel"
     conn.close()
 
 
@@ -260,13 +260,13 @@ def test_t0165_no_empty_rows_stored_and_hud_slot_alignment_prevents_player_swap(
     assert conn.execute("SELECT COUNT(*) FROM vod_player_postgame WHERE match_id='m165'").fetchone()[0] == 0
 
     # 2. Reversed Red side (draft slot 0..4 = hud_slot 4..0): rows 3 & 4 have unread IGNs ->
-    #    verified hud_slot order aligns row 3 -> Faviannn (slot 1) and row 4 -> Aran (slot 0), never swapping!
+    #    verified hud_slot order aligns row 3 -> Kaelen (slot 1) and row 4 -> Dorin (slot 0), never swapping!
     red_players = [
-        (0, 4, "Aran", "Hylos"),
-        (1, 3, "Faviannn", "Hayabusa"),
-        (2, 2, "yehezkiel", "Lylia"),
-        (3, 1, "Widy", "Chou"),
-        (4, 0, "AeronnShikii", "Granger"),
+        (0, 4, "Dorin", "Hylos"),
+        (1, 3, "Kaelen", "Hayabusa"),
+        (2, 2, "solvik", "Lylia"),
+        (3, 1, "Wexin", "Chou"),
+        (4, 0, "Vexlor", "Granger"),
     ]
     for sl, hsl, ign, hero in red_players:
         conn.execute(
@@ -277,9 +277,9 @@ def test_t0165_no_empty_rows_stored_and_hud_slot_alignment_prevents_player_swap(
 
     pg_rev = PostGameResult(
         rows=[
-            PostGamePlayerRow("red", 0, ign="AERONNSHIKII", kills=2, deaths=3, assists=3, gold=10200, confidence=0.95),
-            PostGamePlayerRow("red", 1, ign="WIDY", kills=0, deaths=4, assists=4, gold=5200, confidence=0.95),
-            PostGamePlayerRow("red", 2, ign="YEHEZKIEL", kills=1, deaths=2, assists=5, gold=6500, confidence=0.95),
+            PostGamePlayerRow("red", 0, ign="VEXLOR", kills=2, deaths=3, assists=3, gold=10200, confidence=0.95),
+            PostGamePlayerRow("red", 1, ign="WEXIN", kills=0, deaths=4, assists=4, gold=5200, confidence=0.95),
+            PostGamePlayerRow("red", 2, ign="SOLVIK", kills=1, deaths=2, assists=5, gold=6500, confidence=0.95),
             PostGamePlayerRow("red", 3, ign=None, kills=3, deaths=3, assists=3, gold=8300, confidence=0.95),
             PostGamePlayerRow("red", 4, ign=None, kills=1, deaths=4, assists=3, gold=5400, confidence=0.95),
         ],
@@ -301,11 +301,11 @@ def test_t0165_no_empty_rows_stored_and_hud_slot_alignment_prevents_player_swap(
         """
     ).fetchall()
     assert [tuple(r) for r in got] == [
-        ("Aran", 1, 4, 3, 5400),
-        ("Faviannn", 3, 3, 3, 8300),
-        ("yehezkiel", 1, 2, 5, 6500),
-        ("Widy", 0, 4, 4, 5200),
-        ("AeronnShikii", 2, 3, 3, 10200),
+        ("Dorin", 1, 4, 3, 5400),
+        ("Kaelen", 3, 3, 3, 8300),
+        ("solvik", 1, 2, 5, 6500),
+        ("Wexin", 0, 4, 4, 5200),
+        ("Vexlor", 2, 3, 3, 10200),
     ]
 
     # 3. Opposite case: without hud_slot and with 2 unread IGNs, ambiguous rows are NOT swapped onto random slots!
@@ -327,7 +327,7 @@ def test_t0165_no_empty_rows_stored_and_hud_slot_alignment_prevents_player_swap(
             """
         ).fetchall()
     }
-    assert amb_igns == {"AeronnShikii", "Widy", "yehezkiel"}
+    assert amb_igns == {"Vexlor", "Wexin", "solvik"}
     conn.close()
 
 
@@ -335,31 +335,31 @@ def test_t0170_clean_card_label_strips_leading_and_trailing_role_icon_noise():
     """T-0170 rule A: mirrored M6 cards have role icons on left (blue) and right (red) that OCR as symbols/codes."""
     from draftvision.ocr.postgame import _clean_card_label
 
-    assert _clean_card_label("FZ1 BRUSKO") == "BRUSKO"
-    assert _clean_card_label("F1 IDOK") == "IDOK"
-    assert _clean_card_label("/ SUPERFRINCE") == "SUPERFRINCE"
-    assert _clean_card_label("* K1NGKONG") == "K1NGKONG"
-    assert _clean_card_label("XORN 21") == "XORN"
-    assert _clean_card_label("YUMS FA") == "YUMS"
-    assert _clean_card_label('WARLORD "/') == "WARLORD"
-    assert _clean_card_label("SMOOTH -") == "SMOOTH"
+    assert _clean_card_label("FZ1 MORVEN") == "MORVEN"
+    assert _clean_card_label("F1 ZARO") == "ZARO"
+    assert _clean_card_label("/ BRAMVEX") == "BRAMVEX"
+    assert _clean_card_label("* K1NGRUN") == "K1NGRUN"
+    assert _clean_card_label("KORN 21") == "KORN"
+    assert _clean_card_label("ZYNX FA") == "ZYNX"
+    assert _clean_card_label('DRAVENK "/') == "DRAVENK"
+    assert _clean_card_label("VEXON -") == "VEXON"
     # Opposite case: normal multi-word IGN without role noise is preserved intact.
-    assert _clean_card_label("Super Frince") == "Super Frince"
+    assert _clean_card_label("Bram Vex") == "Bram Vex"
 
 
 def test_t0170_match_postgame_ign_handles_trailing_role_icon_tokens():
     """T-0170 rule B: red-side postgame IGNs with trailing role-icon tokens match canonical team IGNs."""
     from draftvision.ocr.postgame import _match_postgame_ign_to_known
 
-    candidates = [(0, "Nets"), (1, "Xorn"), (2, "Warlord"), (3, "Chibi"), (4, "Smooth")]
-    assert _match_postgame_ign_to_known("XORN 21", candidates, used_slots=set()) == (1, "Xorn")
-    assert _match_postgame_ign_to_known('WARLORD "/', candidates, used_slots=set()) == (2, "Warlord")
-    assert _match_postgame_ign_to_known("SMOOTH -", candidates, used_slots=set()) == (4, "Smooth")
+    candidates = [(0, "Nalo"), (1, "Korn"), (2, "Dravenk"), (3, "Taro"), (4, "Vexon")]
+    assert _match_postgame_ign_to_known("KORN 21", candidates, used_slots=set()) == (1, "Korn")
+    assert _match_postgame_ign_to_known('DRAVENK "/', candidates, used_slots=set()) == (2, "Dravenk")
+    assert _match_postgame_ign_to_known("VEXON -", candidates, used_slots=set()) == (4, "Vexon")
 
-    srg_cands = [(0, "kramM"), (1, "Sekys"), (2, "Stormie"), (3, "YumS"), (4, "Innocent")]
-    assert _match_postgame_ign_to_known("YUMS FA", srg_cands, used_slots=set()) == (3, "YumS")
+    red_cands = [(0, "kranM"), (1, "Selyx"), (2, "Stornex"), (3, "ZynX"), (4, "Volaris")]
+    assert _match_postgame_ign_to_known("ZYNX FA", red_cands, used_slots=set()) == (3, "ZynX")
     # Opposite case: unrelated OCR token stays unmatched (None, None).
-    assert _match_postgame_ign_to_known("UNKNOWN 21", srg_cands, used_slots=set()) == (None, None)
+    assert _match_postgame_ign_to_known("UNKNOWN 21", red_cands, used_slots=set()) == (None, None)
 
 
 def test_t0170_mirrored_cards_rapidocr_fallback_reads_misread_k_gold_without_inventing_digits():
@@ -381,17 +381,17 @@ def test_t0170_mirrored_cards_rapidocr_fallback_reads_misread_k_gold_without_inv
             # Each mirrored_cards row crop is ~922x175; gold band for m6_world is [0.42, 0.60] -> x ~ 450.
             return {
                 "blue_0": [
-                    OCRBox("SKYLAR", 0.98, (260, 100, 120, 24)),
+                    OCRBox("VELOR", 0.98, (260, 100, 120, 24)),
                     OCRBox("3/2/5", 0.99, (260, 55, 90, 24)),
                     OCRBox("7.8K", 0.95, (430, 55, 80, 24)),
                 ],
                 "blue_1": [
-                    OCRBox("F1 IDOK", 0.92, (260, 100, 120, 24)),
+                    OCRBox("F1 ZARO", 0.92, (260, 100, 120, 24)),
                     OCRBox("1/3/4", 0.99, (260, 55, 90, 24)),
                     OCRBox("4.\u0417\u041a", 0.30, (430, 55, 80, 24)),  # Cyrillic misread of '4.3K'
                 ],
                 "blue_2": [
-                    OCRBox("/ RINZ", 0.95, (260, 100, 120, 24)),
+                    OCRBox("/ RENO", 0.95, (260, 100, 120, 24)),
                     OCRBox("1/3/5", 0.99, (260, 55, 90, 24)),
                     OCRBox("?.?X", 0.25, (430, 55, 80, 24)),  # unreadable even by fallback
                 ],
@@ -414,11 +414,11 @@ def test_t0170_mirrored_cards_rapidocr_fallback_reads_misread_k_gold_without_inv
 
     b0, b1, b2 = pg.rows[0], pg.rows[1], pg.rows[2]
     assert b0.gold == 7800 and b0.gold % 100 == 0
-    assert b1.ign == "IDOK"
+    assert b1.ign == "ZARO"
     assert b1.gold == 4300 and b1.gold % 100 == 0
     assert b1.field_confidences["gold"] == 0.9965
     # Opposite case: dropped-K '7.8' from fallback must stay None (no invented digits).
-    assert b2.ign == "RINZ"
+    assert b2.ign == "RENO"
     assert b2.gold is None
 
 
@@ -464,9 +464,9 @@ def test_t0170_save_postgame_binds_unmatched_rows_to_blank_placeholders_without_
 
     conn = open_db(":memory:")
     conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m170_part', 'm6_world')")
-    # Slot 0 is identified ('SKYLAR'), slots 1..4 are blank placeholders from empty draft frames.
+    # Slot 0 is identified ('VELOR'), slots 1..4 are blank placeholders from empty draft frames.
     conn.execute(
-        "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence) VALUES ('m170_part', 'blue', 0, 'SKYLAR', 0.95)"
+        "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence) VALUES ('m170_part', 'blue', 0, 'VELOR', 0.95)"
     )
     for sl in range(1, 5):
         conn.execute(
@@ -477,11 +477,11 @@ def test_t0170_save_postgame_binds_unmatched_rows_to_blank_placeholders_without_
 
     pg = PostGameResult(
         rows=[
-            PostGamePlayerRow("blue", 0, ign="SKYLAR", kills=3, deaths=2, assists=5, gold=7700, confidence=0.95),
-            PostGamePlayerRow("blue", 1, ign="IDOK", kills=1, deaths=3, assists=4, gold=4300, confidence=0.95),
-            PostGamePlayerRow("blue", 2, ign="RINZ", kills=1, deaths=3, assists=5, gold=5200, confidence=0.95),
-            PostGamePlayerRow("blue", 3, ign="SUTSUJIN", kills=2, deaths=4, assists=1, gold=6700, confidence=0.95),
-            PostGamePlayerRow("blue", 4, ign="DYRENNN", kills=1, deaths=4, assists=2, gold=4900, confidence=0.95),
+            PostGamePlayerRow("blue", 0, ign="VELOR", kills=3, deaths=2, assists=5, gold=7700, confidence=0.95),
+            PostGamePlayerRow("blue", 1, ign="ZARO", kills=1, deaths=3, assists=4, gold=4300, confidence=0.95),
+            PostGamePlayerRow("blue", 2, ign="RENO", kills=1, deaths=3, assists=5, gold=5200, confidence=0.95),
+            PostGamePlayerRow("blue", 3, ign="SOVARIN", kills=2, deaths=4, assists=1, gold=6700, confidence=0.95),
+            PostGamePlayerRow("blue", 4, ign="DARENNN", kills=1, deaths=4, assists=2, gold=4900, confidence=0.95),
         ],
         blue_kills=8,
         red_kills=None,
@@ -525,17 +525,17 @@ def test_t0170_k_gold_reread_rejects_values_outside_500_50000():
             # Vision misreads every K-gold box (unreadable) so the RapidOCR re-read fires for each row.
             return {
                 "blue_0": [
-                    OCRBox("SKYLAR", 0.98, (260, 100, 120, 24)),
+                    OCRBox("VELOR", 0.98, (260, 100, 120, 24)),
                     OCRBox("3/2/5", 0.99, (260, 55, 90, 24)),
                     OCRBox("?.?X", 0.25, (430, 55, 80, 24)),
                 ],
                 "blue_1": [
-                    OCRBox("F1 IDOK", 0.92, (260, 100, 120, 24)),
+                    OCRBox("F1 ZARO", 0.92, (260, 100, 120, 24)),
                     OCRBox("1/3/4", 0.99, (260, 55, 90, 24)),
                     OCRBox("?.?X", 0.25, (430, 55, 80, 24)),
                 ],
                 "blue_2": [
-                    OCRBox("/ RINZ", 0.95, (260, 100, 120, 24)),
+                    OCRBox("/ RENO", 0.95, (260, 100, 120, 24)),
                     OCRBox("1/3/5", 0.99, (260, 55, 90, 24)),
                     OCRBox("?.?X", 0.25, (430, 55, 80, 24)),
                 ],
@@ -595,10 +595,10 @@ def test_t0170_match_postgame_ign_head_variant_strips_long_trailing_digit_token(
     variants scoring < 0.72, so the row would stay unmatched."""
     from draftvision.ocr.postgame import _match_postgame_ign_to_known
 
-    candidates = [(1, "BRUSKO")]
-    assert _match_postgame_ign_to_known("BRUSKO 123456", candidates, used_slots=set()) == (1, "BRUSKO")
+    candidates = [(1, "MORVEN")]
+    assert _match_postgame_ign_to_known("MORVEN 123456", candidates, used_slots=set()) == (1, "MORVEN")
     # Control: the bare IGN matches without any trailing token.
-    assert _match_postgame_ign_to_known("BRUSKO", candidates, used_slots=set()) == (1, "BRUSKO")
+    assert _match_postgame_ign_to_known("MORVEN", candidates, used_slots=set()) == (1, "MORVEN")
 
 
 def test_t0173_k_gold_reread_rejects_separate_non_ascii_digit():
@@ -620,12 +620,12 @@ def test_t0173_k_gold_reread_rejects_separate_non_ascii_digit():
         def read_crops_parallel(self, crops, max_workers=4, upscale=2.0):
             return {
                 "blue_0": [
-                    OCRBox("SKYLAR", 0.98, (260, 100, 120, 24)),
+                    OCRBox("VELOR", 0.98, (260, 100, 120, 24)),
                     OCRBox("3/2/5", 0.99, (260, 55, 90, 24)),
                     OCRBox("?.?X", 0.25, (430, 55, 80, 24)),
                 ],
                 "blue_1": [
-                    OCRBox("F1 IDOK", 0.92, (260, 100, 120, 24)),
+                    OCRBox("F1 ZARO", 0.92, (260, 100, 120, 24)),
                     OCRBox("1/3/4", 0.99, (260, 55, 90, 24)),
                     OCRBox("?.?X", 0.25, (430, 55, 80, 24)),
                 ],
@@ -654,13 +654,13 @@ def test_t0174_postgame_keeps_draft_ign_source_when_name_already_read():
     conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m_src', 'm6_world')")
     conn.execute(
         "INSERT INTO vod_players (match_id, side, slot, ign, ign_source, ign_confidence) "
-        "VALUES ('m_src', 'blue', 0, 'Px7', 'draft', 0.5)"
+        "VALUES ('m_src', 'blue', 0, 'Qx9', 'draft', 0.5)"
     )
     conn.commit()
     pg = PostGameResult(
         rows=[
             PostGamePlayerRow(
-                "blue", 0, ign="Px7", hero="Fanny", kills=1, deaths=2, assists=3, gold=5000,
+                "blue", 0, ign="Qx9", hero="Fanny", kills=1, deaths=2, assists=3, gold=5000,
                 confidence=0.95, field_confidences={"hero": 0.9, "ign": 0.9},
             )
         ],
@@ -671,5 +671,5 @@ def test_t0174_postgame_keeps_draft_ign_source_when_name_already_read():
     row = conn.execute(
         "SELECT ign, ign_source, ign_confidence FROM vod_players WHERE match_id='m_src' AND side='blue' AND slot=0"
     ).fetchone()
-    assert tuple(row) == ("Px7", "draft", 0.5)
+    assert tuple(row) == ("Qx9", "draft", 0.5)
     conn.close()

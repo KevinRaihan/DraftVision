@@ -228,21 +228,21 @@ def test_aggregate_draft_sequence_dedups_same_side_postswap_move() -> None:
         )
 
     early = DraftResult(
-        blue_team="TLID",
-        red_team="FNOP",
+        blue_team="SOLA",
+        red_team="VEXA",
         blue_picks=[
-            _slot("blue", 0, "AeronnShikii", None),
-            _slot("blue", 1, "Widy", None),
-            _slot("blue", 2, "yehezkiel", None),
-            _slot("blue", 3, "Faviannn", "Carmilla"),
-            _slot("blue", 4, "Aran", "Granger"),
+            _slot("blue", 0, "Vexlor", None),
+            _slot("blue", 1, "Wexin", None),
+            _slot("blue", 2, "solvik", None),
+            _slot("blue", 3, "Kaelen", "Carmilla"),
+            _slot("blue", 4, "Dorin", "Granger"),
         ],
         red_picks=[
-            _slot("red", 0, "Kirk", None),
-            _slot("red", 1, "K1NGKONG", None),
-            _slot("red", 2, "Super Frince", None),
-            _slot("red", 3, "Brusko", "Alpha"),
-            _slot("red", 4, "Kelra", "Yve"),
+            _slot("red", 0, "Orin", None),
+            _slot("red", 1, "K1NGRUN", None),
+            _slot("red", 2, "Bram Vex", None),
+            _slot("red", 3, "Morven", "Alpha"),
+            _slot("red", 4, "Talen", "Yve"),
         ],
         blue_bans=[None] * 5,
         red_bans=[None] * 5,
@@ -250,21 +250,21 @@ def test_aggregate_draft_sequence_dedups_same_side_postswap_move() -> None:
         fp_full=None,
     )
     late = DraftResult(
-        blue_team="TLID",
-        red_team="FNOP",
+        blue_team="SOLA",
+        red_team="VEXA",
         blue_picks=[
-            _slot("blue", 0, "AeronnShikii", "Granger"),
-            _slot("blue", 1, "Widy", None),
-            _slot("blue", 2, "yehezkiel", None),
-            _slot("blue", 3, "Faviannn", None),
-            _slot("blue", 4, "Aran", None),
+            _slot("blue", 0, "Vexlor", "Granger"),
+            _slot("blue", 1, "Wexin", None),
+            _slot("blue", 2, "solvik", None),
+            _slot("blue", 3, "Kaelen", None),
+            _slot("blue", 4, "Dorin", None),
         ],
         red_picks=[
-            _slot("red", 0, "Kirk", "Irithel"),
-            _slot("red", 1, "K1NGKONG", "Alpha"),
-            _slot("red", 2, "Super Frince", None),
-            _slot("red", 3, "Brusko", "Khaleed"),
-            _slot("red", 4, "Kelra", None),
+            _slot("red", 0, "Orin", "Irithel"),
+            _slot("red", 1, "K1NGRUN", "Alpha"),
+            _slot("red", 2, "Bram Vex", None),
+            _slot("red", 3, "Morven", "Khaleed"),
+            _slot("red", 4, "Talen", None),
         ],
         blue_bans=[None] * 5,
         red_bans=[None] * 5,
@@ -445,11 +445,11 @@ def test_t0169_auto_pre_profile_buffer_keeps_all_draft_frames_without_thinning(t
     def _fake_parse_draft(img, *_a, **_kw) -> DraftResult:
         t_approx = int(img[10, 10, 0]) // 2
         hero0 = "Kimmy" if t_approx >= 90 else "Baxia"
-        b_picks = [DraftSlot("blue", 0, "SANZ", hero0, 0.99, 1.0, "exact")] + [
+        b_picks = [DraftSlot("blue", 0, "QAZX", hero0, 0.99, 1.0, "exact")] + [
             DraftSlot("blue", i, None, None, None, None, None) for i in range(1, 5)
         ]
         r_picks = [DraftSlot("red", i, None, None, None, None, None) for i in range(5)]
-        return DraftResult("ONIC", "RRQ", b_picks, r_picks, [None] * 5, [None] * 5, None, None, None, 0.99, 0.99)
+        return DraftResult("NOVA", "ZARA", b_picks, r_picks, [None] * 5, [None] * 5, None, None, None, 0.99, 0.99)
 
     monkeypatch.setattr(pipeline, "parse_draft_frame", _fake_parse_draft)
 

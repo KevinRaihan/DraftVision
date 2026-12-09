@@ -41,13 +41,13 @@ def test_match_side_hud_cards_returns_null_when_uncertain_or_ambiguous():
     drafts = [
         DraftPlayerRef("red", 0, "AlphaOne", "Fanny"),
         DraftPlayerRef("red", 1, "AlphaTwo", "Ling"),
-        DraftPlayerRef("red", 2, "Brusko", "Chou"),
+        DraftPlayerRef("red", 2, "Morven", "Chou"),
     ]
     # Unreadable card 0, exact match on card 2, ambiguous "Alpha" on card 1 -> card 0 and 1 must be NULL!
     cands = {
         0: [("???", 0.3)],
         1: [("Alpha", 0.9)],
-        2: [("Brusko", 1.0)],
+        2: [("Morven", 1.0)],
         3: [],
         4: [],
     }

@@ -18,7 +18,7 @@ from draftvision.ocr.engines import OCRBox
 from draftvision.profiles import ROI, LayoutProfile
 from draftvision.schema import open_db
 
-CAPS = ["KELRA", "BRUSKO", "SUPERFRINCE", "K1NGKONG", "KIRK", "ARAN", "FAVIANNN", "YEHEZKIEL", "WIDY", "AERONNSHIKII"]
+CAPS = ["TALEN", "MORVEN", "BRAMVEX", "K1NGRUN", "ORIN", "DORIN", "KAELEN", "SOLVIK", "WEXIN", "VEXLOR"]
 
 
 def _profile() -> LayoutProfile:
@@ -50,8 +50,8 @@ def _caps_mapping():
     for i, name in enumerate(CAPS):
         side = "blue" if i < 5 else "red"
         m[f"{side}_ign_{i % 5}"] = [OCRBox(name, 1.0, (8.0, 2.0, 20.0, 8.0))]
-    m["blue_team_name"] = [OCRBox("FNOP", 1.0, (2.0, 2.0, 30.0, 8.0))]
-    m["red_team_name"] = [OCRBox("TLID", 1.0, (2.0, 2.0, 30.0, 8.0))]
+    m["blue_team_name"] = [OCRBox("VEXA", 1.0, (2.0, 2.0, 30.0, 8.0))]
+    m["red_team_name"] = [OCRBox("SOLA", 1.0, (2.0, 2.0, 30.0, 8.0))]
     return m
 
 
@@ -85,7 +85,7 @@ def _result(blue, red, blue_team=None, red_team=None):
 def test_lineup_non_ascii_script_name_is_unreadable():
     m = _caps_mapping()
     m["blue_ign_0"] = [OCRBox("ХРБУ", 0.3, (8.0, 2.0, 20.0, 8.0))]
-    m["blue_team_name"] = [OCRBox("RRỌ", 0.9, (2.0, 2.0, 30.0, 8.0))]
+    m["blue_team_name"] = [OCRBox("BRỌ", 0.9, (2.0, 2.0, 30.0, 8.0))]
     lu = _parse(m)
     assert lu.blue_picks[0].ign is None
     assert lu.blue_picks[0].ign_confidence is None
@@ -95,12 +95,12 @@ def test_lineup_non_ascii_script_name_is_unreadable():
 def test_lineup_name_box_clipped_by_card_edge_is_a_bleed_not_a_name():
     m = _caps_mapping()
     m["blue_ign_0"] = [
-        OCRBox("-DAXX", 0.9, (0.0, 2.0, 20.0, 8.0)),
-        OCRBox("DAXX", 0.9, (8.0, 2.0, 20.0, 8.0)),
+        OCRBox("-ZORV", 0.9, (0.0, 2.0, 20.0, 8.0)),
+        OCRBox("ZORV", 0.9, (8.0, 2.0, 20.0, 8.0)),
     ]
     lu = _parse(m)
-    assert lu.blue_picks[0].ign == "DAXX"
-    m["blue_ign_1"] = [OCRBox("DAXX-", 0.9, (16.0, 2.0, 20.0, 8.0))]
+    assert lu.blue_picks[0].ign == "ZORV"
+    m["blue_ign_1"] = [OCRBox("ZORV-", 0.9, (16.0, 2.0, 20.0, 8.0))]
     lu = _parse(m)
     assert lu.blue_picks[1].ign is None
 
@@ -108,11 +108,11 @@ def test_lineup_name_box_clipped_by_card_edge_is_a_bleed_not_a_name():
 def test_lineup_title_case_fabrication_among_capitals_is_unreadable():
     m = _caps_mapping()
     m["blue_ign_0"] = [
-        OCRBox("Parisa", 0.5, (8.0, 2.0, 20.0, 8.0)),
-        OCRBox("PX7", 1.0, (8.0, 2.0, 20.0, 8.0)),
+        OCRBox("Zelmar", 0.5, (8.0, 2.0, 20.0, 8.0)),
+        OCRBox("QX9", 1.0, (8.0, 2.0, 20.0, 8.0)),
     ]
     lu = _parse(m)
-    assert lu.blue_picks[0].ign == "PX7"
+    assert lu.blue_picks[0].ign == "QX9"
     assert lu.blue_picks[0].ign_confidence == 1.0
 
 
@@ -124,7 +124,7 @@ def test_lineup_uniform_title_case_print_is_kept():
 
 def test_lineup_confidence_comes_from_the_reading():
     m = _caps_mapping()
-    m["blue_ign_0"] = [OCRBox("KELRA", 0.5, (8.0, 2.0, 20.0, 8.0))]
+    m["blue_ign_0"] = [OCRBox("TALEN", 0.5, (8.0, 2.0, 20.0, 8.0))]
     lu = _parse(m)
     assert lu.blue_picks[0].ign_confidence == 0.5
 
@@ -141,12 +141,12 @@ def _db_with_players(tmp_path, ign, ign_conf):
 
 
 def test_lineup_hero_without_confidence_is_not_stored_with_a_fabricated_one(tmp_path):
-    conn = _db_with_players(tmp_path, "Px7", 0.9)
+    conn = _db_with_players(tmp_path, "Qx9", 0.9)
     save_lineup_to_db(
         conn,
         "m",
         _result(
-            [_slot("blue", 0, "Px7", 1.0, "Fanny", None)],
+            [_slot("blue", 0, "Qx9", 1.0, "Fanny", None)],
             [_slot("red", i) for i in range(5)],
         ),
         vod_time_s=20.0,
@@ -162,7 +162,7 @@ def test_draft_read_beats_an_earlier_lineup_name_regardless_of_confidence(tmp_pa
         conn,
         "m",
         _result(
-            [_slot("blue", 0, "Patinn", 1.0, "Fanny", 0.9)],
+            [_slot("blue", 0, "Zelmar", 1.0, "Fanny", 0.9)],
             [_slot("red", i) for i in range(5)],
         ),
         vod_time_s=20.0,
@@ -170,23 +170,23 @@ def test_draft_read_beats_an_earlier_lineup_name_regardless_of_confidence(tmp_pa
     save_draft_to_db(
         conn,
         "m",
-        _result([_slot("blue", 0, "Px7", 0.5)], [_slot("red", i) for i in range(5)]),
+        _result([_slot("blue", 0, "Qx9", 0.5)], [_slot("red", i) for i in range(5)]),
         vod_time_s=10.0,
     )
     row = conn.execute(
         "SELECT ign, ign_confidence, ign_source FROM vod_players WHERE side='blue' AND slot=0"
     ).fetchone()
-    assert tuple(row) == ("Px7", 0.5, "draft")
+    assert tuple(row) == ("Qx9", 0.5, "draft")
     conn.close()
 
 
 def test_lineup_save_never_overwrites_a_name_already_read(tmp_path):
-    conn = _db_with_players(tmp_path, "Px7", 0.5)
+    conn = _db_with_players(tmp_path, "Qx9", 0.5)
     save_lineup_to_db(
         conn,
         "m",
         _result(
-            [_slot("blue", 0, "Patinn", 1.0, "Fanny", 0.9)],
+            [_slot("blue", 0, "Zelmar", 1.0, "Fanny", 0.9)],
             [_slot("red", i) for i in range(5)],
         ),
         vod_time_s=20.0,
@@ -194,7 +194,7 @@ def test_lineup_save_never_overwrites_a_name_already_read(tmp_path):
     row = conn.execute(
         "SELECT ign, ign_confidence, ign_source FROM vod_players WHERE side='blue' AND slot=0"
     ).fetchone()
-    assert tuple(row) == ("Px7", 0.5, "draft")
+    assert tuple(row) == ("Qx9", 0.5, "draft")
     conn.close()
 
 
@@ -204,7 +204,7 @@ def test_lineup_only_window_stores_names_with_lineup_source(tmp_path):
         conn,
         "m",
         _result(
-            [_slot("blue", 0, "KELRA", 1.0, "Natan", 0.9)],
+            [_slot("blue", 0, "TALEN", 1.0, "Natan", 0.9)],
             [_slot("red", i) for i in range(5)],
         ),
         vod_time_s=20.0,
@@ -212,7 +212,7 @@ def test_lineup_only_window_stores_names_with_lineup_source(tmp_path):
     row = conn.execute(
         "SELECT ign, ign_source, hero, hero_confidence FROM vod_players WHERE side='blue' AND slot=0"
     ).fetchone()
-    assert tuple(row) == ("KELRA", "lineup", "Natan", 0.9)
+    assert tuple(row) == ("TALEN", "lineup", "Natan", 0.9)
     conn.close()
 
 
@@ -221,7 +221,7 @@ def test_v8_database_gains_ign_source_and_keeps_rows(tmp_path):
     conn = open_db(db)
     conn.execute("INSERT INTO vod_matches (match_id) VALUES ('m')")
     conn.execute(
-        "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence) VALUES ('m', 'blue', 0, 'Px7', 0.9)"
+        "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence) VALUES ('m', 'blue', 0, 'Qx9', 0.9)"
     )
     conn.commit()
     conn.execute("ALTER TABLE vod_players DROP COLUMN ign_source")
@@ -231,7 +231,7 @@ def test_v8_database_gains_ign_source_and_keeps_rows(tmp_path):
     reopened = open_db(db)
     assert reopened.execute("PRAGMA user_version").fetchone()[0] == 9
     row = reopened.execute("SELECT ign, ign_source FROM vod_players WHERE match_id='m'").fetchone()
-    assert tuple(row) == ("Px7", None)
+    assert tuple(row) == ("Qx9", None)
     reopened.close()
 
 
@@ -240,7 +240,7 @@ def test_kill_during_ign_source_migration_rolls_back_and_reopens_clean(tmp_path)
     conn = open_db(db)
     conn.execute("INSERT INTO vod_matches (match_id) VALUES ('m')")
     conn.execute(
-        "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence) VALUES ('m', 'blue', 0, 'Px7', 0.9)"
+        "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence) VALUES ('m', 'blue', 0, 'Qx9', 0.9)"
     )
     conn.commit()
     conn.execute("ALTER TABLE vod_players DROP COLUMN ign_source")
@@ -265,7 +265,7 @@ def test_kill_during_ign_source_migration_rolls_back_and_reopens_clean(tmp_path)
     raw.close()
     reopened = open_db(db)
     assert reopened.execute("PRAGMA user_version").fetchone()[0] == 9
-    assert reopened.execute("SELECT ign FROM vod_players").fetchone()[0] == "Px7"
+    assert reopened.execute("SELECT ign FROM vod_players").fetchone()[0] == "Qx9"
     reopened.close()
 
 
