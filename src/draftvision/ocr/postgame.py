@@ -115,10 +115,23 @@ def _in_band(rx: float, band: Optional[Tuple[float, float]]) -> bool:
     return band[0] <= rx <= band[1]
 
 
-_ROLE_EDGE_NOISE_RE = re.compile(
-    r"^(?:[•·€§¶Ạ→>=\-*/_\"'A-Z]\s+|(?:[A-Z]{1,2}\d+|\d{1,3})\s+)"
-    r"|(?:\s+(?:[€§¶→&'\"/*\-=_A-Z]|[A-Z]{1,2}\d+|\d{1,3}|FA|T/)|[\"/*\-=_]+)$"
-)
+_EDGE_SINGLE_LETTER_RE = re.compile(r"^[^A-Za-z0-9]*[A-Za-z][^A-Za-z0-9]*$")
+_EDGE_DIGIT_CODE_RE = re.compile(r"^(?:\d{1,3}|[A-Za-z]{1,2}\d+|\d+[A-Za-z]{1,2})$")
+
+
+def _is_edge_role_noise_token(tok: str) -> bool:
+    """Return True for short OCR artifacts produced by lane role icons or level badges next to a name."""
+    if not tok:
+        return True
+    if not any(ch.isalnum() for ch in tok):
+        return True
+    if _EDGE_SINGLE_LETTER_RE.fullmatch(tok):
+        return True
+    if _EDGE_DIGIT_CODE_RE.fullmatch(tok):
+        return True
+    if tok == "FA":
+        return True
+    return False
 
 
 def _clean_card_label(text: str) -> str:
@@ -126,12 +139,30 @@ def _clean_card_label(text: str) -> str:
     s = text.strip()
     s = re.sub(r"^[^A-Za-z0-9]+\s*", "", s)
     s = re.sub(r"\s*[^A-Za-z0-9]+$", "", s)
-    # Strip isolated leading/trailing role-badge or level artifacts (e.g. 'F1 IDOK', 'FZ1 BRUSKO', 'XORN 21', 'YUMS FA').
+    # Strip isolated leading/trailing role-badge or level artifacts (e.g. 'F1 IDOK', '1Z Kiboy', 'V. LMU', 'Alberttt e'),
+    # while never eating spaced single-letter spellings like 'S A N Z'.
     for _ in range(3):
-        nxt = _ROLE_EDGE_NOISE_RE.sub("", s).strip()
+        toks = s.split()
+        if len(toks) < 2:
+            break
+        changed = False
+        if (
+            _is_edge_role_noise_token(toks[0])
+            and len(re.sub(r"[^A-Za-z0-9]", "", toks[1])) >= 2
+        ):
+            toks = toks[1:]
+            changed = True
+        if (
+            len(toks) >= 2
+            and _is_edge_role_noise_token(toks[-1])
+            and len(re.sub(r"[^A-Za-z0-9]", "", toks[-2])) >= 2
+        ):
+            toks = toks[:-1]
+            changed = True
+        nxt = " ".join(toks).strip()
         nxt = re.sub(r"^[^A-Za-z0-9]+\s*", "", nxt)
         nxt = re.sub(r"\s*[^A-Za-z0-9]+$", "", nxt)
-        if not nxt or nxt == s:
+        if not changed or not nxt or nxt == s:
             break
         s = nxt
     return s
@@ -1108,6 +1139,68 @@ def backfill_players_from_postgame(
     return updated
 
 
+_LOOKALIKE_TRANS = str.maketrans({"1": "i", "l": "i", "0": "o"})
+
+
+def _fold_ign_lookalike(text: str) -> str:
+    """Fold case, spaces, punctuation, and 1/I/l, 0/O lookalikes for cross-screen agreement (T-0198)."""
+    norm = re.sub(r"[^a-z0-9]+", "", text.lower())
+    return norm.translate(_LOOKALIKE_TRANS)
+
+
+def _strip_single_edge_token(text: str) -> Tuple[str, ...]:
+    """Return candidate spellings obtained by stripping edge role-icon noise or one short (<=3 alnum) edge token."""
+    raw = text.strip()
+    cands: List[str] = []
+    cleaned = _clean_card_label(raw)
+    if cleaned and cleaned != raw:
+        cands.append(cleaned)
+    toks = raw.split()
+    if len(toks) >= 2:
+        lead_alnum = re.sub(r"[^A-Za-z0-9]", "", toks[0])
+        tail_alnum = re.sub(r"[^A-Za-z0-9]", "", toks[-1])
+        rest_after_lead = " ".join(toks[1:])
+        rest_before_tail = " ".join(toks[:-1])
+        if len(lead_alnum) <= 3 and len(re.sub(r"[^A-Za-z0-9]", "", rest_after_lead)) >= 2:
+            cands.append(rest_after_lead)
+        if len(tail_alnum) <= 3 and len(re.sub(r"[^A-Za-z0-9]", "", rest_before_tail)) >= 2:
+            cands.append(rest_before_tail)
+    return tuple(dict.fromkeys(cands))
+
+
+def _is_edge_expansion_of(noisy: str, clean: str) -> bool:
+    """Return True when `noisy` matches `clean` (folded) only after dropping a short leading/trailing edge token."""
+    f_clean = _fold_ign_lookalike(clean)
+    if len(f_clean) < 2:
+        return False
+    if _fold_ign_lookalike(noisy) == f_clean:
+        return False
+    return any(_fold_ign_lookalike(cand) == f_clean for cand in _strip_single_edge_token(noisy))
+
+
+def _is_single_edit(a: str, b: str) -> bool:
+    """Return True iff `a` and `b` have Levenshtein edit distance exactly 1."""
+    if a == b:
+        return False
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        return sum(1 for ca, cb in zip(a, b) if ca != cb) == 1
+    short, long_s = (a, b) if la < lb else (b, a)
+    i = j = diffs = 0
+    while i < len(short) and j < len(long_s):
+        if short[i] == long_s[j]:
+            i += 1
+            j += 1
+        else:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+    return True
+
+
 def reconcile_player_igns(
     conn: sqlite3.Connection,
     match_id: str,
@@ -1117,23 +1210,28 @@ def reconcile_player_igns(
     postgame: Optional[PostGameResult] = None,
     postgame_slots: Optional[Dict[Tuple[str, int], Tuple[Optional[int], Optional[str]]]] = None,
 ) -> int:
-    """Cross-check draft, line-up and results-screen IGN readings per canonical slot (T-0186).
+    """Cross-check draft, line-up and results-screen IGN readings per canonical slot (T-0198).
 
-    A single reader can misread a name and, with few frames, store that minority spelling at the
-    engine's top score. Reconciliation only acts when two or more independent readers cover a slot.
-    The results screen binds every row and prints each name clearly, so when it has a reading its
-    spelling is authoritative and replaces a differing draft/line-up misread. With no results
-    reading, similar spellings cluster as agreement (keep the highest real score); disagreeing
-    readers store NULL, never a guess. Confidence is always a real OCR score of the kept spelling.
+    Every screen counts as one reading (never an unconditional override):
+    - Readings with empty text or missing confidence are ignored (missing confidence stays missing).
+    - Results rows are bound via `postgame_slots` to their canonical player slot; unmapped rows are ignored.
+    - Reconciliation only acts when >=2 distinct sources cover a slot.
+    - Lookalikes (folding case, spaces, punctuation, 1/I/l, 0/O, and short edge extra tokens, plus a
+      low-confidence 1-char OCR typo on >=4-char names when confidence differs by >=0.25) cluster as agreement.
+    - Within an agreeing or strict-majority cluster, clean spellings beat edge-noisy ones and mixed-case
+      spellings are preserved at the highest real confidence; a stored reading is never replaced by a
+      lower-confidence reading except on a strict multi-source majority override.
+    - Real disagreements without a strict multi-source majority store NULL.
     """
     readings: Dict[Tuple[str, int], List[Tuple[str, str, float]]] = {}
 
     def add(side: str, slot: Optional[int], source: str, ign: Optional[str], conf: Optional[float]) -> None:
-        if ign is None or slot is None:
+        if ign is None or slot is None or conf is None:
             return
-        readings.setdefault((side, int(slot)), []).append(
-            (source, ign, float(conf) if conf is not None else 0.0)
-        )
+        cleaned = ign.strip()
+        if not cleaned:
+            return
+        readings.setdefault((side, int(slot)), []).append((source, cleaned, float(conf)))
 
     for source, res in (("draft", draft), ("lineup", lineup)):
         if res is None:
@@ -1142,40 +1240,99 @@ def reconcile_player_igns(
             add(s.side, s.slot, source, s.ign, s.ign_confidence)
     if postgame is not None and postgame_slots:
         for row in postgame.rows:
-            if not row.ign:
+            if not row.ign or not row.ign.strip():
                 continue
             mapped = postgame_slots.get((row.side, row.slot))
             if mapped is None:
                 continue
             target_slot, _ = mapped
-            add(row.side, target_slot, "postgame", row.ign, row.field_confidences.get("ign", row.confidence))
+            if target_slot is None:
+                continue
+            pg_conf = row.field_confidences.get("ign")
+            if pg_conf is None:
+                pg_conf = row.confidence
+            add(row.side, target_slot, "postgame", row.ign, pg_conf)
 
     if not readings:
         return 0
 
-    source_rank = {"postgame": 3, "draft": 2, "lineup": 1}
+    screen_has_lower: Dict[str, bool] = {}
+    for source, res in (("draft", draft), ("lineup", lineup)):
+        if res is not None:
+            screen_has_lower[source] = any(
+                any(ch.islower() for ch in (s.ign or ""))
+                for s in (*res.blue_picks, *res.red_picks)
+            )
+    if postgame is not None:
+        screen_has_lower["postgame"] = any(
+            any(ch.islower() for ch in (r.ign or ""))
+            for r in postgame.rows
+        )
+
+    source_rank = {"draft": 3, "postgame": 2, "lineup": 1}
 
     def distinct_sources(cl: List[Tuple[str, str, float]]) -> set:
         return {src for src, _, _ in cl}
 
-    def best_reading(items: List[Tuple[str, str, float]]) -> Tuple[str, str, float]:
-        return max(items, key=lambda it: (it[2], source_rank.get(it[0], 0)))
+    def readings_agree(a: Tuple[str, str, float], b: Tuple[str, str, float]) -> bool:
+        _, ign_a, conf_a = a
+        _, ign_b, conf_b = b
+        fa = _fold_ign_lookalike(ign_a)
+        fb = _fold_ign_lookalike(ign_b)
+        if not fa or not fb:
+            return False
+        if fa == fb:
+            return True
+        if _is_edge_expansion_of(ign_a, ign_b) or _is_edge_expansion_of(ign_b, ign_a):
+            return True
+        if min(len(fa), len(fb)) >= 4 and _is_single_edit(fa, fb) and abs(conf_a - conf_b) >= 0.25:
+            return True
+        return False
 
     def cluster(items: List[Tuple[str, str, float]]) -> List[List[Tuple[str, str, float]]]:
         clusters: List[List[Tuple[str, str, float]]] = []
         for item in items:
-            for cl in clusters:
-                if any(ign_similarity(item[1], other[1]) >= 0.85 for other in cl):
-                    cl.append(item)
-                    break
-            else:
+            matched_idxs = [
+                idx for idx, cl in enumerate(clusters)
+                if any(readings_agree(item, other) for other in cl)
+            ]
+            if not matched_idxs:
                 clusters.append([item])
+            else:
+                primary = clusters[matched_idxs[0]]
+                primary.append(item)
+                for extra_idx in reversed(matched_idxs[1:]):
+                    primary.extend(clusters.pop(extra_idx))
         return clusters
 
-    def keep(spelling: str, pool: List[Tuple[str, str, float]]) -> Tuple[str, float, str]:
-        same = [it for it in pool if _norm_ign(it[1]) == _norm_ign(spelling)]
-        best = best_reading(same)
-        return spelling, round(best[2], 4), best[0]
+    def rank_key(it: Tuple[str, str, float]) -> Tuple[float, int, int, int, int]:
+        src, ign, conf = it
+        has_lower = 1 if any(ch.islower() for ch in ign) else 0
+        mixed_scr = 1 if screen_has_lower.get(src, False) else 0
+        compact = 0 if (" " in ign) else 1
+        return (conf, has_lower, mixed_scr, compact, source_rank.get(src, 0))
+
+    def pick_from_cluster(cl: List[Tuple[str, str, float]]) -> Tuple[str, float, str]:
+        clean_pool = [
+            it for it in cl
+            if not any(_is_edge_expansion_of(it[1], other[1]) for other in cl if other is not it)
+        ]
+        pool = clean_pool if clean_pool else cl
+        best = max(pool, key=rank_key)
+        # Preserve a mixed-case spelling when the highest-confidence read came from an ALL-CAPS-only
+        # screen and spells the exact same letters differing only in case.
+        if not any(ch.islower() for ch in best[1]) and not screen_has_lower.get(best[0], False):
+            case_matches = [
+                it for it in pool
+                if any(ch.islower() for ch in it[1]) and it[1].lower() == best[1].lower()
+            ]
+            if case_matches:
+                best = max(case_matches, key=rank_key)
+        spelling = best[1]
+        # Confidence always comes from a real reading of the kept exact spelling, never another spelling.
+        same = [it for it in pool if it[1] == spelling]
+        top_same = max(same, key=lambda it: (it[2], source_rank.get(it[0], 0)))
+        return spelling, round(top_same[2], 4), top_same[0]
 
     changed = 0
     rows = conn.execute(
@@ -1186,19 +1343,32 @@ def reconcile_player_igns(
         rd = readings.get((side, int(slot)))
         if not rd or len(distinct_sources(rd)) < 2:
             continue
-        pg = [it for it in rd if it[0] == "postgame"]
-        if pg:
-            # Results-screen spelling is authoritative; confidence is the highest real reading of
-            # that same name (only the results row itself when the draft/line-up read differs).
-            spelling = best_reading(pg)[1]
-            chosen_ign, chosen_conf, chosen_src = keep(spelling, rd)
+        clusters = cluster(rd)
+        clusters.sort(
+            key=lambda cl: (len(distinct_sources(cl)), max(it[2] for it in cl)),
+            reverse=True,
+        )
+        is_majority_override = False
+        if len(clusters) == 1:
+            chosen_ign, chosen_conf, chosen_src = pick_from_cluster(clusters[0])
+        elif len(distinct_sources(clusters[0])) > len(distinct_sources(clusters[1])):
+            is_majority_override = True
+            chosen_ign, chosen_conf, chosen_src = pick_from_cluster(clusters[0])
         else:
-            clusters = cluster(rd)
-            if len(clusters) == 1:
-                chosen_ign, chosen_conf, chosen_src = keep(best_reading(clusters[0])[1], clusters[0])
-            else:
-                # No results reading and the draft/line-up readers disagree: store NULL, never a guess.
-                chosen_ign = chosen_conf = chosen_src = None
+            # Real disagreement without a strict multi-source majority: store NULL, never a guess.
+            chosen_ign = chosen_conf = chosen_src = None
+
+        # Never replace a stored reading with a lower-confidence one (unless a strict multi-source majority
+        # overrode a lone misread, or a real disagreement cleared it to NULL).
+        if (
+            chosen_ign is not None
+            and not is_majority_override
+            and cur_ign is not None
+            and cur_conf is not None
+            and chosen_conf < float(cur_conf)
+        ):
+            continue
+
         if chosen_ign == cur_ign and chosen_conf == cur_conf and chosen_src == cur_src:
             continue
         conn.execute(
