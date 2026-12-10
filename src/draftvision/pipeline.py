@@ -1059,6 +1059,7 @@ def analyze_match(
                         vision_engine=ve,
                         rapid_engine=rapid,
                         resolver=resolver,
+                        portrait_matcher=portrait_matcher,
                     ),
                 )
                 cand_filled = count_postgame_core_values(cand_pg)

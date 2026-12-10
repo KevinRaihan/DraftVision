@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 
 from draftvision.hud_slots import _norm_ign, ign_similarity
-from draftvision.ocr.draft import DraftResult, HeroResolver
+from draftvision.ocr.draft import DraftResult, HeroResolver, PortraitTemplateMatcher
 from draftvision.ocr.engines import (
     AppleVisionEngine,
     OCRBox,
@@ -616,6 +616,7 @@ def parse_postgame_frame(
     vision_engine: Optional[AppleVisionEngine] = None,
     rapid_engine: Optional[RapidOCREngine] = None,
     resolver: Optional[HeroResolver] = None,
+    portrait_matcher: Optional[PortraitTemplateMatcher] = None,
     hud_blue_kills: Optional[int] = None,
     hud_red_kills: Optional[int] = None,
     hud_blue_gold: Optional[int] = None,
@@ -740,6 +741,27 @@ def parse_postgame_frame(
                                 confidence=round(min(new_fc.values()), 4),
                             )
                             break
+                # Portrait-only results cards (e.g. M6) show a square hero portrait at the outer edge
+                # without printing hero name text; match the portrait when text OCR found no hero (T-0177).
+                if row.hero is None and portrait_matcher is not None:
+                    rh, rw = r_img.shape[:2]
+                    px1, px2 = (0, int(rw * 0.13)) if side == "blue" else (int(rw * 0.87), rw)
+                    pcrop = r_img[int(rh * 0.04) : int(rh * 0.72), px1:px2]
+                    p_scores = portrait_matcher.score_hud_portrait(pcrop, scales=(36, 46, 56, 64))
+                    if p_scores:
+                        ranked_p = sorted(p_scores.items(), key=lambda kv: kv[1], reverse=True)
+                        best_h, best_s = ranked_p[0]
+                        sec_s = ranked_p[1][1] if len(ranked_p) > 1 else 0.0
+                        if best_s >= 0.65 and (best_s - sec_s) >= 0.03:
+                            new_fc = dict(row.field_confidences)
+                            new_fc["hero"] = round(float(best_s), 4)
+                            row = replace(
+                                row,
+                                hero=best_h,
+                                hero_match_kind="portrait_ncc",
+                                field_confidences=new_fc,
+                                confidence=round(min(new_fc.values()), 4),
+                            )
                 rows.append(row)
 
         def _sum_complete(s_side: str, attr: str) -> Optional[int]:

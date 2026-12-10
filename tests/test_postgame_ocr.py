@@ -364,6 +364,7 @@ def test_t0170_match_postgame_ign_handles_trailing_role_icon_tokens():
 
 def test_t0170_mirrored_cards_rapidocr_fallback_reads_misread_k_gold_without_inventing_digits():
     """T-0170 rule C: when Vision misreads K-gold (e.g. Cyrillic '4.ЗК'), RapidOCR fallback recovers exact K precision."""
+    from pathlib import Path
     import numpy as np
     from pathlib import Path
     from draftvision.ocr.postgame import parse_postgame_frame
@@ -508,6 +509,7 @@ def test_t0170_k_gold_reread_rejects_values_outside_500_50000():
     """T-0170 range guard: a RapidOCR K-gold re-read outside 500..50000 is not a plausible post-game
     gold total and stays NULL; an in-range re-read is still stored. Removing the range check would
     invent gold 400 ('0.4K') and 60000 ('60K')."""
+    from pathlib import Path
     import numpy as np
     from pathlib import Path
     from draftvision.ocr.postgame import parse_postgame_frame
@@ -604,6 +606,7 @@ def test_t0170_match_postgame_ign_head_variant_strips_long_trailing_digit_token(
 def test_t0173_k_gold_reread_rejects_separate_non_ascii_digit():
     """T-0173 K-gold re-read guard: a RapidOCR re-read with a non-ASCII digit apart from the number
     stays NULL; without the guard the integer regex invents 12345. A clean ASCII re-read is kept."""
+    from pathlib import Path
     import numpy as np
     from pathlib import Path
     from draftvision.ocr.postgame import parse_postgame_frame
@@ -673,3 +676,51 @@ def test_t0174_postgame_keeps_draft_ign_source_when_name_already_read():
     ).fetchone()
     assert tuple(row) == ("Qx9", "draft", 0.5)
     conn.close()
+
+
+def test_t0177_postgame_portrait_matcher_fills_hero_when_text_absent_and_stays_null_on_low_score():
+    """Portrait-only mirrored_cards results screens resolve hero via portrait_matcher and leave weak matches NULL (T-0177)."""
+    from pathlib import Path
+    import numpy as np
+    from draftvision.ocr.engines import OCRBox
+    from draftvision.ocr.postgame import parse_postgame_frame
+    from draftvision.profiles import load_profile
+
+    prof = load_profile(Path(__file__).resolve().parents[1] / "profiles" / "m6_world.yaml")
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    class _FakeVision:
+        def read_boxes(self, crop, upscale=1.5):
+            return []
+
+        def read_crops_parallel(self, crops, max_workers=4, upscale=2.0):
+            return {
+                "blue_0": [
+                    OCRBox("VELOR", 0.98, (260, 100, 120, 24)),
+                    OCRBox("3/1/5", 0.99, (260, 55, 90, 24)),
+                    OCRBox("9.2K", 0.95, (430, 55, 80, 24)),
+                ],
+                "blue_1": [
+                    OCRBox("KESTREL", 0.97, (260, 100, 120, 24)),
+                    OCRBox("1/2/7", 0.98, (260, 55, 90, 24)),
+                    OCRBox("7.5K", 0.95, (430, 55, 80, 24)),
+                ],
+            }
+
+    class _FakeMatcher:
+        def __init__(self):
+            self.calls = 0
+
+        def score_hud_portrait(self, crop, scales=(36, 46, 56, 64)):
+            self.calls += 1
+            if self.calls == 1:
+                return {"Fanny": 0.88, "Ling": 0.62}  # clear winner >= 0.65 with margin >= 0.03
+            if self.calls == 2:
+                return {"Hylos": 0.61, "Tigreal": 0.59}  # below bar + ambiguous -> stays NULL
+            return {}
+
+    pg = parse_postgame_frame(frame, prof, vision_engine=_FakeVision(), portrait_matcher=_FakeMatcher())
+    assert pg.rows[0].hero == "Fanny"
+    assert pg.rows[0].hero_match_kind == "portrait_ncc"
+    assert pg.rows[0].field_confidences["hero"] == 0.88
+    assert pg.rows[1].hero is None

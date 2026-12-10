@@ -350,6 +350,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             img,
             profile,
             resolver=resolver,
+            portrait_matcher=(
+                PortraitTemplateMatcher(args.heroes_dir, resolver)
+                if (resolver is not None and getattr(args, "heroes_dir", None) and Path(args.heroes_dir).exists())
+                else None
+            ),
             hud_blue_kills=hb_k,
             hud_red_kills=hr_k,
             hud_blue_gold=hb_g,
