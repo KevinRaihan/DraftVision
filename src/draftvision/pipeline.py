@@ -623,10 +623,12 @@ def analyze_match(
         return vision_proxy
 
     tried_profiles: set[str] = set(_tried_profiles or ())
+    pre_selected_profile = False
     if _initial_profile is not None:
         profile: Optional[LayoutProfile] = _initial_profile
         registry: Optional[Dict[str, LayoutProfile]] = _auto_registry
         auto_mode = _auto_registry is not None
+        pre_selected_profile = True
     else:
         profile = load_profile(profile_path) if profile_path.lower() != "auto" else None
         registry = load_profile_registry(profiles_dir) if profile is None else None
@@ -645,6 +647,7 @@ def analyze_match(
             )
             if probed is not None:
                 profile = probed
+                pre_selected_profile = True
 
     resolver = HeroResolver.from_catalog(catalog_path) if Path(catalog_path).exists() else None
     portrait_matcher = (
@@ -1250,9 +1253,12 @@ def analyze_match(
                     break
 
         # In --profile auto mode, recover when a brief pre-overlay raw spectator segment
-        # locked the wrong layout and the real broadcast overlay dominates live play (T-0166).
+        # locked the wrong layout from 1 frame and the real broadcast overlay dominates live play (T-0166).
+        # Skip when profile was already multi-frame pre-selected: wiping mid-stream loses parsed draft
+        # frames (saved_pre_profile_buffer is empty), and T-0212 full-pass retry handles real mismatches cleanly.
         if (
             auto_mode
+            and not pre_selected_profile
             and registry is not None
             and profile is not None
             and is_live_minimap

@@ -523,3 +523,113 @@ def test_t0212_probe_profile_from_video_samples_multiple_live_frames(tmp_path, m
     assert captured_n == [8]
     # Non-existent file returns None cleanly without calling ffprobe.
     assert _probe_profile_from_video(str(tmp_path / "missing.mp4"), registry, rapid_engine=_DummyRapid()) is None
+
+
+def test_t0177_pre_probed_auto_mode_never_wipes_draft_on_pre_overlay_frames(tmp_path, monkeypatch):
+    """When multi-frame pre-probe picks the layout, 2 pre-overlay live frames must NOT wipe parsed draft rows (T-0177)."""
+    import sqlite3
+    import types
+    import numpy as np
+    from draftvision.ocr.draft import DraftResult, DraftSlot
+    from draftvision.ocr.hud import HUDFrameReading
+    from draftvision.pipeline import analyze_match
+    from draftvision.scene import SceneObservation
+
+    registry = load_profile_registry(REPO_ROOT / "profiles")
+
+    class _FakeRapid:
+        def read_line(self, crop):
+            return (None, 0.0)
+
+        def detect_and_read(self, crop):
+            return []
+
+    def fake_stream(vod, fps=1.0, start_s=0.0, duration_s=None):
+        # 0..1: draft frames; 2..3: pre-overlay minimap frames (no clock yet); 4..10: real live gameplay.
+        for i in range(11):
+            yield types.SimpleNamespace(
+                index=i,
+                vod_time_s=float(i * 5),
+                image_bgr=np.zeros((1080, 1920, 3), dtype=np.uint8),
+            )
+
+    def fake_observe(img, prof, read_clock, frame_idx=0, vod_time_s=0.0, text_reader=None):
+        if frame_idx < 2:
+            return SceneObservation(
+                frame_idx=frame_idx, vod_time_s=vod_time_s,
+                clock_s=None, clock_confidence=0.0,
+                has_minimap=False, has_replay_badge=False, has_draft_ui=True,
+                has_lineup_ui=False, has_postgame_ui=False, has_scoreboard=False, has_pause_ui=False,
+            )
+        if frame_idx < 4:
+            # Pre-overlay live minimap with unreadable clock -> dec.is_valid=False
+            return SceneObservation(
+                frame_idx=frame_idx, vod_time_s=vod_time_s,
+                clock_s=None, clock_confidence=0.0,
+                has_minimap=True, has_replay_badge=False, has_draft_ui=False,
+                has_lineup_ui=False, has_postgame_ui=False, has_scoreboard=False, has_pause_ui=False,
+            )
+        return SceneObservation(
+            frame_idx=frame_idx, vod_time_s=vod_time_s,
+            clock_s=100.0 + vod_time_s, clock_confidence=0.95,
+            has_minimap=True, has_replay_badge=False, has_draft_ui=False,
+            has_lineup_ui=False, has_postgame_ui=False, has_scoreboard=False, has_pause_ui=False,
+        )
+
+    def fake_parse_draft(img, prof, resolver, **kw):
+        b_picks = [DraftSlot("blue", i, f"Blu{i}", "Fanny" if i == 0 else None, 0.95, 0.95 if i == 0 else None) for i in range(5)]
+        r_picks = [DraftSlot("red", i, f"Red{i}", "Hylos" if i == 0 else None, 0.95, 0.95 if i == 0 else None) for i in range(5)]
+        return DraftResult(
+            blue_team="ALP", red_team="BET",
+            blue_picks=b_picks, red_picks=r_picks,
+            blue_bans=[None] * 5, red_bans=[None] * 5,
+            fp_picks=None, fp_full=None,
+            blue_team_confidence=0.95, red_team_confidence=0.95,
+        )
+
+    def fake_read_frame(self, img_bgr, dec):
+        fits = bool(dec.is_valid and self.profile.name == "mpl_id_s16_gf")
+        return HUDFrameReading(
+            frame_idx=dec.frame_idx, vod_time_s=dec.vod_time_s,
+            scene=dec.scene, is_valid=dec.is_valid, game_index=dec.game_index,
+            game_clock_s=dec.game_clock_s if dec.is_valid else None,
+            clock_confidence=0.95 if dec.is_valid else None,
+            blue_kills=2 if fits else None, red_kills=1 if fits else None, kills_confidence=0.92 if fits else None,
+            blue_gold=12000 if fits else None, red_gold=11500 if fits else None, gold_confidence=0.91 if fits else None,
+            blue_turrets=1 if fits else None, red_turrets=0 if fits else None, turrets_confidence=0.90 if fits else None,
+            blue_lords=0 if fits else None, red_lords=0 if fits else None, lords_confidence=0.90 if fits else None,
+            blue_turtles=1 if fits else None, red_turtles=0 if fits else None, turtles_confidence=0.90 if fits else None,
+        )
+
+    monkeypatch.setattr("draftvision.pipeline._probe_profile_from_video", lambda *a, **k: registry["mpl_id_s16_gf"])
+    # Simulate 2 pre-overlay frames briefly matching mpl_id_s16 via 1-frame detector
+    monkeypatch.setattr("draftvision.pipeline.detect_profile_from_frame", lambda *a, **k: (registry["mpl_id_s16"], []))
+    monkeypatch.setattr("draftvision.pipeline.stream_frames", fake_stream)
+    monkeypatch.setattr("draftvision.pipeline.observe_frame", fake_observe)
+    monkeypatch.setattr("draftvision.pipeline.parse_draft_frame", fake_parse_draft)
+    monkeypatch.setattr("draftvision.ocr.hud.HUDReader.read_frame", fake_read_frame)
+
+    db = tmp_path / "po.db"
+    summary = analyze_match(
+        "synthetic_po.mp4",
+        profile_path="auto",
+        profiles_dir=REPO_ROOT / "profiles",
+        db_path=db,
+        match_id="po_test",
+        fps=0.2,
+        enable_spells=False,
+        enable_items=False,
+        enable_minimap=False,
+        enable_draft=True,
+        enable_postgame=False,
+        rapid_engine=_FakeRapid(),
+    )
+    assert summary.error is None
+    assert summary.profile == "mpl_id_s16_gf"
+    assert summary.draft_frames_parsed >= 1
+    conn = sqlite3.connect(str(db))
+    teams = conn.execute("SELECT blue_team, red_team FROM vod_matches WHERE match_id = 'po_test'").fetchone()
+    picks = conn.execute("SELECT COUNT(*) FROM vod_events WHERE match_id = 'po_test' AND event_type = 'DRAFT_PICK'").fetchone()[0]
+    conn.close()
+    assert teams == ("ALP", "BET")
+    assert picks == 2
