@@ -11,6 +11,7 @@ from typing import List, Optional
 
 import cv2
 
+from draftvision.accuracy import evaluate_accuracy_dir, format_accuracy_table
 from draftvision.bridge import export_to_draftpicks_db
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
@@ -221,6 +222,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--dst-db", required=True, help="Target DraftPicks mlbb.db path")
     p_br.add_argument("--match-id", required=True, help="Match ID to export")
     p_br.add_argument("--tournament", default=None, help="Optional tournament filter hint for faster fingerprint join")
+
+    p_acc = sub.add_parser("accuracy", help="Score DraftVision DBs against eye-labelled full-match JSON files")
+    p_acc.add_argument("--labels", required=True, help="Directory of label JSON files (or single JSON file)")
+    p_acc.add_argument("--db", required=True, help="Directory of per-game DBs (or single SQLite DB)")
+    p_acc.add_argument("--tolerance", type=float, default=2.0, help="Play-window boundary tolerance in seconds")
+    p_acc.add_argument("--verbose", action="store_true", help="Print per-game mismatch details")
+    p_acc.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output instead of table")
     return parser
 
 
@@ -793,6 +801,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             src_conn.close()
         print(json.dumps(summary.as_dict(), indent=2))
         return 1 if summary.refusal else 0
+
+    if args.command == "accuracy":
+        summary = evaluate_accuracy_dir(
+            args.labels,
+            args.db,
+            window_tolerance_s=args.tolerance,
+        )
+        if args.as_json:
+            print(json.dumps(summary.as_dict(), indent=2))
+        else:
+            print(format_accuracy_table(summary, verbose=args.verbose))
+        return 1 if summary.missing_dbs else 0
 
     return 2
 
