@@ -685,6 +685,68 @@ def _null_colliding_bans(
                 ban_confs_by_side[side][idx] = None
 
 
+def _strip_team_edge_noise(text: str) -> str:
+    """Strip trailing/leading flag-icon OCR noise tokens (e.g. 'C=', '=') from a team tag."""
+    cleaned = re.sub(r"\s+[A-Za-z]?[^A-Za-z0-9\s]+\s*$", "", text.strip())
+    cleaned = re.sub(r"^\s*[^A-Za-z0-9\s]+[A-Za-z]?\s+", "", cleaned)
+    return cleaned.strip()
+
+
+def _select_draft_team_from_boxes(
+    boxes: Sequence[OCRBox],
+) -> Tuple[Optional[str], Optional[float]]:
+    """Select the primary broadcast team tag from a draft team-badge ROI (T-0144, T-0177).
+
+    Draft team badges often contain small emblem subtext above or beside the main tag.
+    When multiple text lines are present, prefer a dominant larger-font line (>= 1.5x taller),
+    otherwise take the bottom-most clean line (standard tag position below the emblem).
+    """
+    valid: List[Tuple[str, OCRBox]] = []
+    for b in boxes:
+        txt = _strip_team_edge_noise(b.text)
+        if txt and not _NOISE_PATTERNS.match(txt) and sum(1 for ch in txt if ch.isalpha()) >= 2:
+            valid.append((txt, b))
+    if not valid:
+        return (None, None)
+    # Drop mixed lowercase+digit logo-noise tokens (e.g. 'n03' before a tag) when clean tokens exist (T-0144).
+    clean_boxes = [
+        (txt, b)
+        for txt, b in valid
+        if not (re.match(r"^(?:[a-z]+\d+|\d+[a-z]+)$", txt) and any(ch.islower() for ch in txt))
+    ]
+    use_boxes = clean_boxes if clean_boxes else valid
+    if len(use_boxes) == 1:
+        txt0, b0 = use_boxes[0]
+        return (txt0, round(float(b0.confidence), 4))
+
+    # Prefer ASCII-clean tags when non-ASCII diacritics appear from logo art.
+    ascii_boxes = [(txt, b) for txt, b in use_boxes if txt.isascii()]
+    if ascii_boxes:
+        use_boxes = ascii_boxes
+        if len(use_boxes) == 1:
+            txt0, b0 = use_boxes[0]
+            return (txt0, round(float(b0.confidence), 4))
+
+    # 1. Dominant large-font line (>= 1.5x taller than the runner-up): e.g. large tag next to small crest text.
+    by_height = sorted(use_boxes, key=lambda pair: float(pair[1].bbox[3]), reverse=True)
+    if float(by_height[0][1].bbox[3]) >= 1.5 * max(1.0, float(by_height[1][1].bbox[3])):
+        txt_h, top_h = by_height[0]
+        return (txt_h, round(float(top_h.confidence), 4))
+
+    # 2. Same-row multi-word team names stay joined; stacked emblem-over-tag keeps the bottom-most row.
+    max_bottom = max(float(b.bbox[1] + b.bbox[3]) for _, b in use_boxes)
+    ref_h = max(float(b.bbox[3]) for _, b in use_boxes)
+    bottom_row = [
+        (txt, b)
+        for txt, b in use_boxes
+        if (max_bottom - float(b.bbox[1] + b.bbox[3])) <= 0.45 * max(1.0, ref_h)
+    ]
+    bottom_row.sort(key=lambda pair: float(pair[1].bbox[0]))
+    name = " ".join(txt for txt, _ in bottom_row)
+    conf = round(min(float(b.confidence) for _, b in bottom_row), 4)
+    return (name, conf)
+
+
 def parse_draft_frame(
     frame_bgr: np.ndarray,
     profile: LayoutProfile,
@@ -727,28 +789,8 @@ def parse_draft_frame(
 
     ocr_results = vision.read_crops_parallel(crops, max_workers=4, upscale=3.0)
 
-    def _clean_team(boxes: Sequence[OCRBox]) -> Tuple[Optional[str], Optional[float]]:
-        valid = [
-            b
-            for b in boxes
-            if b.text.strip()
-            and not _NOISE_PATTERNS.match(b.text.strip())
-            and any(ch.isalpha() for ch in b.text)
-        ]
-        if not valid:
-            return (None, None)
-        # Drop mixed lowercase+digit logo-noise tokens (e.g. 'n03' before 'AE') when clean team tokens exist (T-0144).
-        clean_boxes = [
-            b for b in valid
-            if not (re.match(r"^(?:[a-z]+\d+|\d+[a-z]+)$", b.text.strip()) and any(ch.islower() for ch in b.text))
-        ]
-        use_boxes = clean_boxes if clean_boxes else valid
-        name = " ".join(b.text.strip() for b in use_boxes)
-        conf = round(min(b.confidence for b in use_boxes), 4)
-        return (name, conf)
-
-    blue_team, blue_team_conf = _clean_team(ocr_results.get("blue_team_name", ()))
-    red_team, red_team_conf = _clean_team(ocr_results.get("red_team_name", ()))
+    blue_team, blue_team_conf = _select_draft_team_from_boxes(ocr_results.get("blue_team_name", ()))
+    red_team, red_team_conf = _select_draft_team_from_boxes(ocr_results.get("red_team_name", ()))
 
     picks_by_side: Dict[str, List[DraftSlot]] = {"blue": [], "red": []}
     for side in ("blue", "red"):

@@ -633,3 +633,36 @@ def test_t0169_aggregate_draft_few_frames_rejects_single_weak_portrait_misread_a
     agg_swap = aggregate_draft_sequence(seq_swap)
     assert agg_swap.blue_picks[0].hero == "Baxia"
     assert agg_swap.blue_picks[3].hero == "Kimmy"
+
+
+def test_t0177_select_draft_team_drops_emblem_subtext_and_keeps_main_tag():
+    """Draft team badge selector picks dominant large tag or bottom-most tag, ignoring crest subtext (T-0177)."""
+    from draftvision.ocr.draft import _select_draft_team_from_boxes
+    from draftvision.ocr.engines import OCRBox
+
+    # Case A: large bold tag beside tiny crest words -> picks dominant tall box.
+    side_crest = [
+        OCRBox("SOL", 0.95, (10, 15, 24, 12)),
+        OCRBox("SOLAR", 0.98, (60, 15, 70, 42)),
+        OCRBox("UNITED", 0.90, (10, 32, 30, 12)),
+    ]
+    assert _select_draft_team_from_boxes(side_crest) == ("SOLAR", 0.98)
+
+    # Case B: stacked emblem text above bottom tag -> picks bottom-most tag.
+    stacked = [
+        OCRBox("APEX", 0.95, (20, 10, 40, 20)),
+        OCRBox("PRO", 0.85, (25, 45, 25, 12)),
+        OCRBox("APX", 0.92, (22, 68, 30, 18)),
+    ]
+    assert _select_draft_team_from_boxes(stacked) == ("APX", 0.92)
+
+    # Case C: multi-word team name on the same baseline stays joined.
+    same_row = [
+        OCRBox("NORTH", 0.96, (10, 40, 50, 20)),
+        OCRBox("STAR", 0.94, (68, 41, 45, 20)),
+    ]
+    assert _select_draft_team_from_boxes(same_row) == ("NORTH STAR", 0.94)
+
+    # Case D: trailing flag-icon noise ('C=') is stripped cleanly.
+    flag_noise = [OCRBox("VEX C=", 0.95, (10, 20, 60, 22))]
+    assert _select_draft_team_from_boxes(flag_noise) == ("VEX", 0.95)
