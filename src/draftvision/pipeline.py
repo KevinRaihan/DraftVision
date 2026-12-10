@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import sqlite3
+import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -79,9 +80,10 @@ from draftvision.profiles import (
     detect_profile_from_frame,
     load_profile,
     load_profile_registry,
+    rank_profiles_on_frames,
 )
 from draftvision.qa import render_qa_video
-from draftvision.scene import SceneStateMachine, observe_frame
+from draftvision.scene import SceneStateMachine, detect_minimap_present, observe_frame
 from draftvision.schema import open_db
 from draftvision.video import stream_frames
 
@@ -471,6 +473,105 @@ def _count_other_reader_text_hits(crops: Sequence[object], rapid: RapidOCREngine
     return hits
 
 
+def _probe_profile_from_video(
+    vod: str,
+    registry: Dict[str, LayoutProfile],
+    *,
+    rapid_engine: RapidOCREngine,
+    start_s: float = 0.0,
+    duration_s: Optional[float] = None,
+    competition: Optional[str] = None,
+    region: Optional[str] = None,
+    season: Optional[str] = None,
+    title: Optional[str] = None,
+) -> Optional[LayoutProfile]:
+    """Sample several live frames across a local VOD to pick the matching layout up front (T-0212)."""
+    vod_path = Path(vod)
+    if not vod_path.is_file():
+        return None
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(vod_path),
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        ).strip()
+        total_dur = float(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+    eff_start = max(0.0, min(start_s, total_dur))
+    eff_end = min(total_dur, eff_start + duration_s) if duration_s is not None else total_dur
+    span = eff_end - eff_start
+    if span <= 0.5:
+        return None
+
+    import cv2
+    import numpy as np
+
+    unique_minimap_profs: Dict[Tuple, LayoutProfile] = {}
+    for prof in registry.values():
+        sig = tuple(sorted((prof.groups.get("minimap") or {}).items()))
+        unique_minimap_profs.setdefault(sig, prof)
+
+    live_frames = []
+    for frac in (0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85):
+        ts = eff_start + span * frac
+        try:
+            raw = subprocess.check_output(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{ts:.3f}",
+                    "-i",
+                    str(vod_path),
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "-",
+                ],
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if not raw:
+            continue
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is not None and any(
+            detect_minimap_present(img, prof) for prof in unique_minimap_profs.values()
+        ):
+            live_frames.append(img)
+
+    if not live_frames:
+        return None
+    candidates = rank_profiles_on_frames(
+        live_frames,
+        registry,
+        rapid_engine=rapid_engine,
+        competition=competition,
+        region=region,
+        season=season,
+        title=title,
+    )
+    return candidates[0] if candidates else None
+
+
 def analyze_match(
     vod: str,
     *,
@@ -504,6 +605,9 @@ def analyze_match(
     title: Optional[str] = None,
     vision_engine: Optional[AppleVisionEngine] = None,
     rapid_engine: Optional[RapidOCREngine] = None,
+    _initial_profile: Optional[LayoutProfile] = None,
+    _auto_registry: Optional[Dict[str, LayoutProfile]] = None,
+    _tried_profiles: Optional[Sequence[str]] = None,
 ) -> MatchAnalysisSummary:
     """Single-pass full-match VOD analyzer decoding video ONCE across all telemetry stages."""
     t0 = time.perf_counter()
@@ -518,10 +622,29 @@ def analyze_match(
             vision_proxy = _TrackedVisionEngine(AppleVisionEngine(recognition_level="accurate", unit="line"))
         return vision_proxy
 
-    profile: Optional[LayoutProfile] = (
-        load_profile(profile_path) if profile_path.lower() != "auto" else None
-    )
-    registry = load_profile_registry(profiles_dir) if profile is None else None
+    tried_profiles: set[str] = set(_tried_profiles or ())
+    if _initial_profile is not None:
+        profile: Optional[LayoutProfile] = _initial_profile
+        registry: Optional[Dict[str, LayoutProfile]] = _auto_registry
+        auto_mode = _auto_registry is not None
+    else:
+        profile = load_profile(profile_path) if profile_path.lower() != "auto" else None
+        registry = load_profile_registry(profiles_dir) if profile is None else None
+        auto_mode = profile is None
+        if profile is None and registry is not None:
+            probed = _probe_profile_from_video(
+                vod,
+                registry,
+                rapid_engine=rapid,
+                start_s=start_s,
+                duration_s=duration_s,
+                competition=competition,
+                region=region,
+                season=season,
+                title=title,
+            )
+            if probed is not None:
+                profile = probed
 
     resolver = HeroResolver.from_catalog(catalog_path) if Path(catalog_path).exists() else None
     portrait_matcher = (
@@ -562,7 +685,6 @@ def analyze_match(
         _c.close()
 
     initial_draft_players: List[DraftPlayerRef] = list(draft_players)
-    auto_mode = profile is None
     fsm = SceneStateMachine()
     hud_reader: Optional[HUDReader] = None
     spell_tracker: Optional[MatchSpellTracker] = None
@@ -639,6 +761,12 @@ def analyze_match(
     last_buf_vod_s = -999.0
     alt_candidate_frames: Dict[str, List[Tuple[int, float, object]]] = {}
     last_alt_check_vod_s = -999.0
+    auto_live_sample: List[bytes] = []
+    last_live_sample_vod_s = -999.0
+    auto_any_sample: List[bytes] = []
+    last_any_sample_vod_s = -999.0
+    early_fallback_candidates: Optional[List[LayoutProfile]] = None
+    early_fallback_checked = False
 
     def _collect_draft_pools() -> Tuple[List[str], List[str]]:
         b_pool: List[str] = []
@@ -1087,6 +1215,40 @@ def analyze_match(
         if vision_incomplete_error is not None:
             break
 
+        if auto_mode:
+            if is_live_minimap and len(auto_live_sample) < 12:
+                if len(auto_live_sample) < 5 or (frame.vod_time_s - last_live_sample_vod_s) >= 10.0:
+                    last_live_sample_vod_s = frame.vod_time_s
+                    auto_live_sample.append(_encode_pre_profile_frame(frame.image_bgr))
+            elif not auto_live_sample and len(auto_any_sample) < 12:
+                if len(auto_any_sample) < 5 or (frame.vod_time_s - last_any_sample_vod_s) >= 2.0:
+                    last_any_sample_vod_s = frame.vod_time_s
+                    auto_any_sample.append(_encode_pre_profile_frame(frame.image_bgr))
+
+            if (
+                not early_fallback_checked
+                and registry is not None
+                and profile is not None
+                and minimap_live_frames >= 30
+                and hud_fit_frames == 0
+                and len(auto_live_sample) >= 5
+            ):
+                early_fallback_checked = True
+                probe_imgs = [_decode_pre_profile_frame(b) for b in auto_live_sample]
+                probe_cands = rank_profiles_on_frames(
+                    probe_imgs,
+                    registry,
+                    rapid_engine=rapid,
+                    competition=competition,
+                    region=region,
+                    season=season,
+                    title=title,
+                    exclude_names=sorted(tried_profiles | {profile.name}),
+                )
+                if probe_cands:
+                    early_fallback_candidates = probe_cands
+                    break
+
         # In --profile auto mode, recover when a brief pre-overlay raw spectator segment
         # locked the wrong layout and the real broadcast overlay dominates live play (T-0166).
         if (
@@ -1108,7 +1270,11 @@ def analyze_match(
                 season=season,
                 title=title,
             )
-            if alt_matched is not None and alt_matched.name != profile.name:
+            if (
+                alt_matched is not None
+                and alt_matched.name != profile.name
+                and alt_matched.name not in tried_profiles
+            ):
                 cand_list = alt_candidate_frames.setdefault(alt_matched.name, [])
                 if len(cand_list) < 32:
                     cand_list.append((frame.index, frame.vod_time_s, frame.image_bgr.copy()))
@@ -1182,6 +1348,74 @@ def analyze_match(
             f"({hud_fit_frames}/{minimap_live_frames} live frames matched top-bar HUD; "
             f"use --profile auto or verify layout)"
         )
+
+    if layout_error is not None and auto_mode and registry is not None:
+        next_tried = set(tried_profiles)
+        if profile is not None:
+            next_tried.add(profile.name)
+        if early_fallback_candidates is not None:
+            candidates = [p for p in early_fallback_candidates if p.name not in next_tried]
+        else:
+            sample_bytes = auto_live_sample if auto_live_sample else auto_any_sample
+            if not sample_bytes and pre_profile_buffer:
+                step = max(1, len(pre_profile_buffer) // 12)
+                sample_bytes = [b for _, _, b in pre_profile_buffer[::step][:12]]
+            sample_imgs = [_decode_pre_profile_frame(b) for b in sample_bytes]
+            candidates = rank_profiles_on_frames(
+                sample_imgs,
+                registry,
+                rapid_engine=rapid,
+                competition=competition,
+                region=region,
+                season=season,
+                title=title,
+                exclude_names=sorted(next_tried),
+            )
+        if candidates:
+            next_prof = candidates[0]
+            next_tried.add(next_prof.name)
+            logger.info(
+                "Auto-profile fallback: %s failed live fit (%s); retrying with %s",
+                profile.name if profile else "none",
+                layout_error,
+                next_prof.name,
+            )
+            return analyze_match(
+                vod,
+                profile_path="auto",
+                profiles_dir=profiles_dir,
+                db_path=db_path,
+                match_id=match_id,
+                fps=fps,
+                start_s=start_s,
+                duration_s=duration_s,
+                catalog_path=catalog_path,
+                heroes_dir=heroes_dir,
+                spells_dir=spells_dir,
+                items_dir=items_dir,
+                blue_heroes=blue_heroes,
+                red_heroes=red_heroes,
+                pyt_mode=pyt_mode,
+                enable_spells=enable_spells,
+                enable_items=enable_items,
+                enable_minimap=enable_minimap,
+                enable_draft=enable_draft,
+                enable_postgame=enable_postgame,
+                qa_out=qa_out,
+                qa_fps=qa_fps,
+                qa_duration_s=qa_duration_s,
+                draftpicks_db=draftpicks_db,
+                tournament_hint=tournament_hint,
+                competition=competition,
+                region=region,
+                season=season,
+                title=title,
+                vision_engine=vision_engine,
+                rapid_engine=rapid,
+                _initial_profile=next_prof,
+                _auto_registry=registry,
+                _tried_profiles=sorted(next_tried),
+            )
 
     if layout_error is not None:
         return MatchAnalysisSummary(

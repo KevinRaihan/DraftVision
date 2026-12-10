@@ -469,3 +469,95 @@ def detect_profile_from_frame(
         return (meta_pick, scores)
     roots = [registry[s.profile_name] for s in tied if registry[s.profile_name].inherits is None]
     return (roots[0] if roots else registry[tied[0].profile_name], scores)
+
+
+def rank_profiles_on_frames(
+    frames_bgr: Sequence[np.ndarray],
+    registry: Dict[str, LayoutProfile],
+    *,
+    rapid_engine=None,
+    competition: Optional[str] = None,
+    region: Optional[str] = None,
+    season: Optional[str] = None,
+    title: Optional[str] = None,
+    exclude_names: Sequence[str] = (),
+    min_score: float = 0.65,
+) -> List[LayoutProfile]:
+    """
+    Rank untried profiles across multiple live gameplay frames (T-0212).
+
+    A geometry clears the visual bar only when it passes `min_score` on at least
+    half the sampled frames (and at least 2 frames when >=2 frames are given) with
+    a median score >= `min_score`, preventing single-frame flukes from winning.
+    When `competition`/`region`/`season`/`title` uniquely identify a single untried
+    profile in `registry`, it is appended as a fallback candidate if not already ranked.
+    """
+    from draftvision.ocr.engines import RapidOCREngine
+
+    excluded = set(exclude_names)
+    excluded_sigs = {
+        registry[name].top_bar_signature() for name in excluded if name in registry
+    }
+
+    sig_groups: Dict[Tuple[Tuple[str, ROI], ...], List[LayoutProfile]] = {}
+    for prof in registry.values():
+        if prof.name in excluded:
+            continue
+        sig = prof.top_bar_signature()
+        if sig in excluded_sigs:
+            continue
+        sig_groups.setdefault(sig, []).append(prof)
+
+    ocr = rapid_engine or RapidOCREngine()
+    visual_ranked: List[Tuple[int, float, str, LayoutProfile]] = []
+
+    if frames_bgr and sig_groups:
+        n_frames = len(frames_bgr)
+        required_passes = max(2, (n_frames + 1) // 2) if n_frames >= 2 else 1
+        for group_profs in sig_groups.values():
+            group_reg = {p.name: p for p in group_profs}
+            meta_rep = select_profile_by_metadata(
+                group_reg,
+                competition=competition,
+                region=region,
+                season=season,
+                title=title,
+            )
+            if meta_rep is not None:
+                rep = meta_rep
+            else:
+                roots = sorted(
+                    (p for p in group_profs if p.inherits is None),
+                    key=lambda p: p.name,
+                )
+                rep = roots[0] if roots else sorted(group_profs, key=lambda p: p.name)[0]
+
+            frame_scores = [
+                score_profile_on_frame(frame, rep, rapid_engine=ocr).score
+                for frame in frames_bgr
+            ]
+            passing = sum(1 for sc in frame_scores if sc >= min_score)
+            mean_score = sum(frame_scores) / n_frames
+            median_score = sorted(frame_scores)[n_frames // 2]
+            if passing >= required_passes and median_score >= min_score:
+                visual_ranked.append((passing, mean_score, rep.name, rep))
+
+    visual_ranked.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    ranked: List[LayoutProfile] = [item[3] for item in visual_ranked]
+
+    meta_unique = select_profile_by_metadata(
+        registry,
+        competition=competition,
+        region=region,
+        season=season,
+        title=title,
+    )
+    if (
+        meta_unique is not None
+        and meta_unique.name not in excluded
+        and meta_unique.top_bar_signature() not in excluded_sigs
+        and all(p.name != meta_unique.name for p in ranked)
+    ):
+        ranked.append(meta_unique)
+
+    return ranked

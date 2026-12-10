@@ -187,3 +187,339 @@ def test_t0166_wrong_layout_on_known_clips_returns_error_and_stores_no_events(tm
         assert payload["item_purchases"] == 0
         assert payload["turret_events"] == 0
         assert not db.exists(), f"{label} should not write DB rows on layout mismatch"
+
+
+def _make_score_stub(profile_name: str, score: float):
+    from draftvision.profiles import ProfileMatchScore
+
+    return ProfileMatchScore(
+        profile_name=profile_name,
+        competition="TEST",
+        region="ZZ",
+        season="S1",
+        score=score,
+        has_minimap=True,
+        clock_s=120.0 if score >= 0.65 else None,
+        blue_gold=15000 if score >= 0.65 else None,
+        red_gold=14800 if score >= 0.65 else None,
+        blue_kills=3 if score >= 0.65 else None,
+        red_kills=2 if score >= 0.65 else None,
+    )
+
+
+def test_t0212_rank_profiles_rejects_single_frame_fluke_and_supports_unique_metadata(monkeypatch):
+    """Multi-frame ranking rejects a 1-frame fluke, skips excluded geometries, and uses unique metadata only (T-0212)."""
+    import numpy as np
+    from draftvision.profiles import rank_profiles_on_frames
+
+    registry = load_profile_registry(REPO_ROOT / "profiles")
+    # Encode frame index in pixel (0, 0, 0) so the stub can score each frame deterministically.
+    frames = []
+    for idx in range(5):
+        img = np.zeros((32, 32, 3), dtype=np.uint8)
+        img[0, 0, 0] = idx
+        frames.append(img)
+
+    # mpl_id_s16 fluke-passes on frame 0 only; mpl_id_s16_gf passes 4/5 frames.
+    per_frame_scores = {
+        "mpl_id_s16": [0.85, 0.10, 0.10, 0.10, 0.10],
+        "mpl_id_s16_gf": [0.90, 0.88, 0.91, 0.86, 0.20],
+        "m6_world": [0.10, 0.10, 0.10, 0.10, 0.10],
+    }
+
+    def fake_score(frame_bgr, prof, rapid_engine=None):
+        idx = int(frame_bgr[0, 0, 0])
+        sc = per_frame_scores.get(prof.name, [0.0] * 5)[idx]
+        return _make_score_stub(prof.name, sc)
+
+    monkeypatch.setattr("draftvision.profiles.score_profile_on_frame", fake_score)
+
+    ranked = rank_profiles_on_frames(frames, registry, exclude_names=("m6_world",))
+    assert [p.name for p in ranked] == ["mpl_id_s16_gf"]
+
+    # Excluding mpl_id_s16 also excludes profiles sharing its identical top-bar geometry (mpl_id_s15, mpl_ph_s15).
+    per_frame_scores["mpl_id_s16_gf"] = [0.10] * 5
+    per_frame_scores["mpl_id_s15"] = [0.95] * 5
+    per_frame_scores["mpl_ph_s15"] = [0.95] * 5
+    assert rank_profiles_on_frames(frames, registry, exclude_names=("m6_world", "mpl_id_s16")) == []
+
+    # Ambiguous title ("MPL ID Season 16 Regular Season") matches 2 profiles -> returns empty.
+    assert (
+        rank_profiles_on_frames(
+            frames,
+            registry,
+            exclude_names=("m6_world",),
+            title="Alpha vs Beta | MPL ID Season 16 Regular Season",
+        )
+        == []
+    )
+
+    # Unique title or competition tag names exactly 1 untried profile -> returned as fallback candidate.
+    by_title = rank_profiles_on_frames(
+        frames,
+        registry,
+        exclude_names=("m6_world",),
+        title="Alpha vs Beta | MPL ID Season 16 Grand Finals",
+    )
+    assert [p.name for p in by_title] == ["mpl_id_s16_gf"]
+
+    by_comp = rank_profiles_on_frames(
+        frames,
+        registry,
+        exclude_names=("mpl_id_s16_gf",),
+        competition="M-Series",
+    )
+    assert [p.name for p in by_comp] == ["m6_world"]
+
+
+def _run_synthetic_auto_pipeline(
+    tmp_path,
+    monkeypatch,
+    *,
+    num_frames: int,
+    initial_pick_name: str,
+    fitting_profile_name: str | None,
+    visual_scores_by_name: dict[str, float],
+    title: str | None = None,
+    competition: str | None = None,
+):
+    import types
+    import numpy as np
+    from draftvision.ocr.hud import HUDFrameReading
+    from draftvision.pipeline import analyze_match
+    from draftvision.scene import SceneObservation
+
+    registry = load_profile_registry(REPO_ROOT / "profiles")
+    stream_counts: list[int] = []
+
+    def fake_stream(vod, fps=1.0, start_s=0.0, duration_s=None):
+        count = 0
+        for i in range(num_frames):
+            count += 1
+            img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            img[0, 0, 0] = i % 250
+            yield types.SimpleNamespace(index=i, vod_time_s=float(i), image_bgr=img)
+        stream_counts.append(count)
+
+    class _TrackedStream:
+        def __call__(self, vod, fps=1.0, start_s=0.0, duration_s=None):
+            count = 0
+            try:
+                for i in range(num_frames):
+                    count += 1
+                    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+                    img[0, 0, 0] = i % 250
+                    yield types.SimpleNamespace(index=i, vod_time_s=float(i), image_bgr=img)
+            finally:
+                stream_counts.append(count)
+
+    class _FakeRapid:
+        def read_line(self, crop):
+            return (None, 0.0)
+
+        def detect_and_read(self, crop):
+            return []
+
+    def fake_detect(img, reg, **kw):
+        return (reg[initial_pick_name], [])
+
+    def fake_score(frame_bgr, prof, rapid_engine=None):
+        return _make_score_stub(prof.name, visual_scores_by_name.get(prof.name, 0.0))
+
+    def fake_observe(img, prof, read_clock, frame_idx=0, vod_time_s=0.0, text_reader=None):
+        return SceneObservation(
+            frame_idx=frame_idx,
+            vod_time_s=vod_time_s,
+            clock_s=100.0 + vod_time_s,
+            clock_confidence=0.95,
+            has_minimap=True,
+            has_replay_badge=False,
+            has_draft_ui=False,
+            has_lineup_ui=False,
+            has_postgame_ui=False,
+            has_scoreboard=False,
+            has_pause_ui=False,
+        )
+
+    def fake_read_frame(self, img_bgr, dec):
+        fits = bool(
+            dec.is_valid
+            and fitting_profile_name is not None
+            and self.profile.name == fitting_profile_name
+        )
+        return HUDFrameReading(
+            frame_idx=dec.frame_idx,
+            vod_time_s=dec.vod_time_s,
+            scene=dec.scene,
+            is_valid=dec.is_valid,
+            game_index=dec.game_index,
+            game_clock_s=dec.game_clock_s if dec.is_valid else None,
+            clock_confidence=0.95 if dec.is_valid else None,
+            blue_kills=2 if fits else None,
+            red_kills=1 if fits else None,
+            kills_confidence=0.92 if fits else None,
+            blue_gold=12000 if fits else None,
+            red_gold=11500 if fits else None,
+            gold_confidence=0.91 if fits else None,
+            blue_turrets=1 if fits else None,
+            red_turrets=0 if fits else None,
+            turrets_confidence=0.90 if fits else None,
+            blue_lords=0 if fits else None,
+            red_lords=0 if fits else None,
+            lords_confidence=0.90 if fits else None,
+            blue_turtles=1 if fits else None,
+            red_turtles=0 if fits else None,
+            turtles_confidence=0.90 if fits else None,
+        )
+
+    monkeypatch.setattr("draftvision.pipeline.stream_frames", _TrackedStream())
+    monkeypatch.setattr("draftvision.pipeline.detect_profile_from_frame", fake_detect)
+    monkeypatch.setattr("draftvision.profiles.score_profile_on_frame", fake_score)
+    monkeypatch.setattr("draftvision.pipeline.observe_frame", fake_observe)
+    monkeypatch.setattr("draftvision.ocr.hud.HUDReader.read_frame", fake_read_frame)
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    db = tmp_path / "syn.db"
+    summary = analyze_match(
+        "synthetic_match.mp4",
+        profile_path="auto",
+        profiles_dir=REPO_ROOT / "profiles",
+        db_path=db,
+        match_id="syn_match",
+        fps=1.0,
+        enable_spells=False,
+        enable_items=False,
+        enable_minimap=False,
+        enable_draft=False,
+        enable_postgame=False,
+        title=title,
+        competition=competition,
+        rapid_engine=_FakeRapid(),
+    )
+    return summary, db, stream_counts
+
+
+def test_t0212_auto_mode_falls_through_from_bad_first_pick_and_stores_rows(tmp_path, monkeypatch):
+    """When pick 1 fits 0 live frames, auto mode scores candidates across live frames and recovers (T-0212)."""
+    import sqlite3
+
+    summary, db, _ = _run_synthetic_auto_pipeline(
+        tmp_path,
+        monkeypatch,
+        num_frames=8,
+        initial_pick_name="m6_world",
+        fitting_profile_name="mpl_id_s16_gf",
+        visual_scores_by_name={"m6_world": 0.15, "mpl_id_s16": 0.20, "mpl_id_s16_gf": 0.90},
+    )
+    assert summary.error is None
+    assert summary.profile == "mpl_id_s16_gf"
+    assert db.exists()
+    conn = sqlite3.connect(str(db))
+    rows = conn.execute("SELECT COUNT(*) FROM vod_hud_frames WHERE match_id = 'syn_match'").fetchone()[0]
+    conn.close()
+    assert rows == 8
+
+
+def test_t0212_auto_mode_recovers_via_unique_title_when_visual_scores_low(tmp_path, monkeypatch):
+    """When visual scores miss the bar after pick 1 fails, a title naming 1 profile rescues the run (T-0212)."""
+    summary, db, _ = _run_synthetic_auto_pipeline(
+        tmp_path,
+        monkeypatch,
+        num_frames=8,
+        initial_pick_name="m6_world",
+        fitting_profile_name="mpl_id_s16_gf",
+        visual_scores_by_name={"m6_world": 0.10, "mpl_id_s16": 0.10, "mpl_id_s16_gf": 0.45},
+        title="Alpha vs Beta | MPL ID Season 16 Grand Finals",
+    )
+    assert summary.error is None
+    assert summary.profile == "mpl_id_s16_gf"
+    assert db.exists()
+
+
+def test_t0212_auto_mode_stores_zero_rows_when_nothing_fits(tmp_path, monkeypatch):
+    """When neither visual candidates nor a unique title profile fit live frames, stop and store 0 rows (ADR-0007)."""
+    summary_no_meta, db_no_meta, _ = _run_synthetic_auto_pipeline(
+        tmp_path / "a",
+        monkeypatch,
+        num_frames=8,
+        initial_pick_name="m6_world",
+        fitting_profile_name=None,
+        visual_scores_by_name={"m6_world": 0.10, "mpl_id_s16": 0.15, "mpl_id_s16_gf": 0.20},
+    )
+    assert summary_no_meta.error is not None
+    assert summary_no_meta.core_events == 0
+    assert not db_no_meta.exists()
+
+    # Even with a title naming one profile, if that profile ALSO fails live frames, store 0 rows.
+    summary_bad_title, db_bad_title, _ = _run_synthetic_auto_pipeline(
+        tmp_path / "b",
+        monkeypatch,
+        num_frames=8,
+        initial_pick_name="m6_world",
+        fitting_profile_name=None,
+        visual_scores_by_name={"m6_world": 0.10, "mpl_id_s16": 0.15, "mpl_id_s16_gf": 0.20},
+        title="Alpha vs Beta | MPL ID Season 16 Grand Finals",
+    )
+    assert summary_bad_title.error is not None
+    assert summary_bad_title.core_events == 0
+    assert not db_bad_title.exists()
+
+
+def test_t0212_early_abort_switches_before_decoding_full_wrong_stream(tmp_path, monkeypatch):
+    """On long streams where pick 1 fits 0 of 30 live frames and another candidate clears the bar, switch early (T-0212)."""
+    summary, db, stream_counts = _run_synthetic_auto_pipeline(
+        tmp_path,
+        monkeypatch,
+        num_frames=80,
+        initial_pick_name="m6_world",
+        fitting_profile_name="mpl_id_s16_gf",
+        visual_scores_by_name={"m6_world": 0.10, "mpl_id_s16": 0.10, "mpl_id_s16_gf": 0.90},
+    )
+    assert summary.error is None
+    assert summary.profile == "mpl_id_s16_gf"
+    assert db.exists()
+    assert len(stream_counts) == 2
+    assert stream_counts[0] < 80, f"Pass 1 should have aborted early at ~30 frames, decoded {stream_counts[0]}"
+    assert stream_counts[1] == 80
+
+
+def test_t0212_probe_profile_from_video_samples_multiple_live_frames(tmp_path, monkeypatch):
+    """Pre-probe extracts multiple timestamps from a local VOD, filters to live minimap frames, and ranks them (T-0212)."""
+    import numpy as np
+    from draftvision.pipeline import _probe_profile_from_video
+
+    fake_vod = tmp_path / "match.mp4"
+    fake_vod.write_bytes(b"fake")
+    registry = load_profile_registry(REPO_ROOT / "profiles")
+
+    png_bytes = cv2.imencode(".png", np.zeros((32, 32, 3), dtype=np.uint8))[1].tobytes()
+    seen_ss: list[float] = []
+
+    def fake_check_output(cmd, **kw):
+        if cmd[0] == "ffprobe":
+            return "1000.0\n"
+        if cmd[0] == "ffmpeg":
+            ss_idx = cmd.index("-ss") + 1
+            seen_ss.append(float(cmd[ss_idx]))
+            return png_bytes
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr("draftvision.pipeline.subprocess.check_output", fake_check_output)
+    monkeypatch.setattr("draftvision.pipeline.detect_minimap_present", lambda img, prof: True)
+    captured_n: list[int] = []
+
+    def fake_rank(frames, reg, **kw):
+        captured_n.append(len(frames))
+        return [reg["mpl_id_s16_gf"]]
+
+    monkeypatch.setattr("draftvision.pipeline.rank_profiles_on_frames", fake_rank)
+
+    class _DummyRapid:
+        pass
+
+    picked = _probe_profile_from_video(str(fake_vod), registry, rapid_engine=_DummyRapid())
+    assert picked is not None and picked.name == "mpl_id_s16_gf"
+    assert len(seen_ss) == 8
+    assert captured_n == [8]
+    # Non-existent file returns None cleanly without calling ffprobe.
+    assert _probe_profile_from_video(str(tmp_path / "missing.mp4"), registry, rapid_engine=_DummyRapid()) is None
