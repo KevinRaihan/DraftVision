@@ -207,6 +207,13 @@ class HUDReader:
 
         if is_light_counter:
             t2_txt, t2_conf = self._read_padded_upscale(work_crop)
+            cleaned_try = re.sub(r"\s+", "", t2_txt or "")
+            if (not is_ascii_digits(cleaned_try) or t2_conf < self.min_confidence):
+                raw_txt, raw_conf = self.rapid.read_line(crop)
+                raw_clean = re.sub(r"\s+", "", raw_txt or "")
+                if is_ascii_digits(raw_clean) and len(raw_clean) == 1 and raw_conf >= 0.85:
+                    t2_txt, t2_conf = (raw_clean, raw_conf)
+                    work_crop = crop
         else:
             t2_txt, t2_conf = self.rapid.read_line(work_crop)
         self.tier2_hits += 1

@@ -378,3 +378,39 @@ def test_t0168_smoother_rejects_counter_values_above_game_maximums():
     assert max(f.red_turrets for f in smoothed_r if f.red_turrets is not None) == 9
     turret_evs = [e for e in extract_core_events(smoothed_r) if e.event_type == "TURRET_DESTROYED"]
     assert len(turret_evs) == 1  # only 8 -> 9; 9 -> 10 is rejected!
+
+
+def test_t0177_sparse_end_of_game_tail_confirms_final_push_and_rejects_1fps_glitch():
+    from draftvision.ocr.smoother import _confirm_monotonic_column
+
+    # Sparse (0.25 fps = 4s/frame) established game: final 2 frames climb 9 -> 10 -> 11 at high conf.
+    vals_sparse = [9] * 12 + [10, 11]
+    confs_high = [0.95] * 14
+    clocks_sparse = [600.0 + 4.0 * i for i in range(14)]
+    confirmed = _confirm_monotonic_column(
+        vals_sparse, min_agree=3, confs=confs_high, clocks=clocks_sparse, col_kind="kills"
+    )
+    assert confirmed[-2:] == [10, 11]
+
+    # Single final-frame turret +1 at 4s spacing and high conf is also kept.
+    turrets_sparse = [7] * 12 + [8]
+    clocks_t = [600.0 + 4.0 * i for i in range(13)]
+    confirmed_t = _confirm_monotonic_column(
+        turrets_sparse, min_agree=3, confs=[0.95] * 13, clocks=clocks_t, col_kind="turrets"
+    )
+    assert confirmed_t[-1] == 8
+
+    # At 1 fps (1s/frame), a 2-frame glitch at the end of a clip must STILL be rejected.
+    clocks_1fps = [600.0 + 1.0 * i for i in range(14)]
+    rejected_1fps = _confirm_monotonic_column(
+        vals_sparse, min_agree=3, confs=confs_high, clocks=clocks_1fps, col_kind="kills"
+    )
+    assert rejected_1fps[-2:] == [None, None]
+
+    # Low-confidence tail jump at sparse fps must STILL be rejected.
+    confs_low_tail = [0.95] * 12 + [0.60, 0.60]
+    rejected_low = _confirm_monotonic_column(
+        vals_sparse, min_agree=3, confs=confs_low_tail, clocks=clocks_sparse, col_kind="kills"
+    )
+    assert rejected_low[-2:] == [None, None]
+

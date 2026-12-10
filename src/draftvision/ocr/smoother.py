@@ -315,7 +315,53 @@ def _confirm_monotonic_column(
             if clocks is not None and clocks[i] is not None:
                 high_water_clock = clocks[i]
         else:
-            out[i] = None
+            # Sparse end-of-game tail confirmation (T-0177): at low sampling rates (<= 0.33 fps,
+            # >= 3 s between frames), final base-push kills/objectives in the last 1-2 live frames
+            # before the nexus falls cannot accumulate `min_agree=3` frames. Accept them only when:
+            #   - the segment has an established history (`n >= 10` and `high_water is not None`),
+            #   - every remaining non-null reading to the end of the segment is `>= v` (zero reverts),
+            #   - every remaining reading is high confidence (`>= 0.75`),
+            #   - game-clock separation is `>= 3.0 s` (never triggers on 1-2 fps short-clip glitches),
+            #   - the counter step is tightly bounded.
+            tail_confirmed = False
+            if high_water is not None and v > high_water and n >= 10 and clocks is not None:
+                tail_indices = [k for k in range(i, n) if values[k] is not None]
+                if (
+                    1 <= len(tail_indices) < min_agree
+                    and all(values[k] is not None and values[k] >= v for k in tail_indices)
+                ):
+                    delta = v - high_water
+                    tail_confs_ok = (
+                        confs is not None
+                        and all(confs[k] is not None and float(confs[k]) >= 0.75 for k in tail_indices)
+                    )
+                    if len(tail_indices) >= 2:
+                        c0 = clocks[tail_indices[0]]
+                        c1 = clocks[tail_indices[-1]]
+                        tail_span = (float(c1) - float(c0)) if (c0 is not None and c1 is not None) else 0.0
+                        max_tail_step = {"kills": 5, "turrets": 2, "turtles": 1, "lords": 1}.get(col_kind, 2)
+                        if (
+                            tail_span >= 3.0
+                            and delta <= max_tail_step
+                            and (confs is None or tail_confs_ok)
+                        ):
+                            tail_confirmed = True
+                    elif len(tail_indices) == 1 and tail_confs_ok:
+                        ci = clocks[i]
+                        dt_hw = (
+                            (float(ci) - float(high_water_clock))
+                            if (ci is not None and high_water_clock is not None)
+                            else 0.0
+                        )
+                        max_single_step = {"kills": 3, "turrets": 1, "turtles": 1, "lords": 1}.get(col_kind, 1)
+                        if dt_hw >= 3.0 and delta <= max_single_step:
+                            tail_confirmed = True
+            if tail_confirmed:
+                high_water = v
+                if clocks is not None and clocks[i] is not None:
+                    high_water_clock = clocks[i]
+            else:
+                out[i] = None
     return out
 
 

@@ -296,3 +296,40 @@ class TestFixedFontGates:
     def test_ascii_verify_still_passes(self):
         m = self._bank()
         assert m.verify("roi", _digit_crop("3"), "3") is True
+
+    def test_t0177_verify_ignores_border_sliver_and_rejects_wrong_interior_digit(self):
+        m = self._bank()
+        crop_with_edge = _digit_crop("3")
+        # Add a bright icon sliver touching the right edge (x = 27..32).
+        crop_with_edge[6:26, 27:32] = (255, 255, 255)
+        assert m.verify("roi", crop_with_edge, "3") is True
+        # A different interior digit with the same edge sliver must still be rejected.
+        wrong_with_edge = _digit_crop("1")
+        wrong_with_edge[6:26, 27:32] = (255, 255, 255)
+        assert m.verify("roi", wrong_with_edge, "3") is False
+
+
+def test_t0177_light_counter_falls_back_to_raw_on_non_digit_cleaned_read():
+    class _AlternatingRapid:
+        def __init__(self):
+            self.calls = 0
+
+        def read_line(self, img):
+            self.calls += 1
+            # First call is the padded 3x upscale of the HSV-cleaned crop -> distorted 'B'.
+            if self.calls == 1:
+                return ("B", 0.46)
+            # Fallback call is the original uncleaned crop -> crisp '8'.
+            return ("8", 0.98)
+
+    profile = LayoutProfile(
+        name="t_light",
+        description="",
+        reference_resolution=(200, 100),
+        groups={"top_bar": {"red_turret": ROI(0.1, 0.1, 0.15, 0.35)}},
+    )
+    frame = np.full((100, 200, 3), 240, dtype=np.uint8)
+    reader = HUDReader(profile, rapid_engine=_AlternatingRapid())
+    txt, conf = reader._read_text(frame, "red_turret")
+    assert txt == "8"
+    assert conf == pytest.approx(0.98)

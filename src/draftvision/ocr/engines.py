@@ -110,7 +110,7 @@ class FixedFontDigitMatcher:
         return binary
 
     @staticmethod
-    def _segment_glyphs(binary: np.ndarray) -> List[Tuple[int, np.ndarray]]:
+    def _segment_glyph_boxes(binary: np.ndarray) -> List[Tuple[int, int, int, int, np.ndarray]]:
         h, w = binary.shape[:2]
         n_labels, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
         boxes: List[Tuple[int, int, int, int]] = []
@@ -120,7 +120,11 @@ class FixedFontDigitMatcher:
                 continue
             boxes.append((x, y, bw, bh))
         boxes.sort(key=lambda b: b[0])
-        return [(x, binary[y : y + bh, x : x + bw]) for x, y, bw, bh in boxes]
+        return [(x, y, bw, bh, binary[y : y + bh, x : x + bw]) for x, y, bw, bh in boxes]
+
+    @classmethod
+    def _segment_glyphs(cls, binary: np.ndarray) -> List[Tuple[int, np.ndarray]]:
+        return [(x, g_img) for x, _, _, _, g_img in cls._segment_glyph_boxes(binary)]
 
     def _encode_glyph(self, glyph: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         resized = cv2.resize(glyph, self.glyph_size, interpolation=cv2.INTER_AREA).astype(np.float32)
@@ -198,10 +202,17 @@ class FixedFontDigitMatcher:
         if not cleaned or not is_ascii_digits(cleaned):
             return False
         binary = self._binarize(crop_bgr)
-        glyphs = self._segment_glyphs(binary)
-        if len(glyphs) != len(cleaned):
-            return False
-        for ch, (_, g_img) in zip(cleaned, glyphs):
+        glyph_boxes = self._segment_glyph_boxes(binary)
+        if len(glyph_boxes) != len(cleaned):
+            w = binary.shape[1]
+            # Drop border-clipped fragments (e.g. an adjacent HUD icon touching the crop edge)
+            # before failing glyph-count verification.
+            interior = [b for b in glyph_boxes if b[0] > 0 and (b[0] + b[2]) < w]
+            if len(interior) == len(cleaned):
+                glyph_boxes = interior
+            else:
+                return False
+        for ch, (_, _, _, _, g_img) in zip(cleaned, glyph_boxes):
             if ch not in bank:
                 continue
             norm, mask = self._encode_glyph(g_img)
