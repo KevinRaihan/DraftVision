@@ -716,11 +716,11 @@ def test_t0205_folded_lookalike_keeps_digits_and_case_from_distinguishable_scree
     assert _stored(conn1, "blue", 0) == ("V1PER", 0.97, "draft")
     conn1.close()
 
-    # 1b. Single-slot draft V1PER 0.97 + line-up VIPER 1.0 -> digit preserved even without other slots.
+    # 1b. With no screen printing lower case, keep the higher-confidence reading as is (T-0209).
     conn1b = open_db(tmp_path / "m1b.db")
     save_draft_to_db(conn1b, "m", _result("V1PER", 0.97), vod_time_s=10.0)
     reconcile_player_igns(conn1b, "m", draft=_result("V1PER", 0.97), lineup=_result("VIPER", 1.0), postgame=None)
-    assert _stored(conn1b) == ("V1PER", 0.97, "draft")
+    assert _stored(conn1b) == ("VIPER", 1.0, "lineup")
     conn1b.close()
 
     # 2. Draft V1PER 1.0 + line-up VIPER 1.0 -> V1PER 1.0.
@@ -765,11 +765,13 @@ def test_t0205_folded_lookalike_keeps_digits_and_case_from_distinguishable_scree
     assert _stored(conn5) == ("Bl1tz", 0.98, "draft")
     conn5.close()
 
-    # 5b. Stored capitals-only 'VIPER' 1.0 is refined to 'V1PER' 0.97 even when no slot has lowercase.
+    # 5b. Stored capitals-only 'VIPER' 1.0 is refined to 'V1PER' 0.97 by a mixed-case draft screen.
     conn5b = open_db(tmp_path / "m5b.db")
-    save_lineup_to_db(conn5b, "m", _result("VIPER", 1.0), vod_time_s=20.0)
-    reconcile_player_igns(conn5b, "m", draft=_result("V1PER", 0.97), lineup=_result("VIPER", 1.0), postgame=None)
-    assert _stored(conn5b) == ("V1PER", 0.97, "draft")
+    lu5b = _result("VIPER", 1.0, blue_extra={1: ("TALEN", 1.0)})
+    dr5b = _result("V1PER", 0.97, blue_extra={1: ("Talen", 1.0)})
+    save_lineup_to_db(conn5b, "m", lu5b, vod_time_s=20.0)
+    reconcile_player_igns(conn5b, "m", draft=dr5b, lineup=lu5b, postgame=None)
+    assert _stored(conn5b, "blue", 0) == ("V1PER", 0.97, "draft")
     conn5b.close()
 
     # 5c. Stored capitals-only 'V1PER' 1.0 is refined to 'VIPER' 0.97 by a mixed-case screen.
@@ -936,3 +938,83 @@ def test_t0205_clean_card_label_runs_multiple_passes():
     """Rule 7 (r6 miss): stacked leading role artifacts ('V F1 Dorin') require >1 pass to strip completely."""
     assert _clean_card_label("V F1 Dorin") == "Dorin"
     assert _clean_card_label("Dorin 21 e") == "Dorin"
+
+
+def test_t0209_capitals_only_screens_keep_highest_confidence_not_lower_conf_digit(tmp_path):
+    """T-0209 M1: when no screen prints lower case, keep the highest-confidence reading as is
+    and never replace a stored reading with a lower-confidence digit misread."""
+    # 1. Draft BOOM 1.0 + line-up B0OM 0.90 -> BOOM 1.0.
+    conn1 = _db(tmp_path, "BOOM", 1.0)
+    reconcile_player_igns(conn1, "m", draft=_result("BOOM", 1.0), lineup=_result("B0OM", 0.90), postgame=None)
+    assert _stored(conn1) == ("BOOM", 1.0, "draft")
+    conn1.close()
+
+    # 2. Draft BOOM 1.0 + results BOOM 0.99 + line-up B0OM 0.70 -> BOOM 1.0.
+    conn2 = open_db(tmp_path / "m2.db")
+    save_draft_to_db(conn2, "m", _result("BOOM", 1.0), vod_time_s=10.0)
+    reconcile_player_igns(
+        conn2, "m",
+        draft=_result("BOOM", 1.0),
+        lineup=_result("B0OM", 0.70),
+        postgame=_pg("BOOM", 0.99),
+        postgame_slots={("blue", 0): (0, "BOOM")},
+    )
+    assert _stored(conn2) == ("BOOM", 1.0, "draft")
+    conn2.close()
+
+    # 3. Draft MILO 1.0 + line-up M1LO 0.60 -> MILO 1.0.
+    conn3 = open_db(tmp_path / "m3.db")
+    save_draft_to_db(conn3, "m", _result("MILO", 1.0), vod_time_s=10.0)
+    reconcile_player_igns(conn3, "m", draft=_result("MILO", 1.0), lineup=_result("M1LO", 0.60), postgame=None)
+    assert _stored(conn3) == ("MILO", 1.0, "draft")
+    conn3.close()
+
+    # 4. Stored capitals-only line-up BOOM 1.0 is NEVER replaced by lower-conf capitals-only readings (B0OM 0.90).
+    from draftvision.ocr.draft import save_lineup_to_db
+
+    conn4 = open_db(tmp_path / "m4.db")
+    save_lineup_to_db(conn4, "m", _result("BOOM", 1.0), vod_time_s=20.0)
+    reconcile_player_igns(
+        conn4, "m",
+        draft=_result("B0OM", 0.90),
+        lineup=None,
+        postgame=_pg("B0OM", 0.90),
+        postgame_slots={("blue", 0): (0, "B0OM")},
+    )
+    assert _stored(conn4) == ("BOOM", 1.0, "lineup")
+    conn4.close()
+
+
+def test_t0209_caps_refinement_requires_folded_equality_and_true_caps_only_source(tmp_path):
+    """T-0209 M2: caps refinement must only fire when the new spelling folds equal to the stored
+    spelling AND the stored capitals reading did not already come from a mixed-case screen."""
+    from draftvision.ocr.draft import save_lineup_to_db
+
+    # 1. Stored capitals-only 'ZOREN' 1.0 must NOT be replaced at lower confidence by a non-folded name ('Koran' 0.85).
+    conn1 = open_db(tmp_path / "m1.db")
+    save_lineup_to_db(conn1, "m", _result("ZOREN", 1.0), vod_time_s=20.0)
+    reconcile_player_igns(
+        conn1, "m",
+        draft=_result("Koran", 0.85),
+        lineup=None,
+        postgame=_pg("Koran", 0.80),
+        postgame_slots={("blue", 0): (0, "Koran")},
+    )
+    assert _stored(conn1) == ("ZOREN", 1.0, "lineup")
+    conn1.close()
+
+    # 2. Stored capitals 'DORIN' 1.0 from a mixed-case draft screen (slot 1 'Talen') is NOT capitals-only,
+    #    so lower-confidence mixed-case readings ('Dorin' 0.80) must NOT replace it.
+    conn2 = open_db(tmp_path / "m2.db")
+    save_draft_to_db(conn2, "m", _result("DORIN", 1.0, blue_extra={1: ("Talen", 1.0)}), vod_time_s=10.0)
+    # Pass draft with slot 1 'Talen' (so draft is known mixed-case) while slot 0 is reconciled by lineup + postgame.
+    draft_other_only = _result(None, None, blue_extra={1: ("Talen", 1.0)})
+    reconcile_player_igns(
+        conn2, "m",
+        draft=draft_other_only,
+        lineup=_result("Dorin", 0.80),
+        postgame=_pg("DORIN", 0.80),
+        postgame_slots={("blue", 0): (0, "DORIN")},
+    )
+    assert _stored(conn2, "blue", 0) == ("DORIN", 1.0, "draft")
+    conn2.close()

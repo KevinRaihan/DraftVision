@@ -1310,13 +1310,9 @@ def reconcile_player_igns(
         compact = 0 if (" " in ign) else 1
         return (conf, has_lower, mixed_scr, compact, source_rank.get(src, 0))
 
-    def _has_folded_digit(text: str) -> bool:
-        return "1" in text or "0" in text
-
     def can_distinguish_lookalikes(it: Tuple[str, str, float]) -> bool:
         """True when a reading comes from a screen that is not capitals-only (can tell case and 1/I/l, 0/O apart)."""
-        src, ign, _ = it
-        return any(ch.islower() for ch in ign) or screen_has_lower.get(src, False)
+        return screen_has_lower.get(it[0], False)
 
     def pick_from_cluster(cl: List[Tuple[str, str, float]]) -> Tuple[str, float, str]:
         clean_pool = [
@@ -1326,17 +1322,14 @@ def reconcile_player_igns(
         pool = clean_pool if clean_pool else cl
         best = max(pool, key=rank_key)
         # When spellings agree only through folding (1/I/l, 0/O, case), take those characters from
-        # a reading that can distinguish them, whatever the capitals-only reading's confidence (T-0205).
-        folded_best = _fold_ign_lookalike(best[1])
-        folded_peers = [it for it in pool if _fold_ign_lookalike(it[1]) == folded_best]
+        # a reading on a screen that can distinguish them, whatever the capitals-only reading's
+        # confidence. With no such screen, keep the highest-confidence reading as is (T-0205, T-0209).
         if not can_distinguish_lookalikes(best):
+            folded_best = _fold_ign_lookalike(best[1])
+            folded_peers = [it for it in pool if _fold_ign_lookalike(it[1]) == folded_best]
             distinguishable = [it for it in folded_peers if can_distinguish_lookalikes(it)]
             if distinguishable:
                 best = max(distinguishable, key=rank_key)
-            else:
-                digit_peers = [it for it in folded_peers if _has_folded_digit(it[1])]
-                if digit_peers:
-                    best = max(digit_peers, key=rank_key)
         spelling = best[1]
         # Confidence always comes from a real reading of the kept exact spelling, never another spelling.
         same = [it for it in pool if it[1] == spelling]
@@ -1376,11 +1369,7 @@ def reconcile_player_igns(
             chosen_ign is not None
             and cur_is_caps_only
             and _fold_ign_lookalike(chosen_ign) == _fold_ign_lookalike(cur_ign)
-            and (
-                any(ch.islower() for ch in chosen_ign)
-                or screen_has_lower.get(chosen_src or "", False)
-                or (not _has_folded_digit(cur_ign) and _has_folded_digit(chosen_ign))
-            )
+            and screen_has_lower.get(chosen_src or "", False)
         )
         # Never replace a stored reading with a lower-confidence one (unless a strict multi-source majority
         # overrode a lone misread, a capitals-only reading is refined by a distinguishable screen, or a real
