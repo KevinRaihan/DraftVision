@@ -154,6 +154,9 @@ class PortraitTemplateMatcher:
         self._color_squares: Dict[str, np.ndarray] = {}
         self._extra_color_squares: Dict[str, List[np.ndarray]] = {}
         self._color_64: Dict[str, np.ndarray] = {}
+        self._ban_gray_sources: Dict[str, List[np.ndarray]] = {}
+        self._ban_templates_cache: Optional[List[Tuple[str, List, List]]] = None
+        self._ban_result_cache: Dict[bytes, Tuple[Optional[str], float]] = {}
         self._mask = self._build_circular_mask(size)
         yy, xx = np.ogrid[:64, :64]
         self._mask_64_u8 = (((xx - 31.5) ** 2 + (yy - 31.5) ** 2) <= (24.0**2)).astype(np.uint8) * 255
@@ -174,6 +177,10 @@ class PortraitTemplateMatcher:
             margin = max(1, int(round(min(hh, ww) * 0.15)))
             self._color_squares[canonical] = img[margin : hh - margin, margin : ww - margin]
             self._color_64[canonical] = cv2.resize(img, (64, 64), interpolation=cv2.INTER_AREA)
+            b_mg = max(1, int(round(min(hh, ww) * 0.06)))
+            self._ban_gray_sources.setdefault(canonical, []).append(
+                cv2.cvtColor(img[b_mg : hh - b_mg, b_mg : ww - b_mg], cv2.COLOR_BGR2GRAY)
+            )
 
         sq_root = Path(square_heroes_dir) if square_heroes_dir is not None else (root.parent / "heroes_square")
         if sq_root.exists():
@@ -191,6 +198,31 @@ class PortraitTemplateMatcher:
                     self._extra_color_squares.setdefault(canonical, []).append(sq)
                 else:
                     self._color_squares[canonical] = sq
+                b_mg = max(1, int(round(min(hh, ww) * 0.06)))
+                self._ban_gray_sources.setdefault(canonical, []).append(
+                    cv2.cvtColor(img[b_mg : hh - b_mg, b_mg : ww - b_mg], cv2.COLOR_BGR2GRAY)
+                )
+
+        # Optional sibling broadcast portrait variants (community_head & upper bust of squareheadbig, T-0177).
+        for sib_name, crop_bust in (("heroes_chead", False), ("heroes_sqbig", True)):
+            sib_root = root.parent / sib_name
+            if not sib_root.exists():
+                continue
+            for png in sorted(sib_root.glob("*.png")):
+                canonical = resolver.resolve(png.stem, allow_fuzzy=False, allow_prefix=False)
+                if not canonical:
+                    continue
+                g_img = cv2.imread(str(png), cv2.IMREAD_GRAYSCALE)
+                if g_img is None or g_img.size == 0:
+                    continue
+                hh, ww = g_img.shape[:2]
+                if crop_bust:
+                    sub = g_img[0 : max(8, int(hh * 0.62)), int(ww * 0.18) : max(8, int(ww * 0.82))]
+                else:
+                    b_mg = max(1, int(round(min(hh, ww) * 0.06)))
+                    sub = g_img[b_mg : hh - b_mg, b_mg : ww - b_mg]
+                if sub.size > 0:
+                    self._ban_gray_sources.setdefault(canonical, []).append(sub)
 
     @staticmethod
     def _build_circular_mask(size: int) -> np.ndarray:
@@ -238,6 +270,120 @@ class PortraitTemplateMatcher:
         if best_hero is None or best_score < min_score or (best_score - second_score) < min_margin:
             return (None, max(0.0, round(best_score, 4)))
         return (best_hero, min(1.0, round(best_score, 4)))
+
+    @staticmethod
+    def _sobel_feats(gray: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        gf = gray.astype(np.float32)
+        gx = cv2.Sobel(gf, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gf, cv2.CV_32F, 0, 1, ksize=3)
+        return (gx, gy, np.hypot(gx, gy))
+
+    def _ensure_ban_templates(self) -> List[Tuple[str, List, List]]:
+        if self._ban_templates_cache is not None:
+            return self._ban_templates_cache
+        built: List[Tuple[str, List, List]] = []
+        for hero, srcs in sorted(self._ban_gray_sources.items()):
+            small_tmpls = []
+            big_tmpls = []
+            uniq: List[np.ndarray] = []
+            for s in srcs:
+                s32 = cv2.resize(s, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+                s32 = (s32 - float(s32.mean())) / (float(s32.std()) + 1e-6)
+                if all(float((s32 * u).mean()) < 0.94 for u in uniq):
+                    uniq.append(s32)
+                    for t0 in (s, cv2.flip(s, 1)):
+                        for sz in (38, 46, 54, 62):
+                            tg = cv2.resize(t0, (sz, sz), interpolation=cv2.INTER_AREA)
+                            tx, ty, tmag = self._sobel_feats(tg)
+                            tvec = np.concatenate([tx.ravel(), ty.ravel()])
+                            tn = float(np.linalg.norm(tvec)) + 1e-6
+                            small_tmpls.append((sz, tg, tmag, tvec / tn))
+                        tg72 = cv2.resize(t0, (72, 72), interpolation=cv2.INTER_AREA)
+                        tx72, ty72, tmag72 = self._sobel_feats(tg72)
+                        big_tmpls.append((tg72, tx72, ty72, tmag72))
+            if small_tmpls or big_tmpls:
+                built.append((hero, small_tmpls, big_tmpls))
+        self._ban_templates_cache = built
+        return built
+
+    def match_ban(
+        self,
+        crop_bgr: np.ndarray,
+        *,
+        min_score: float = 0.43,
+        min_margin: float = 0.025,
+    ) -> Tuple[Optional[str], float]:
+        """Flip-invariant, bidirectional multi-scale grayscale + Sobel edge matcher for draft ban icons (T-0177)."""
+        if not self._ban_gray_sources or crop_bgr is None or crop_bgr.size == 0:
+            return (None, 0.0)
+        g64 = cv2.cvtColor(cv2.resize(crop_bgr, (64, 64), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        if float(g64.std()) < 10.0:
+            return (None, 0.0)
+        cache_key = (cv2.resize(g64, (16, 16), interpolation=cv2.INTER_AREA) // 8).tobytes()
+        cached = self._ban_result_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        px64, py64, pmag64 = self._sobel_feats(g64)
+        g56 = cv2.resize(g64, (56, 56), interpolation=cv2.INTER_AREA)
+        px56, py56, pmag56 = self._sobel_feats(g56)
+        pvec56 = np.concatenate([px56.ravel(), py56.ravel()])
+        pvec56_u = pvec56 / (float(np.linalg.norm(pvec56)) + 1e-6)
+
+        scored: List[Tuple[float, str]] = []
+        for hero, small_tmpls, big_tmpls in self._ensure_ban_templates():
+            best_comb = -1.0
+            for sz, tg, tmag, tvec_u in small_tmpls:
+                r_g = cv2.matchTemplate(g64, tg, cv2.TM_CCOEFF_NORMED)
+                r_m = cv2.matchTemplate(pmag64, tmag, cv2.TM_CCOEFF_NORMED)
+                r_comb = 0.50 * r_g + 0.50 * r_m
+                _, mv, _, ml = cv2.minMaxLoc(r_comb)
+                if mv < 0.30:
+                    continue
+                x, y = ml
+                ncc = float(r_g[y, x])
+                gm = float(r_m[y, x])
+                pvec = np.concatenate([px64[y : y + sz, x : x + sz].ravel(), py64[y : y + sz, x : x + sz].ravel()])
+                gv = float(np.dot(pvec, tvec_u) / (float(np.linalg.norm(pvec)) + 1e-6))
+                comb = 0.35 * ncc + 0.35 * gv + 0.30 * gm
+                if comb > best_comb:
+                    best_comb = comb
+            for tg, tx, ty, tmag in big_tmpls:
+                r_g = cv2.matchTemplate(tg, g56, cv2.TM_CCOEFF_NORMED)
+                r_m = cv2.matchTemplate(tmag, pmag56, cv2.TM_CCOEFF_NORMED)
+                r_comb = 0.50 * r_g + 0.50 * r_m
+                _, mv, _, ml = cv2.minMaxLoc(r_comb)
+                if mv < 0.30:
+                    continue
+                x, y = ml
+                ncc = float(r_g[y, x])
+                gm = float(r_m[y, x])
+                tvec = np.concatenate([tx[y : y + 56, x : x + 56].ravel(), ty[y : y + 56, x : x + 56].ravel()])
+                gv = float(np.dot(pvec56_u, tvec) / (float(np.linalg.norm(tvec)) + 1e-6))
+                comb = 0.35 * ncc + 0.35 * gv + 0.30 * gm
+                if comb > best_comb:
+                    best_comb = comb
+            if best_comb > 0.28:
+                scored.append((best_comb, hero))
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        result: Tuple[Optional[str], float]
+        if not scored:
+            result = (None, 0.0)
+        else:
+            c1, h1 = scored[0]
+            c2 = scored[1][0] if len(scored) > 1 else 0.0
+            if (c1 >= min_score and (c1 - c2) >= min_margin) or (
+                c1 >= (min_score - 0.06) and (c1 - c2) >= max(min_margin + 0.02, 0.045)
+            ):
+                result = (h1, min(1.0, round(c1, 4)))
+            else:
+                result = (None, max(0.0, round(c1, 4)))
+
+        if len(self._ban_result_cache) >= 256:
+            self._ban_result_cache.clear()
+        self._ban_result_cache[cache_key] = result
+        return result
 
     @staticmethod
     def _gradient_alignment(patch_bgr: np.ndarray, tmpl_bgr: np.ndarray) -> Tuple[float, float]:
@@ -865,7 +1011,10 @@ def parse_draft_frame(
             x1, y1, x2, y2 = profile.get("draft", f"{side}_bans").to_pixels(w, h)
             ban_strip = frame_bgr[y1:y2, x1:x2]
             for idx, b_crop in enumerate(_split_horizontal(ban_strip, 5)):
-                m_hero, m_conf = matcher.match(b_crop, min_score=ban_min_score, min_margin=ban_min_margin)
+                if hasattr(matcher, "match_ban"):
+                    m_hero, m_conf = matcher.match_ban(b_crop)
+                else:
+                    m_hero, m_conf = matcher.match(b_crop, min_score=ban_min_score, min_margin=ban_min_margin)
                 if m_hero is not None:
                     bans_by_side[side][idx] = m_hero
                     ban_confs_by_side[side][idx] = m_conf

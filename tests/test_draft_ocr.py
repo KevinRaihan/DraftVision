@@ -666,3 +666,44 @@ def test_t0177_select_draft_team_drops_emblem_subtext_and_keeps_main_tag():
     # Case D: trailing flag-icon noise ('C=') is stripped cleanly.
     flag_noise = [OCRBox("VEX C=", 0.95, (10, 20, 60, 22))]
     assert _select_draft_team_from_boxes(flag_noise) == ("VEX", 0.95)
+
+
+def test_t0177_match_ban_handles_flipped_and_zoomed_grayscale_icons_and_rejects_blank(tmp_path: Path):
+    """match_ban matches horizontally mirrored and zoomed grayscale ban icons and rejects flat/unrelated crops (T-0177)."""
+    import numpy as np
+
+    resolver = HeroResolver(["Alpha", "Beta"])
+    heroes_dir = tmp_path / "heroes"
+    heroes_dir.mkdir()
+
+    # Build two distinct high-contrast structured synthetic portraits (made-up heroes).
+    alpha = np.full((100, 100, 3), 30, dtype=np.uint8)
+    cv2.circle(alpha, (35, 40), 18, (230, 220, 200), -1)
+    cv2.rectangle(alpha, (55, 20), (88, 80), (180, 180, 180), 4)
+    cv2.line(alpha, (12, 85), (88, 18), (255, 255, 255), 3)
+
+    beta = np.full((100, 100, 3), 25, dtype=np.uint8)
+    cv2.rectangle(beta, (18, 18), (82, 42), (240, 240, 240), -1)
+    cv2.circle(beta, (50, 72), 20, (190, 190, 190), 4)
+
+    cv2.imwrite(str(heroes_dir / "alpha.png"), alpha)
+    cv2.imwrite(str(heroes_dir / "beta.png"), beta)
+
+    matcher = PortraitTemplateMatcher(heroes_dir, resolver)
+
+    # Horizontally flipped + desaturated + padded (zoomed-out) ban icon -> matches Alpha.
+    flipped_gray = cv2.cvtColor(cv2.cvtColor(cv2.flip(alpha, 1), cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+    zoomed_out = np.full((96, 96, 3), 20, dtype=np.uint8)
+    zoomed_out[14:82, 14:82] = cv2.resize(flipped_gray, (68, 68), interpolation=cv2.INTER_AREA)
+    h1, s1 = matcher.match_ban(zoomed_out)
+    assert h1 == "Alpha" and s1 >= 0.50
+
+    # Zoomed-in crop (center 75% of Beta) -> matches Beta via big_tmpls.
+    zoomed_in = cv2.cvtColor(cv2.cvtColor(beta[12:88, 12:88], cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+    h2, s2 = matcher.match_ban(zoomed_in)
+    assert h2 == "Beta" and s2 >= 0.50
+
+    # Opposite control: blank/flat empty ban slot returns (None, 0.0).
+    blank = np.full((64, 64, 3), 40, dtype=np.uint8)
+    h3, s3 = matcher.match_ban(blank)
+    assert h3 is None and s3 == 0.0
