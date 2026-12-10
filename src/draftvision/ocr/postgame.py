@@ -1168,6 +1168,21 @@ def _fold_ign_lookalike(text: str) -> str:
     return norm.translate(_LOOKALIKE_TRANS)
 
 
+def _caps_distinguishes_l_over_i(mixed_ign: str, caps_ign: str) -> bool:
+    """Return True when `caps_ign` prints unambiguous 'L' where `mixed_ign` has 'i'/'I' (T-0177).
+
+    Capitals-only screens cannot tell case or 1/I apart, but capital 'L' is visually distinct from
+    capital 'I', whereas mixed-case italic fonts often misread lowercase 'l' as 'i'.
+    """
+    m = re.sub(r"[^A-Za-z0-9]+", "", mixed_ign)
+    c = re.sub(r"[^A-Za-z0-9]+", "", caps_ign)
+    if not m or len(m) != len(c):
+        return False
+    if _fold_ign_lookalike(m) != _fold_ign_lookalike(c):
+        return False
+    return any(cm in ("i", "I") and cc == "L" for cm, cc in zip(m, c))
+
+
 def _strip_single_edge_token(text: str) -> Tuple[str, ...]:
     """Return candidate spellings obtained by stripping edge role-icon noise or one short (<=3 alnum) edge token."""
     raw = text.strip()
@@ -1343,15 +1358,38 @@ def reconcile_player_igns(
         ]
         pool = clean_pool if clean_pool else cl
         best = max(pool, key=rank_key)
+        folded_best = _fold_ign_lookalike(best[1])
+        folded_peers = [it for it in pool if _fold_ign_lookalike(it[1]) == folded_best]
+        caps_peers = [it for it in folded_peers if not can_distinguish_lookalikes(it)]
+
+        def _has_l_contradiction(it: Tuple[str, str, float]) -> bool:
+            return any(_caps_distinguishes_l_over_i(it[1], cp[1]) for cp in caps_peers)
+
         # When spellings agree only through folding (1/I/l, 0/O, case), take those characters from
         # a reading on a screen that can distinguish them, whatever the capitals-only reading's
-        # confidence. With no such screen, keep the highest-confidence reading as is (T-0205, T-0209).
+        # confidence. Conversely, when a capitals-only screen prints unambiguous 'L' where a
+        # mixed-case reading has 'i'/'I', prefer an uncontradicted mixed-case peer or the
+        # capitals-only reading that can tell 'L' from 'I' (T-0205, T-0209, T-0177).
         if not can_distinguish_lookalikes(best):
-            folded_best = _fold_ign_lookalike(best[1])
-            folded_peers = [it for it in pool if _fold_ign_lookalike(it[1]) == folded_best]
-            distinguishable = [it for it in folded_peers if can_distinguish_lookalikes(it)]
+            distinguishable = [
+                it for it in folded_peers
+                if can_distinguish_lookalikes(it) and not _has_l_contradiction(it)
+            ]
             if distinguishable:
                 best = max(distinguishable, key=rank_key)
+        elif _has_l_contradiction(best):
+            uncontradicted_mixed = [
+                it for it in folded_peers
+                if can_distinguish_lookalikes(it) and not _has_l_contradiction(it)
+            ]
+            if uncontradicted_mixed:
+                best = max(uncontradicted_mixed, key=rank_key)
+            else:
+                l_confirming_caps = [
+                    cp for cp in caps_peers if _caps_distinguishes_l_over_i(best[1], cp[1])
+                ]
+                if l_confirming_caps:
+                    best = max(l_confirming_caps, key=rank_key)
         spelling = best[1]
         # Confidence always comes from a real reading of the kept exact spelling, never another spelling.
         same = [it for it in pool if it[1] == spelling]
@@ -1373,11 +1411,14 @@ def reconcile_player_igns(
             reverse=True,
         )
         is_majority_override = False
+        win_cluster: List[Tuple[str, str, float]] = []
         if len(clusters) == 1:
-            chosen_ign, chosen_conf, chosen_src = pick_from_cluster(clusters[0])
+            win_cluster = clusters[0]
+            chosen_ign, chosen_conf, chosen_src = pick_from_cluster(win_cluster)
         elif len(distinct_sources(clusters[0])) > len(distinct_sources(clusters[1])):
             is_majority_override = True
-            chosen_ign, chosen_conf, chosen_src = pick_from_cluster(clusters[0])
+            win_cluster = clusters[0]
+            chosen_ign, chosen_conf, chosen_src = pick_from_cluster(win_cluster)
         else:
             # Real disagreement without a strict multi-source majority: store NULL, never a guess.
             chosen_ign = chosen_conf = chosen_src = None
@@ -1387,11 +1428,23 @@ def reconcile_player_igns(
             and not any(ch.islower() for ch in cur_ign)
             and (cur_src is None or not screen_has_lower.get(cur_src, False))
         )
+        win_caps = [it for it in win_cluster if not can_distinguish_lookalikes(it)]
         is_caps_refinement = (
             chosen_ign is not None
-            and cur_is_caps_only
-            and _fold_ign_lookalike(chosen_ign) == _fold_ign_lookalike(cur_ign)
-            and screen_has_lower.get(chosen_src or "", False)
+            and cur_ign is not None
+            and (
+                (
+                    cur_is_caps_only
+                    and _fold_ign_lookalike(chosen_ign) == _fold_ign_lookalike(cur_ign)
+                    and screen_has_lower.get(chosen_src or "", False)
+                )
+                or (
+                    not cur_is_caps_only
+                    and _fold_ign_lookalike(chosen_ign) == _fold_ign_lookalike(cur_ign)
+                    and any(_caps_distinguishes_l_over_i(cur_ign, cp[1]) for cp in win_caps)
+                    and not any(_caps_distinguishes_l_over_i(chosen_ign, cp[1]) for cp in win_caps)
+                )
+            )
         )
         # Never replace a stored reading with a lower-confidence one (unless a strict multi-source majority
         # overrode a lone misread, a capitals-only reading is refined by a distinguishable screen, or a real

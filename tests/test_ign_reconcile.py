@@ -1018,3 +1018,49 @@ def test_t0209_caps_refinement_requires_folded_equality_and_true_caps_only_sourc
     )
     assert _stored(conn2, "blue", 0) == ("DORIN", 1.0, "draft")
     conn2.close()
+
+
+def test_t0177_caps_screen_distinguishes_l_from_italic_i(tmp_path):
+    """T-0177: capitals-only screens clearly distinguish 'L' from 'I', whereas mixed-case italic fonts
+    often confuse 'l' and 'i'. Never let an italic 'i' misread override an unambiguous capitals 'L'."""
+    # 1. Mixed-case draft misreads 'Blade' as 'Biade' (1.0), capitals-only results prints 'BLADE' (0.5)
+    #    -> keep printed 'BLADE' at its real confidence rather than the unprinted 'Biade'.
+    conn1 = _db(tmp_path, "Biade", 1.0)
+    reconcile_player_igns(
+        conn1, "m",
+        draft=_result("Biade", 1.0),
+        lineup=None,
+        postgame=_pg("BLADE", 0.5),
+        postgame_slots={("blue", 0): (0, "BLADE")},
+    )
+    assert _stored(conn1) == ("BLADE", 0.5, "postgame")
+    conn1.close()
+
+    # 2. When a second mixed-case screen (lineup) reads 'Blade' (0.8) agreeing with capitals 'BLADE' (0.5),
+    #    prefer the uncontradicted mixed-case 'Blade' over the italic 'Biade' (1.0).
+    conn2 = open_db(tmp_path / "m2.db")
+    save_draft_to_db(conn2, "m", _result("Biade", 1.0), vod_time_s=10.0)
+    reconcile_player_igns(
+        conn2, "m",
+        draft=_result("Biade", 1.0),
+        lineup=_result("Blade", 0.8),
+        postgame=_pg("BLADE", 0.5),
+        postgame_slots={("blue", 0): (0, "BLADE")},
+    )
+    assert _stored(conn2) == ("Blade", 0.8, "lineup")
+    conn2.close()
+
+    # 3. Opposite case: explicit digit '1' in mixed-case ('Vex1or') vs caps 'VEXLOR' must NOT trigger
+    #    the i/I-vs-L rule (digit '1' stays protected by mixed-case preference).
+    conn3 = open_db(tmp_path / "m3.db")
+    save_draft_to_db(conn3, "m", _result("Vex1or", 0.9), vod_time_s=10.0)
+    reconcile_player_igns(
+        conn3, "m",
+        draft=_result("Vex1or", 0.9),
+        lineup=None,
+        postgame=_pg("VEXLOR", 1.0),
+        postgame_slots={("blue", 0): (0, "VEXLOR")},
+    )
+    assert _stored(conn3) == ("Vex1or", 0.9, "draft")
+    conn3.close()
+
