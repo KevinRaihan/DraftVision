@@ -214,3 +214,78 @@ def test_t0152_sync_catalog_retries_429_and_reports_missing_square_portraits_wit
     captured = capsys.readouterr()
     assert rc == 2
     assert "Ling" in captured.err and "partial" in captured.err.lower()
+
+
+def test_t0177_sync_catalog_downloads_community_head_and_squareheadbig(tmp_path):
+    """T-0177: sync_catalog downloads community_head into heroes_chead/ and squareheadbig into heroes_sqbig/."""
+    from draftvision.catalog import sync as sync_mod
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    class _Resp:
+        def __init__(self, payload=None, content=b"", ctype="application/json"):
+            self._payload = payload
+            self.content = content
+            self.status_code = 200
+            self.headers = {"Content-Type": ctype}
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class _Sess:
+        headers: dict = {}
+
+        def get(self, url, params=None, timeout=30):
+            if url.endswith("/api/heroes"):
+                return _Resp({
+                    "data": {
+                        "records": [
+                            {
+                                "data": {
+                                    "hero_id": 999,
+                                    "head": "https://img/chead999.png",
+                                    "hero": {
+                                        "data": {
+                                            "name": "Solara",
+                                            "head": "https://img/h999.png",
+                                            "squarehead": "https://img/sq999.png",
+                                            "squareheadbig": "https://img/sqbig999.png",
+                                        }
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                })
+            if url.endswith("/api/academy/equipment/expanded"):
+                return _Resp({
+                    "data": {
+                        "records": [
+                            {
+                                "data": {
+                                    "equipid": 1301,
+                                    "equipname": "Boots",
+                                    "equiptype": "3",
+                                    "equiptypename": "Movement",
+                                    "targetequipid": "",
+                                    "equipicon": "https://img/1301.png",
+                                }
+                            }
+                        ]
+                    }
+                })
+            if url.endswith("/api/academy/spells") or url.endswith("/api/academy/emblems"):
+                return _Resp({"data": {"records": []}})
+            return _Resp(content=png_bytes, ctype="image/png")
+
+    assets_dir = tmp_path / "assets"
+    summary = sync_mod.sync_catalog(tmp_path / "catalog", assets_dir, session=_Sess(), max_workers=2)
+    assert summary["partial"] is False
+    assert (assets_dir / "heroes" / "solara.png").exists()
+    assert (assets_dir / "heroes_square" / "solara.png").exists()
+    assert (assets_dir / "heroes_chead" / "solara.png").exists()
+    assert (assets_dir / "heroes_sqbig" / "solara.png").exists()
+

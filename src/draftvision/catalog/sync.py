@@ -29,6 +29,8 @@ class HeroEntry:
     safe_name: str
     head_url: Optional[str]
     squarehead_url: Optional[str] = None
+    community_head_url: Optional[str] = None
+    squareheadbig_url: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -94,7 +96,11 @@ def parse_heroes_payload(records: Sequence[Dict]) -> List[HeroEntry]:
         seen.add(hid)
         head_url = hero_data.get("head") or None
         squarehead_url = hero_data.get("squarehead") or data.get("head") or None
-        entries.append(HeroEntry(hid, name, safe_slug(name), head_url, squarehead_url))
+        community_head_url = data.get("head") or None
+        squareheadbig_url = hero_data.get("squareheadbig") or None
+        entries.append(
+            HeroEntry(hid, name, safe_slug(name), head_url, squarehead_url, community_head_url, squareheadbig_url)
+        )
     entries.sort(key=lambda h: h.hero_id)
     return entries
 
@@ -338,7 +344,7 @@ def _retry_after_seconds(resp: object, fallback_s: float) -> float:
     return fallback_s
 
 
-def _fetch_hero_squarehead_url(
+def _fetch_hero_portrait_urls(
     session: requests.Session,
     base_url: str,
     hero_id: int,
@@ -346,8 +352,8 @@ def _fetch_hero_squarehead_url(
     max_attempts: int = 5,
     base_backoff_s: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
-) -> Tuple[Optional[str], Optional[str]]:
-    """Fetch a hero's square draft portrait URL (`squarehead`) with retry & backoff (T-0152)."""
+) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Fetch hero squarehead, community_head, and squareheadbig URLs with retry & backoff (T-0152, T-0177)."""
     last_err: Optional[str] = None
     for attempt in range(max_attempts):
         try:
@@ -359,24 +365,57 @@ def _fetch_hero_squarehead_url(
                     delay = _retry_after_seconds(resp, base_backoff_s * (2**attempt))
                     sleep_fn(delay)
                     continue
-                return (None, last_err)
+                return (None, None, None, last_err)
             resp.raise_for_status()
             records = resp.json().get("data", {}).get("records") or []
             if not records:
-                return (None, "empty_records")
+                return (None, None, None, "empty_records")
             d = records[0].get("data") or {}
             hd = (d.get("hero") or {}).get("data") or {}
-            url = hd.get("squarehead") or d.get("head")
-            if url:
-                return (str(url), None)
-            return (None, "missing_squarehead_field")
+            sq_url = hd.get("squarehead") or d.get("head")
+            chead_url = d.get("head") or None
+            sqbig_url = hd.get("squareheadbig") or None
+            if sq_url:
+                return (
+                    str(sq_url),
+                    str(chead_url) if chead_url else None,
+                    str(sqbig_url) if sqbig_url else None,
+                    None,
+                )
+            return (
+                None,
+                str(chead_url) if chead_url else None,
+                str(sqbig_url) if sqbig_url else None,
+                "missing_squarehead_field",
+            )
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
             if attempt + 1 < max_attempts:
                 sleep_fn(base_backoff_s * (2**attempt))
                 continue
-            return (None, last_err)
-    return (None, last_err or "unknown_error")
+            return (None, None, None, last_err)
+    return (None, None, None, last_err or "unknown_error")
+
+
+def _fetch_hero_squarehead_url(
+    session: requests.Session,
+    base_url: str,
+    hero_id: int,
+    *,
+    max_attempts: int = 5,
+    base_backoff_s: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Fetch a hero's square draft portrait URL (`squarehead`) with retry & backoff (T-0152)."""
+    sq_url, _, _, err = _fetch_hero_portrait_urls(
+        session,
+        base_url,
+        hero_id,
+        max_attempts=max_attempts,
+        base_backoff_s=base_backoff_s,
+        sleep_fn=sleep_fn,
+    )
+    return (sq_url, err)
 
 
 def sync_catalog(
@@ -410,20 +449,36 @@ def sync_catalog(
         )
 
         heroes = parse_heroes_payload(hero_records)
-        # Preserve cached squarehead_url values from an existing catalog.json to avoid unnecessary detail calls.
+        # Preserve cached portrait URLs from an existing catalog.json to avoid unnecessary detail calls.
         existing_sq: Dict[int, str] = {}
+        existing_chead: Dict[int, str] = {}
+        existing_sqbig: Dict[int, str] = {}
         existing_cat = Path(catalog_dir) / "catalog.json"
         if existing_cat.exists():
             try:
                 prev_payload = json.loads(existing_cat.read_text(encoding="utf-8"))
                 for ph in prev_payload.get("heroes") or ():
-                    if ph.get("hero_id") is not None and ph.get("squarehead_url"):
-                        existing_sq[int(ph["hero_id"])] = str(ph["squarehead_url"])
+                    if ph.get("hero_id") is not None:
+                        hid_p = int(ph["hero_id"])
+                        if ph.get("squarehead_url"):
+                            existing_sq[hid_p] = str(ph["squarehead_url"])
+                        if ph.get("community_head_url"):
+                            existing_chead[hid_p] = str(ph["community_head_url"])
+                        if ph.get("squareheadbig_url"):
+                            existing_sqbig[hid_p] = str(ph["squareheadbig_url"])
             except Exception:
                 pass
-        if existing_sq:
+        if existing_sq or existing_chead or existing_sqbig:
             heroes = [
-                HeroEntry(h.hero_id, h.name, h.safe_name, h.head_url, h.squarehead_url or existing_sq.get(h.hero_id))
+                HeroEntry(
+                    h.hero_id,
+                    h.name,
+                    h.safe_name,
+                    h.head_url,
+                    h.squarehead_url or existing_sq.get(h.hero_id),
+                    h.community_head_url or existing_chead.get(h.hero_id),
+                    h.squareheadbig_url or existing_sqbig.get(h.hero_id),
+                )
                 for h in heroes
             ]
         sq_errors: Dict[int, str] = {}
@@ -437,7 +492,7 @@ def sync_catalog(
                 if fetched_calls > 0 and detail_delay_s > 0:
                     sleep_fn(detail_delay_s)
                 fetched_calls += 1
-                sq_url, err = _fetch_hero_squarehead_url(
+                sq_url, chead_url, sqbig_url, err = _fetch_hero_portrait_urls(
                     sess,
                     base_url,
                     h.hero_id,
@@ -445,10 +500,30 @@ def sync_catalog(
                     sleep_fn=sleep_fn,
                 )
                 if sq_url:
-                    enriched.append(HeroEntry(h.hero_id, h.name, h.safe_name, h.head_url, sq_url))
+                    enriched.append(
+                        HeroEntry(
+                            h.hero_id,
+                            h.name,
+                            h.safe_name,
+                            h.head_url,
+                            sq_url,
+                            h.community_head_url or chead_url,
+                            h.squareheadbig_url or sqbig_url,
+                        )
+                    )
                 else:
                     sq_errors[h.hero_id] = err or "unavailable"
-                    enriched.append(h)
+                    enriched.append(
+                        HeroEntry(
+                            h.hero_id,
+                            h.name,
+                            h.safe_name,
+                            h.head_url,
+                            h.squarehead_url,
+                            h.community_head_url or chead_url,
+                            h.squareheadbig_url or sqbig_url,
+                        )
+                    )
             heroes = enriched
         equipment = parse_equipment_payload(equip_records)
         spells = parse_spells_payload(spell_records)
@@ -494,6 +569,10 @@ def sync_catalog(
                     jobs.append((h.head_url, assets_root / "heroes" / f"{h.safe_name}.png"))
                 if h.squarehead_url:
                     jobs.append((h.squarehead_url, assets_root / "heroes_square" / f"{h.safe_name}.png"))
+                if h.community_head_url:
+                    jobs.append((h.community_head_url, assets_root / "heroes_chead" / f"{h.safe_name}.png"))
+                if h.squareheadbig_url:
+                    jobs.append((h.squareheadbig_url, assets_root / "heroes_sqbig" / f"{h.safe_name}.png"))
             for item in equipment:
                 if item.icon_url:
                     jobs.append((item.icon_url, assets_root / "items" / f"{item.equip_id}.png"))
