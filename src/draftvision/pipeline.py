@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 import sqlite3
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 from draftvision.bridge import find_draftpicks_game_key
 from draftvision.detectors.items import (
@@ -102,6 +106,9 @@ class MatchAnalysisSummary:
     elapsed_s: float
     unresolved_cooldowns: int = 0
     unresolved_toasts: int = 0
+    vision_empty_reads: int = 0
+    vision_retries: int = 0
+    incomplete: bool = False
     minimap_analytics: Optional[Dict[str, object]] = None
     heroes_unseen: Optional[List[str]] = None
     error: Optional[str] = None
@@ -343,6 +350,127 @@ def _hud_reading_fits_layout(h: HUDFrameReading) -> bool:
     return golds_ok and kills_ok
 
 
+class _TrackedVisionEngine:
+    """Thin proxy counting Vision reads and empty reads across real or fake engines (T-0213)."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.total_reads: int = 0
+        self.empty_reads: int = 0
+
+    def read_boxes(self, crop_bgr, *, upscale: float = 1.0):
+        boxes = self._inner.read_boxes(crop_bgr, upscale=upscale)
+        if crop_bgr is not None and getattr(crop_bgr, "size", 0) > 0:
+            self.total_reads += 1
+            if not boxes:
+                self.empty_reads += 1
+        return boxes
+
+    def read_crops_parallel(self, crops: Dict[str, object], *, max_workers: int = 4, upscale: float = 1.0):
+        res = self._inner.read_crops_parallel(crops, max_workers=max_workers, upscale=upscale)
+        for key in sorted(crops):
+            crop = crops[key]
+            if crop is not None and getattr(crop, "size", 0) > 0:
+                self.total_reads += 1
+                if not res.get(key):
+                    self.empty_reads += 1
+        return res
+
+
+def _extract_vision_check_crops(frame_bgr, profile: LayoutProfile, surface: str) -> List[object]:
+    """Return the crops Vision was asked to read on `surface` so another reader can cross-check empties."""
+    h, w = frame_bgr.shape[:2]
+    crops: List[object] = []
+    if surface == "draft" and "draft" in profile.groups:
+        is_bottom_dock = profile.draft_layout == "bottom_dock"
+        is_vertical_hero = profile.draft_card_style == "vertical_hero"
+        for side in ("blue", "red"):
+            key = f"{side}_picks"
+            if key not in profile.groups["draft"]:
+                continue
+            x1, y1, x2, y2 = profile.get("draft", key).to_pixels(w, h)
+            panel = frame_bgr[y1:y2, x1:x2]
+            if panel.size == 0:
+                continue
+            ph, pw = panel.shape[:2]
+            for idx in range(5):
+                if is_bottom_dock:
+                    cx1, cx2 = int(round(idx * pw / 5.0)), int(round((idx + 1) * pw / 5.0))
+                    card = panel[:, cx1:cx2]
+                else:
+                    cy1, cy2 = int(round(idx * ph / 5.0)), int(round((idx + 1) * ph / 5.0))
+                    card = panel[cy1:cy2, :]
+                if card.size == 0:
+                    continue
+                if is_vertical_hero:
+                    crops.append(card[int(card.shape[0] * 0.80) :, :])
+                elif is_bottom_dock:
+                    crops.append(card[int(card.shape[0] * 0.78) :, :])
+                else:
+                    crops.append(card)
+    elif surface == "lineup" and "lineup" in profile.groups:
+        lineup = profile.groups["lineup"]
+        for side in ("blue", "red"):
+            key = f"{side}_cards"
+            if key not in lineup:
+                continue
+            x1, y1, x2, y2 = lineup[key].to_pixels(w, h)
+            panel = frame_bgr[y1:y2, x1:x2]
+            if panel.size == 0:
+                continue
+            pw = panel.shape[1]
+            for idx in range(5):
+                cx1, cx2 = int(round(idx * pw / 5.0)), int(round((idx + 1) * pw / 5.0))
+                card = panel[:, cx1:cx2]
+                if card.size > 0:
+                    crops.append(card[int(card.shape[0] * 0.88) :, :])
+    elif surface == "hud_cards" and "hud_cards" in profile.groups:
+        hc = profile.groups["hud_cards"]
+        for side in ("blue", "red"):
+            key = f"{side}_strip"
+            if key not in hc:
+                continue
+            x1, y1, x2, y2 = hc[key].to_pixels(w, h)
+            strip = frame_bgr[y1:y2, x1:x2]
+            if strip.size == 0:
+                continue
+            sh = strip.shape[0]
+            for idx in range(5):
+                cy1, cy2 = int(round(idx * sh / 5.0)), int(round((idx + 1) * sh / 5.0))
+                card = strip[cy1:cy2, :]
+                if card.size > 0:
+                    crops.append(card)
+    elif surface == "postgame" and "postgame" in profile.groups and "stats_table" in profile.groups["postgame"]:
+        x1, y1, x2, y2 = profile.get("postgame", "stats_table").to_pixels(w, h)
+        tbl = frame_bgr[y1:y2, x1:x2]
+        if tbl.size > 0:
+            crops.append(tbl)
+    return crops
+
+
+def _count_other_reader_text_hits(crops: Sequence[object], rapid: RapidOCREngine, *, single_table: bool = False) -> int:
+    """Count readable alphanumeric text hits found by RapidOCR on crops where Vision returned nothing."""
+    hits = 0
+    for crop in crops:
+        if crop is None or getattr(crop, "size", 0) == 0:
+            continue
+        if single_table:
+            for box in rapid.detect_and_read(crop):
+                if box.confidence >= 0.50 and len(re.sub(r"[^A-Za-z0-9]", "", box.text)) >= 2:
+                    hits += 1
+        else:
+            txt, conf = rapid.read_line(crop)
+            if txt and conf >= 0.50 and len(re.sub(r"[^A-Za-z0-9]", "", txt)) >= 2:
+                hits += 1
+            else:
+                if any(
+                    b.confidence >= 0.50 and len(re.sub(r"[^A-Za-z0-9]", "", b.text)) >= 2
+                    for b in rapid.detect_and_read(crop)
+                ):
+                    hits += 1
+    return hits
+
+
 def analyze_match(
     vod: str,
     *,
@@ -374,17 +502,21 @@ def analyze_match(
     region: Optional[str] = None,
     season: Optional[str] = None,
     title: Optional[str] = None,
+    vision_engine: Optional[AppleVisionEngine] = None,
+    rapid_engine: Optional[RapidOCREngine] = None,
 ) -> MatchAnalysisSummary:
     """Single-pass full-match VOD analyzer decoding video ONCE across all telemetry stages."""
     t0 = time.perf_counter()
-    rapid = RapidOCREngine()
-    vision: Optional[AppleVisionEngine] = None
+    rapid = rapid_engine or RapidOCREngine()
+    vision_proxy: Optional[_TrackedVisionEngine] = (
+        _TrackedVisionEngine(vision_engine) if vision_engine is not None else None
+    )
 
-    def _get_vision() -> AppleVisionEngine:
-        nonlocal vision
-        if vision is None:
-            vision = AppleVisionEngine(recognition_level="accurate", unit="line")
-        return vision
+    def _get_vision() -> _TrackedVisionEngine:
+        nonlocal vision_proxy
+        if vision_proxy is None:
+            vision_proxy = _TrackedVisionEngine(AppleVisionEngine(recognition_level="accurate", unit="line"))
+        return vision_proxy
 
     profile: Optional[LayoutProfile] = (
         load_profile(profile_path) if profile_path.lower() != "auto" else None
@@ -498,6 +630,8 @@ def analyze_match(
     last_slot_map_try_s = -999.0
     last_hud_portrait_try_s = -999.0
     hud_portrait_attempts = 0
+    vision_retries = 0
+    vision_incomplete_error: Optional[str] = None
     pre_profile_buffer: List[Tuple[int, float, bytes]] = []
     saved_pre_profile_buffer: List[Tuple[int, float, bytes]] = []
     pre_profile_max_frames = 300
@@ -560,6 +694,46 @@ def analyze_match(
             )
         draft_players = updated_refs
 
+    def _run_vision_checked(surface: str, img_bgr, v_time_s: float, fn):
+        """Run a Vision-backed parser; if every Vision crop returns empty while RapidOCR sees text,
+        retry twice and flag the run incomplete rather than silently storing a partial match (T-0213)."""
+        nonlocal vision_retries, vision_incomplete_error
+        assert profile is not None
+        v = _get_vision()
+        t_before, e_before = v.total_reads, v.empty_reads
+        res = fn(v)
+        d_total = v.total_reads - t_before
+        d_empty = v.empty_reads - e_before
+        if d_total > 0 and d_empty == d_total:
+            crops = _extract_vision_check_crops(img_bgr, profile, surface)
+            rapid_hits = _count_other_reader_text_hits(crops, rapid, single_table=(surface == "postgame"))
+            if rapid_hits >= 2:
+                recovered = False
+                for attempt in range(1, 3):
+                    vision_retries += 1
+                    logger.warning(
+                        "Apple Vision returned 0/%d text reads on %s at t=%.1fs (RapidOCR saw %d); retry %d/2",
+                        d_total,
+                        surface,
+                        v_time_s,
+                        rapid_hits,
+                        attempt,
+                    )
+                    rt0, re0 = v.total_reads, v.empty_reads
+                    res = fn(v)
+                    rd_total = v.total_reads - rt0
+                    rd_empty = v.empty_reads - re0
+                    if rd_total > 0 and rd_empty < rd_total:
+                        recovered = True
+                        break
+                if not recovered and vision_incomplete_error is None:
+                    vision_incomplete_error = (
+                        f"Apple Vision returned no text on {surface} frame at t={v_time_s:.1f}s "
+                        f"where RapidOCR read {rapid_hits} text regions (after 2 retries)"
+                    )
+                    logger.error(vision_incomplete_error)
+        return res
+
     def _process_draft_or_lineup_frame(
         img_bgr,
         f_idx: int,
@@ -580,12 +754,17 @@ def analyze_match(
         if obs_pre.has_draft_ui and enable_draft and resolver is not None:
             if (v_time_s - last_draft_vod_s) >= draft_min_interval_s:
                 last_draft_vod_s = v_time_s
-                d_res = parse_draft_frame(
+                d_res = _run_vision_checked(
+                    "draft",
                     img_bgr,
-                    profile,
-                    resolver,
-                    vision_engine=_get_vision(),
-                    matcher=portrait_matcher,
+                    v_time_s,
+                    lambda ve: parse_draft_frame(
+                        img_bgr,
+                        profile,
+                        resolver,
+                        vision_engine=ve,
+                        matcher=portrait_matcher,
+                    ),
                 )
                 draft_results.append((v_time_s, d_res))
                 agg_cur = aggregate_draft_sequence(draft_results, resolver=resolver)
@@ -604,14 +783,19 @@ def analyze_match(
             if cur_lu_count < 10:
                 last_lineup_vod_s = v_time_s
                 b_pool, r_pool = _collect_draft_pools()
-                lu_res = parse_lineup_frame(
+                lu_res = _run_vision_checked(
+                    "lineup",
                     img_bgr,
-                    profile,
-                    resolver,
-                    matcher=portrait_matcher,
-                    vision_engine=_get_vision(),
-                    blue_draft_pool=b_pool,
-                    red_draft_pool=r_pool,
+                    v_time_s,
+                    lambda ve: parse_lineup_frame(
+                        img_bgr,
+                        profile,
+                        resolver,
+                        matcher=portrait_matcher,
+                        vision_engine=ve,
+                        blue_draft_pool=b_pool,
+                        red_draft_pool=r_pool,
+                    ),
                 )
                 lu_matched = sum(1 for s in (*lu_res.blue_picks, *lu_res.red_picks) if s.hero is not None)
                 if lu_matched >= 5 and lu_matched > cur_lu_count:
@@ -630,6 +814,8 @@ def analyze_match(
                 b_vod_s,
                 draft_min_interval_s=draft_step,
             )
+            if vision_incomplete_error is not None:
+                return
 
     def _process_active_frame(img_bgr, f_idx: int, v_time_s: float):
         nonlocal valid_gameplay_frames, minimap_live_frames, hud_fit_frames
@@ -673,12 +859,17 @@ def analyze_match(
             # Sample draft OCR at most every 4.5s so long drafts stay fast while capturing post-swap countdown.
             if (v_time_s - last_draft_vod_s) >= 4.5:
                 last_draft_vod_s = v_time_s
-                d_res = parse_draft_frame(
+                d_res = _run_vision_checked(
+                    "draft",
                     img_bgr,
-                    profile,
-                    resolver,
-                    vision_engine=_get_vision(),
-                    matcher=portrait_matcher,
+                    v_time_s,
+                    lambda ve: parse_draft_frame(
+                        img_bgr,
+                        profile,
+                        resolver,
+                        vision_engine=ve,
+                        matcher=portrait_matcher,
+                    ),
                 )
                 draft_results.append((v_time_s, d_res))
                 agg_cur = aggregate_draft_sequence(draft_results, resolver=resolver)
@@ -699,14 +890,19 @@ def analyze_match(
             if cur_lu_count < 10:
                 last_lineup_vod_s = v_time_s
                 b_pool, r_pool = _collect_draft_pools()
-                lu_res = parse_lineup_frame(
+                lu_res = _run_vision_checked(
+                    "lineup",
                     img_bgr,
-                    profile,
-                    resolver,
-                    matcher=portrait_matcher,
-                    vision_engine=_get_vision(),
-                    blue_draft_pool=b_pool,
-                    red_draft_pool=r_pool,
+                    v_time_s,
+                    lambda ve: parse_lineup_frame(
+                        img_bgr,
+                        profile,
+                        resolver,
+                        matcher=portrait_matcher,
+                        vision_engine=ve,
+                        blue_draft_pool=b_pool,
+                        red_draft_pool=r_pool,
+                    ),
                 )
                 lu_matched = sum(1 for s in (*lu_res.blue_picks, *lu_res.red_picks) if s.hero is not None)
                 # Require >= 5 matched heroes so a false LOADING frame (e.g. desk/intro at t=0) never locks lineup (T-0164).
@@ -722,12 +918,17 @@ def analyze_match(
         ):
             if "postgame" in profile.groups and "stats_table" in profile.groups["postgame"]:
                 last_postgame_try_s = v_time_s
-                cand_pg = parse_postgame_frame(
+                cand_pg = _run_vision_checked(
+                    "postgame",
                     img_bgr,
-                    profile,
-                    vision_engine=_get_vision(),
-                    rapid_engine=rapid,
-                    resolver=resolver,
+                    v_time_s,
+                    lambda ve: parse_postgame_frame(
+                        img_bgr,
+                        profile,
+                        vision_engine=ve,
+                        rapid_engine=rapid,
+                        resolver=resolver,
+                    ),
                 )
                 cand_filled = count_postgame_core_values(cand_pg)
                 # Reject empty/MVP transition frames (< 4 stats) and upgrade to the most complete results frame (T-0165).
@@ -746,12 +947,17 @@ def analyze_match(
                 and (v_time_s - last_slot_map_try_s) >= 2.0
             ):
                 last_slot_map_try_s = v_time_s
-                slot_map = merge_hud_slot_mapping(
-                    slot_map,
+                slot_map = _run_vision_checked(
+                    "hud_cards",
                     img_bgr,
-                    profile,
-                    draft_players,
-                    vision_engine=_get_vision(),
+                    v_time_s,
+                    lambda ve: merge_hud_slot_mapping(
+                        slot_map,
+                        img_bgr,
+                        profile,
+                        draft_players,
+                        vision_engine=ve,
+                    ),
                 )
                 if spell_tracker is not None:
                     spell_tracker.apply_slot_map(slot_map)
@@ -872,10 +1078,14 @@ def analyze_match(
             saved_pre_profile_buffer = list(pre_profile_buffer)
             _replay_pre_profile_buffer(pre_profile_buffer)
             pre_profile_buffer.clear()
+            if vision_incomplete_error is not None:
+                break
 
         obs, dec, is_live_minimap = _process_active_frame(
             frame.image_bgr, frame.index, frame.vod_time_s
         )
+        if vision_incomplete_error is not None:
+            break
 
         # In --profile auto mode, recover when a brief pre-overlay raw spectator segment
         # locked the wrong layout and the real broadcast overlay dominates live play (T-0166).
@@ -934,7 +1144,31 @@ def analyze_match(
                     for c_idx, c_vod_s, c_img in replay_frames:
                         _process_active_frame(c_img, c_idx, c_vod_s)
 
+    vision_empty_reads = vision_proxy.empty_reads if vision_proxy is not None else 0
     layout_error: Optional[str] = None
+    if vision_incomplete_error is not None:
+        return MatchAnalysisSummary(
+            match_id=match_id,
+            profile=profile.name if profile else None,
+            frames_decoded=frames_decoded,
+            valid_gameplay_frames=valid_gameplay_frames,
+            draft_frames_parsed=len(draft_results) + (1 if lineup_result is not None else 0),
+            postgame_frames_parsed=1 if postgame_result is not None else 0,
+            hud_slot_map_resolved=slot_map.resolved_count(),
+            core_events=0,
+            spell_events=0,
+            item_purchases=0,
+            minimap_tracks=0,
+            minimap_visible_tracks=0,
+            turret_events=0,
+            draftpicks_game_key=None,
+            qa_out=None,
+            elapsed_s=round(time.perf_counter() - t0, 2),
+            vision_empty_reads=vision_empty_reads,
+            vision_retries=vision_retries,
+            incomplete=True,
+            error=vision_incomplete_error,
+        )
     if profile is None or (
         valid_gameplay_frames == 0 and not draft_results and lineup_result is None and postgame_result is None
     ):
@@ -967,6 +1201,9 @@ def analyze_match(
             draftpicks_game_key=None,
             qa_out=None,
             elapsed_s=round(time.perf_counter() - t0, 2),
+            vision_empty_reads=vision_empty_reads,
+            vision_retries=vision_retries,
+            incomplete=False,
             error=layout_error,
         )
 
@@ -1172,6 +1409,9 @@ def analyze_match(
         elapsed_s=round(time.perf_counter() - t0, 2),
         unresolved_cooldowns=spell_tracker.count_unresolved_cooldowns() if spell_tracker is not None else 0,
         unresolved_toasts=item_detector.unresolved_toast_count if item_detector is not None else 0,
+        vision_empty_reads=vision_empty_reads,
+        vision_retries=vision_retries,
+        incomplete=False,
         minimap_analytics=minimap_analytics,
         heroes_unseen=heroes_unseen,
         error=None,

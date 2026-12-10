@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import re
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -400,12 +399,15 @@ class AppleVisionEngine:
         self.recognition_level = recognition_level
         self.unit = unit
         self.confidence_threshold = confidence_threshold
+        self.total_reads: int = 0
+        self.empty_reads: int = 0
 
     def read_boxes(self, crop_bgr: np.ndarray, *, upscale: float = 1.0) -> List[OCRBox]:
         if crop_bgr is None or crop_bgr.size == 0:
             return []
         from ocrmac import ocrmac
 
+        self.total_reads += 1
         img = crop_bgr
         if upscale != 1.0:
             img = cv2.resize(
@@ -436,6 +438,8 @@ class AppleVisionEngine:
             bh = max(0.0, y2 - y1)
             boxes.append(OCRBox(text=cleaned, confidence=float(conf), bbox=(max(0.0, x1), max(0.0, y1), bw, bh)))
         boxes.sort(key=lambda b: (round(b.bbox[1] / 12.0), b.bbox[0]))
+        if not boxes:
+            self.empty_reads += 1
         return boxes
 
     def read_crops_parallel(
@@ -445,16 +449,7 @@ class AppleVisionEngine:
         max_workers: int = 4,
         upscale: float = 1.0,
     ) -> Dict[str, List[OCRBox]]:
+        """Read named crops on one thread in deterministic key order for repeatable Vision output (T-0213)."""
         if not crops:
             return {}
-        if len(crops) == 1 or max_workers <= 1:
-            return {k: self.read_boxes(v, upscale=upscale) for k, v in crops.items()}
-        results: Dict[str, List[OCRBox]] = {}
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(crops))) as pool:
-            futures = {
-                key: pool.submit(self.read_boxes, img, upscale=upscale)
-                for key, img in crops.items()
-            }
-            for key, fut in futures.items():
-                results[key] = fut.result()
-        return results
+        return {key: self.read_boxes(crops[key], upscale=upscale) for key in sorted(crops)}
