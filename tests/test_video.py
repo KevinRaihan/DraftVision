@@ -165,100 +165,189 @@ def test_t0204_stream_cmd_defaults_to_deterministic_software_decode():
 
 
 def test_t0204_stream_frames_pts_has_no_wall_clock_timeout(monkeypatch):
-    """T-0204: frame timestamps and window frame choice must wait for showinfo PTS, never a wall-clock timeout."""
-    import io
-    import queue
-    import threading
-    import time
+    """T-0204: frame timestamps and window frame choice wait on showinfo PTS with no wall-clock timeout."""
+    import select
+    import sys
 
-    import numpy as np
     import draftvision.video as video_mod
 
     w, h = 16, 16
     frame_bytes = w * h * 3
-    raw_frames = [
-        np.full((h, w, 3), fill_value=v, dtype=np.uint8).tobytes()
-        for v in (10, 90, 180)
-    ]
-    pts_lines = [
-        b"[Parsed_showinfo_3 @ 0x1] n:0 pts:125 pts_time:1.250\n",
-        b"[Parsed_showinfo_3 @ 0x1] n:1 pts:575 pts_time:5.750\n",
-        b"[Parsed_showinfo_3 @ 0x1] n:2 pts:1050 pts_time:10.500\n",
-    ]
-
-    class _DelayedStderr:
-        def __init__(self, lines):
-            self._lines = list(lines)
-
-        def __iter__(self):
-            for ln in self._lines:
-                time.sleep(0.03)
-                yield ln
-
-        def close(self):
-            pass
+    fake_ffmpeg_script = (
+        "import sys, time\n"
+        f"fb = {frame_bytes}\n"
+        "items = [\n"
+        "    (0, '1.250', 10),\n"
+        "    (1, '5.750', 90),\n"
+        "    (2, '10.500', 180),\n"
+        "]\n"
+        "for n, pts, val in items:\n"
+        "    time.sleep(0.03)\n"
+        "    sys.stderr.write(f'[Parsed_showinfo_3 @ 0x1] n:{n:4d} pts:0 pts_time:{pts}\\n')\n"
+        "    sys.stderr.flush()\n"
+        "    sys.stdout.buffer.write(bytes([val]) * fb)\n"
+        "    sys.stdout.buffer.flush()\n"
+    )
 
     seen_cmds: list = []
+    orig_build = video_mod.build_ffmpeg_stream_cmd
 
-    class _FakeProc:
-        def __init__(self, cmd, *args, **kwargs):
-            seen_cmds.append(list(cmd))
-            self.stdout = io.BytesIO(b"".join(raw_frames))
-            self.stderr = _DelayedStderr(pts_lines)
-            self.returncode = 0
+    def _fake_build(*args, **kwargs):
+        seen_cmds.append(orig_build(*args, **kwargs))
+        return [sys.executable, "-c", fake_ffmpeg_script]
 
-        def poll(self):
-            return 0
+    # Fail immediately if the blocking select() wait ever passes a non-zero wall-clock timeout.
+    orig_select = select.select
 
-        def terminate(self):
-            pass
+    def _no_wall_clock_select(rlist, wlist, xlist, *rest):
+        if rest and rest[0] is not None and rest[0] != 0.0:
+            raise AssertionError(f"wall-clock timeout passed to select: {rest[0]}")
+        return orig_select(rlist, wlist, xlist, *rest)
 
-        def wait(self, timeout=None):
-            return 0
-
-        def kill(self):
-            pass
-
-    # If stream_frames passes any wall-clock timeout to pts_queue.get(), immediately fail it as
-    # queue.Empty (simulating heavy CPU load exceeding the timeout), which would fabricate
-    # vod_time = 2.0 for frame 0 and wrongly include a pre-start frame (pts_time=1.25 < start_s=2.0).
-    orig_get = queue.Queue.get
-
-    def _timeout_sensitive_get(self, block=True, timeout=None):
-        if timeout is not None:
-            raise queue.Empty()
-        return orig_get(self, block=block, timeout=None)
-
-    monkeypatch.setattr(video_mod.subprocess, "Popen", _FakeProc)
-    monkeypatch.setattr(queue.Queue, "get", _timeout_sensitive_get)
+    monkeypatch.setattr(video_mod, "build_ffmpeg_stream_cmd", _fake_build)
+    monkeypatch.setattr(video_mod.select, "select", _no_wall_clock_select)
 
     frames = list(stream_frames("fake.mp4", fps=1.0, start_s=2.0, duration_s=9.0, width=w, height=h))
     assert seen_cmds and "-hwaccel" not in seen_cmds[0]
     assert [f.vod_time_s for f in frames] == [5.75, 10.5]
     assert [int(f.image_bgr[0, 0, 0]) for f in frames] == [90, 180]
 
-    # Opposite case: when stderr closes without showinfo lines, stream_frames unblocks cleanly via EOF sentinel.
-    class _EmptyStderrProc(_FakeProc):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.stderr = io.BytesIO(b"")
 
-    monkeypatch.setattr(video_mod.subprocess, "Popen", _EmptyStderrProc)
-    out: list = []
-    err: list = []
+def test_t0208_missing_or_out_of_step_showinfo_raises_without_computed_time_or_hang(monkeypatch, caplog):
+    """T-0208: no frame ever gets a computed time, and missing/out-of-step showinfo ends with a logged error."""
+    import logging
+    import sys
+    import threading
 
-    def _run():
-        try:
-            out.extend(stream_frames("fake.mp4", fps=2.0, start_s=0.0, width=w, height=h))
-        except Exception as exc:  # pragma: no cover - surfaced below
-            err.append(exc)
+    import draftvision.video as video_mod
 
-    th = threading.Thread(target=_run, daemon=True)
-    th.start()
-    th.join(timeout=2.0)
-    assert not th.is_alive(), "stream_frames hung when stderr closed without showinfo lines"
-    assert not err
-    assert [f.vod_time_s for f in out] == [0.0, 0.5, 1.0]
+    w, h = 16, 16
+    frame_bytes = w * h * 3
+
+    def _run_fake(script: str, *, fps: float = 2.0, start_s: float = 0.0, width: int = w, height: int = h):
+        monkeypatch.setattr(
+            video_mod,
+            "build_ffmpeg_stream_cmd",
+            lambda *a, **kw: [sys.executable, "-c", script],
+        )
+        yielded: list = []
+        caught: list = []
+
+        def _worker():
+            try:
+                for f in stream_frames("fake.mp4", fps=fps, start_s=start_s, width=width, height=height):
+                    yielded.append(f)
+            except Exception as exc:
+                caught.append(exc)
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        th.join(timeout=3.0)
+        assert not th.is_alive(), "stream_frames hung on missing/out-of-step showinfo timestamp"
+        return yielded, caught
+
+    caplog.set_level(logging.ERROR, logger="draftvision.video")
+
+    # 1. stderr closes with 0 showinfo lines while stdout emits 3 frames -> error, 0 computed times.
+    s_no_showinfo = (
+        f"import sys\n"
+        f"for _ in range(3): sys.stdout.buffer.write(b'\\x10' * {frame_bytes})\n"
+        f"sys.stdout.buffer.flush()\n"
+    )
+    yielded, caught = _run_fake(s_no_showinfo)
+    assert yielded == []
+    assert len(caught) == 1 and isinstance(caught[0], VideoStreamError)
+    assert "without a showinfo timestamp" in caplog.text
+
+    # 2. stderr emits timestamps for frames 0 and 1 then closes before frame 2 -> frame 2 never gets computed time.
+    s_short_stderr = (
+        f"import os, sys\n"
+        f"fb = {frame_bytes}\n"
+        "for n, pts in ((0, '10.0'), (1, '10.5')):\n"
+        "    os.write(2, f'[Parsed_showinfo_3 @ 0x1] n:{n} pts:0 pts_time:{pts}\\n'.encode())\n"
+        "    sys.stdout.buffer.write(b'\\x20' * fb)\n"
+        "    sys.stdout.buffer.flush()\n"
+        "os.close(2)\n"
+        "sys.stdout.buffer.write(b'\\x30' * fb)\n"
+        "sys.stdout.buffer.flush()\n"
+    )
+    yielded, caught = _run_fake(s_short_stderr, start_s=10.0)
+    assert [f.vod_time_s for f in yielded] == [10.0, 10.5]
+    assert len(caught) == 1 and isinstance(caught[0], VideoStreamError)
+
+    # 3. Missing timestamp while BOTH stdout and stderr stay open -> fails immediately, never hangs.
+    s_open_hang = (
+        f"import sys, time\n"
+        f"fb = {frame_bytes}\n"
+        "sys.stderr.write('[Parsed_showinfo_3 @ 0x1] n:0 pts:0 pts_time:0.0\\n')\n"
+        "sys.stderr.flush()\n"
+        "sys.stdout.buffer.write(b'\\x10' * fb)\n"
+        "sys.stdout.buffer.flush()\n"
+        "sys.stdout.buffer.write(b'\\x20' * fb)\n"
+        "sys.stdout.buffer.flush()\n"
+        "time.sleep(30)\n"
+    )
+    yielded, caught = _run_fake(s_open_hang)
+    assert [f.vod_time_s for f in yielded] == [0.0]
+    assert len(caught) == 1 and isinstance(caught[0], VideoStreamError)
+
+    # 4. Large stdout burst (>64KB pipe buffer) with only 1 showinfo line -> never deadlocks on full pipe.
+    big_w, big_h = 128, 64
+    big_fb = big_w * big_h * 3
+    s_pipe_fill = (
+        f"import sys\n"
+        f"fb = {big_fb}\n"
+        "sys.stderr.write('[Parsed_showinfo_3 @ 0x1] n:0 pts:0 pts_time:0.0\\n')\n"
+        "sys.stderr.flush()\n"
+        "for _ in range(16):\n"
+        "    sys.stdout.buffer.write(b'\\x40' * fb)\n"
+        "    sys.stdout.buffer.flush()\n"
+    )
+    yielded, caught = _run_fake(s_pipe_fill, width=big_w, height=big_h)
+    assert [f.vod_time_s for f in yielded] == [0.0]
+    assert len(caught) == 1 and isinstance(caught[0], VideoStreamError)
+
+    # 5. Out-of-step showinfo frame index (skips n:1, emits n:2 for frame 1) -> VideoStreamError.
+    s_out_of_step = (
+        f"import sys\n"
+        f"fb = {frame_bytes}\n"
+        "for n, pts in ((0, '0.0'), (2, '1.0')):\n"
+        "    sys.stderr.write(f'[Parsed_showinfo_3 @ 0x1] n:{n} pts:0 pts_time:{pts}\\n')\n"
+        "    sys.stderr.flush()\n"
+        "    sys.stdout.buffer.write(b'\\x50' * fb)\n"
+        "    sys.stdout.buffer.flush()\n"
+    )
+    yielded, caught = _run_fake(s_out_of_step)
+    assert [f.vod_time_s for f in yielded] == [0.0]
+    assert len(caught) == 1 and isinstance(caught[0], VideoStreamError)
+    assert "out of step" in str(caught[0])
+
+    # 6. Malformed showinfo frame line missing numeric pts_time (pts_time:N/A) -> VideoStreamError.
+    s_na_pts = (
+        f"import sys\n"
+        f"fb = {frame_bytes}\n"
+        "sys.stderr.write('[Parsed_showinfo_3 @ 0x1] n:0 pts:N/A pts_time:N/A\\n')\n"
+        "sys.stderr.flush()\n"
+        "sys.stdout.buffer.write(b'\\x60' * fb)\n"
+        "sys.stdout.buffer.flush()\n"
+    )
+    yielded, caught = _run_fake(s_na_pts)
+    assert yielded == []
+    assert len(caught) == 1 and isinstance(caught[0], VideoStreamError)
+    assert "missing pts_time" in str(caught[0])
+
+    # 7. Opposite case: final showinfo line without trailing newline is still parsed when stderr reaches EOF.
+    s_no_trailing_nl = (
+        f"import os, sys\n"
+        f"fb = {frame_bytes}\n"
+        "os.write(2, b'[Parsed_showinfo_3 @ 0x1] n:0 pts:0 pts_time:3.25')\n"
+        "os.close(2)\n"
+        "sys.stdout.buffer.write(b'\\x70' * fb)\n"
+        "sys.stdout.buffer.flush()\n"
+    )
+    yielded, caught = _run_fake(s_no_trailing_nl)
+    assert caught == []
+    assert [f.vod_time_s for f in yielded] == [3.25]
 
 
 def test_t0204_stream_frames_is_bit_exact_across_runs(tmp_path: Path):

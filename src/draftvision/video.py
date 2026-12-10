@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import platform
-import queue
 import re
+import select
 import subprocess
-import threading
 from collections import deque
 from dataclasses import dataclass
 from typing import Iterator, Optional
@@ -15,6 +16,8 @@ from typing import Iterator, Optional
 import numpy as np
 
 from draftvision.calibrate import is_remote_url, resolve_stream_url
+
+logger = logging.getLogger(__name__)
 
 
 class VideoStreamError(RuntimeError):
@@ -80,18 +83,6 @@ def probe_video(source: str) -> VideoInfo:
     )
 
 
-def _read_exact(stream, n_bytes: int) -> Optional[bytes]:
-    chunks = []
-    remaining = n_bytes
-    while remaining > 0:
-        chunk = stream.read(remaining)
-        if not chunk:
-            return None
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
 def build_ffmpeg_stream_cmd(
     resolved_source: str,
     *,
@@ -140,22 +131,28 @@ def build_ffmpeg_stream_cmd(
     return cmd
 
 
+_SHOWINFO_N_RE = re.compile(r"\bn:\s*([0-9]+)\b")
 _PTS_RE = re.compile(r"pts_time:(-?[0-9]+(?:\.[0-9]+)?)")
-_STDERR_EOF = object()
 
 
-def _drain_stderr(proc: subprocess.Popen, pts_queue: "queue.Queue[object]", tail: deque) -> None:
-    assert proc.stderr is not None
-    try:
-        for line in proc.stderr:
-            text = line.decode("utf-8", "replace").rstrip()
-            tail.append(text)
-            if "Parsed_showinfo" in text:
-                m = _PTS_RE.search(text)
-                if m:
-                    pts_queue.put(float(m.group(1)))
-    finally:
-        pts_queue.put(_STDERR_EOF)
+def _consume_stderr_line(text: str, tail: deque, pts_deque: deque) -> None:
+    tail.append(text)
+    if "Parsed_showinfo" not in text:
+        return
+    nm = _SHOWINFO_N_RE.search(text)
+    if nm:
+        pm = _PTS_RE.search(text)
+        pts_deque.append((int(nm.group(1)), float(pm.group(1)) if pm else None))
+
+
+def _flush_stderr_lines(err_buf: bytearray, tail: deque, pts_deque: deque) -> None:
+    while True:
+        nl = err_buf.find(b"\n")
+        if nl < 0:
+            break
+        line = bytes(err_buf[:nl]).decode("utf-8", "replace").rstrip("\r")
+        del err_buf[: nl + 1]
+        _consume_stderr_line(line, tail, pts_deque)
 
 
 def stream_frames(
@@ -206,34 +203,84 @@ def stream_frames(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            bufsize=frame_bytes * 2,
+            bufsize=0,
         )
-        assert proc.stdout is not None
-        pts_queue: "queue.Queue[object]" = queue.Queue()
-        tail: deque = deque(maxlen=40)
-        reader = threading.Thread(target=_drain_stderr, args=(proc, pts_queue, tail), daemon=True)
-        reader.start()
+        assert proc.stdout is not None and proc.stderr is not None
+        fd_out = proc.stdout.fileno()
+        fd_err = proc.stderr.fileno()
+        os.set_blocking(fd_err, False)
+        err_buf = bytearray()
+        pts_deque: deque[tuple[int, Optional[float]]] = deque()
+        tail: deque[str] = deque(maxlen=40)
+        stderr_eof = False
         exhausted = False
         overshot = False
-        stderr_eof = False
+        raw_idx = 0
         idx = 0
+
+        def _drain_ready_stderr() -> None:
+            nonlocal stderr_eof
+            while not stderr_eof:
+                readable, _, _ = select.select([fd_err], [], [], 0.0)
+                if not readable:
+                    break
+                try:
+                    chunk = os.read(fd_err, 65536)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    stderr_eof = True
+                    if err_buf:
+                        _consume_stderr_line(
+                            bytes(err_buf).decode("utf-8", "replace").rstrip("\r\n"),
+                            tail,
+                            pts_deque,
+                        )
+                        err_buf.clear()
+                    break
+                err_buf.extend(chunk)
+                _flush_stderr_lines(err_buf, tail, pts_deque)
+
+        def _read_raw_frame() -> Optional[bytes]:
+            chunks: list[bytes] = []
+            remaining = frame_bytes
+            while remaining > 0:
+                watch = [fd_out] if stderr_eof else [fd_out, fd_err]
+                readable, _, _ = select.select(watch, [], [])
+                if fd_err in readable:
+                    _drain_ready_stderr()
+                if fd_out in readable:
+                    chunk = os.read(fd_out, remaining)
+                    if not chunk:
+                        return None
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+            return b"".join(chunks)
+
         try:
             while max_frames is None or idx < max_frames:
-                raw = _read_exact(proc.stdout, frame_bytes)
+                raw = _read_raw_frame()
                 if raw is None:
                     exhausted = True
                     break
-                # Wait for showinfo's real PTS (or stderr EOF) without a wall-clock timeout so CPU load
-                # never fabricates timestamps or desynchronizes subsequent frames (T-0204).
-                if not stderr_eof:
-                    pts_item = pts_queue.get()
-                    if pts_item is _STDERR_EOF:
-                        stderr_eof = True
-                        vod_time = start_s + idx / fps
-                    else:
-                        vod_time = float(pts_item)
-                else:
-                    vod_time = start_s + idx / fps
+                if not pts_deque:
+                    msg = f"ffmpeg emitted frame {raw_idx} without a showinfo timestamp on {source}"
+                    logger.error(msg)
+                    raise VideoStreamError(msg)
+                show_n, pts_val = pts_deque.popleft()
+                if pts_val is None:
+                    msg = f"ffmpeg showinfo frame {raw_idx} missing pts_time on {source}"
+                    logger.error(msg)
+                    raise VideoStreamError(msg)
+                if show_n != raw_idx:
+                    msg = (
+                        f"ffmpeg showinfo timestamp out of step on {source}: "
+                        f"expected frame {raw_idx}, got {show_n}"
+                    )
+                    logger.error(msg)
+                    raise VideoStreamError(msg)
+                raw_idx += 1
+                vod_time = pts_val
                 if idx == 0 and effective_pre_seek > 0 and vod_time > start_s + overshoot_tol_s:
                     overshot = True
                     break
@@ -248,18 +295,24 @@ def stream_frames(
         finally:
             if proc.stdout:
                 proc.stdout.close()
-            if proc.poll() is None:
+            if exhausted:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                _drain_ready_stderr()
+            elif proc.poll() is None:
                 proc.terminate()
                 try:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=3)
-            reader.join(timeout=3)
             if proc.stderr:
                 proc.stderr.close()
             if exhausted:
-                rc = proc.returncode if proc.returncode is not None else proc.wait(timeout=5)
+                rc = proc.returncode
                 if rc != 0:
                     detail = "\n".join(list(tail)[-12:]) or "no stderr output"
                     raise VideoStreamError(f"ffmpeg exited {rc} on {source}: {detail}")
