@@ -157,6 +157,10 @@ class PortraitTemplateMatcher:
         self._ban_gray_sources: Dict[str, List[np.ndarray]] = {}
         self._ban_templates_cache: Optional[List[Tuple[str, List, List]]] = None
         self._ban_result_cache: Dict[bytes, Tuple[Optional[str], float]] = {}
+        self._splash_scaled_cache: Dict[Tuple[str, int], List[np.ndarray]] = {}
+        self._splash_result_cache: Dict[
+            Tuple[bytes, Tuple[int, ...], float, float, float], Tuple[Optional[str], float]
+        ] = {}
         self._mask = self._build_circular_mask(size)
         yy, xx = np.ogrid[:64, :64]
         self._mask_64_u8 = (((xx - 31.5) ** 2 + (yy - 31.5) ** 2) <= (24.0**2)).astype(np.uint8) * 255
@@ -212,17 +216,45 @@ class PortraitTemplateMatcher:
                 canonical = resolver.resolve(png.stem, allow_fuzzy=False, allow_prefix=False)
                 if not canonical:
                     continue
-                g_img = cv2.imread(str(png), cv2.IMREAD_GRAYSCALE)
-                if g_img is None or g_img.size == 0:
+                c_img = cv2.imread(str(png), cv2.IMREAD_COLOR)
+                if c_img is None or c_img.size == 0:
                     continue
-                hh, ww = g_img.shape[:2]
+                hh, ww = c_img.shape[:2]
                 if crop_bust:
-                    sub = g_img[0 : max(8, int(hh * 0.62)), int(ww * 0.18) : max(8, int(ww * 0.82))]
+                    sub_bgr = c_img[0 : max(8, int(hh * 0.62)), int(ww * 0.18) : max(8, int(ww * 0.82))]
                 else:
                     b_mg = max(1, int(round(min(hh, ww) * 0.06)))
-                    sub = g_img[b_mg : hh - b_mg, b_mg : ww - b_mg]
-                if sub.size > 0:
-                    self._ban_gray_sources.setdefault(canonical, []).append(sub)
+                    sub_bgr = c_img[b_mg : hh - b_mg, b_mg : ww - b_mg]
+                if sub_bgr.size == 0:
+                    continue
+                self._ban_gray_sources.setdefault(canonical, []).append(
+                    cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2GRAY)
+                )
+                # Also register distinct color square variants for draft splash matching (skip near-duplicates).
+                sh, sw = sub_bgr.shape[:2]
+                if crop_bust:
+                    sq_bgr = sub_bgr
+                else:
+                    cm = max(1, int(round(min(sh, sw) * 0.06)))
+                    sq_bgr = sub_bgr[cm : sh - cm, cm : sw - cm] if (sh > 2 * cm and sw > 2 * cm) else sub_bgr
+                if sq_bgr.size > 0:
+                    cand24 = cv2.resize(sq_bgr, (24, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+                    cand24 = (cand24 - float(cand24.mean())) / (float(cand24.std()) + 1e-6)
+                    existing_sq = (
+                        [self._color_squares[canonical]] if canonical in self._color_squares else []
+                    ) + self._extra_color_squares.get(canonical, [])
+                    is_dup = False
+                    for ex in existing_sq:
+                        ex24 = cv2.resize(ex, (24, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+                        ex24 = (ex24 - float(ex24.mean())) / (float(ex24.std()) + 1e-6)
+                        if float((cand24 * ex24).mean()) >= 0.94:
+                            is_dup = True
+                            break
+                    if not is_dup:
+                        if canonical in self._color_squares:
+                            self._extra_color_squares.setdefault(canonical, []).append(sq_bgr)
+                        else:
+                            self._color_squares[canonical] = sq_bgr
 
     @staticmethod
     def _build_circular_mask(size: int) -> np.ndarray:
@@ -420,6 +452,20 @@ class PortraitTemplateMatcher:
             return gv >= 0.38 and gm >= 0.42
         return gv >= 0.28 and gm >= 0.38
 
+    def _get_splash_templates(self, hero: str, sz: int) -> List[np.ndarray]:
+        key = (hero, sz)
+        cached = self._splash_scaled_cache.get(key)
+        if cached is not None:
+            return cached
+        hero_squares = [self._color_squares[hero], *self._extra_color_squares.get(hero, ())]
+        tmpls: List[np.ndarray] = []
+        for sq in hero_squares:
+            r = cv2.resize(sq, (sz, sz), interpolation=cv2.INTER_AREA)
+            tmpls.append(r)
+            tmpls.append(cv2.flip(r, 1))
+        self._splash_scaled_cache[key] = tmpls
+        return tmpls
+
     def _score_splash_with_raw(
         self,
         crop_bgr: np.ndarray,
@@ -441,30 +487,31 @@ class PortraitTemplateMatcher:
             if candidate_heroes is not None
             else list(self._color_squares.keys())
         )
+        valid_scales = [sz for sz in scales if sz <= card_s.shape[0] and sz <= card_s.shape[1]]
         scores: Dict[str, float] = {}
         raw_scores: Dict[str, float] = {}
         for hero in pool:
-            hero_squares = [self._color_squares[hero], *self._extra_color_squares.get(hero, ())]
             best_s = -1.0
             best_raw = -1.0
-            for sq in hero_squares:
-                for t0_img in (sq, cv2.flip(sq, 1)):
-                    for sz in scales:
-                        if sz > card_s.shape[0] or sz > card_s.shape[1]:
-                            continue
-                        t = cv2.resize(t0_img, (sz, sz), interpolation=cv2.INTER_AREA)
-                        r1 = cv2.matchTemplate(card_s, t, cv2.TM_CCOEFF_NORMED)
-                        r2 = 1.0 - cv2.matchTemplate(card_s, t, cv2.TM_SQDIFF_NORMED)
-                        comb = 0.55 * r1 + 0.45 * r2
-                        _, mv, _, ml = cv2.minMaxLoc(comb)
-                        v = float(mv)
-                        if v > best_raw:
-                            best_raw = v
-                        if v <= best_s or v < 0.45:
-                            continue
-                        px, py = ml
-                        if self._splash_gradient_ok(card_s[py : py + sz, px : px + sz], t, sz):
-                            best_s = v
+            for sz in valid_scales:
+                for t in self._get_splash_templates(hero, sz):
+                    r1 = cv2.matchTemplate(card_s, t, cv2.TM_CCOEFF_NORMED)
+                    _, mv1, _, _ = cv2.minMaxLoc(r1)
+                    # Upper bound: r2 <= 1.0, so 0.55*r1 + 0.45*r2 <= 0.55*mv1 + 0.45.
+                    # Skip TM_SQDIFF_NORMED whenever it cannot beat best_raw or the 0.45 floor.
+                    if 0.55 * float(mv1) + 0.45 <= max(best_raw, 0.45):
+                        continue
+                    r2 = 1.0 - cv2.matchTemplate(card_s, t, cv2.TM_SQDIFF_NORMED)
+                    comb = 0.55 * r1 + 0.45 * r2
+                    _, mv, _, ml = cv2.minMaxLoc(comb)
+                    v = float(mv)
+                    if v > best_raw:
+                        best_raw = v
+                    if v <= best_s or v < 0.45:
+                        continue
+                    px, py = ml
+                    if self._splash_gradient_ok(card_s[py : py + sz, px : px + sz], t, sz):
+                        best_s = v
             if best_raw > 0.0:
                 raw_scores[hero] = round(min(1.0, best_raw), 4)
             if best_s > 0.0:
@@ -494,23 +541,38 @@ class PortraitTemplateMatcher:
         min_margin: float = 0.035,
         max_raw_competitor_lead: float = 0.025,
     ) -> Tuple[Optional[str], float]:
+        cache_key = None
+        if candidate_heroes is None and crop_bgr is not None and crop_bgr.size > 0:
+            thumb = (cv2.resize(crop_bgr, (16, 16), interpolation=cv2.INTER_AREA) // 8).tobytes()
+            cache_key = (thumb, tuple(scales), min_score, min_margin, max_raw_competitor_lead)
+            cached = self._splash_result_cache.get(cache_key)
+            if cached is not None:
+                return cached
         scores, raw_scores = self._score_splash_with_raw(
             crop_bgr, candidate_heroes=candidate_heroes, scales=scales
         )
         if not scores:
-            return (None, 0.0)
-        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
-        best_h, best_s = ranked[0]
-        second_s = ranked[1][1] if len(ranked) > 1 else 0.0
-        if best_s < min_score or (best_s - second_s) < min_margin:
-            return (None, max(0.0, best_s))
-        # Reject accidental edge hits when another hero beats best_h on raw template score
-        # (e.g. shifted/sliced mid-draft cards where 132 heroes failed the edge gate, T-0169).
-        best_raw = raw_scores.get(best_h, best_s)
-        max_raw_other = max((v for h, v in raw_scores.items() if h != best_h), default=0.0)
-        if max_raw_other - best_raw > max_raw_competitor_lead:
-            return (None, max(0.0, best_s))
-        return (best_h, best_s)
+            result = (None, 0.0)
+        else:
+            ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+            best_h, best_s = ranked[0]
+            second_s = ranked[1][1] if len(ranked) > 1 else 0.0
+            if best_s < min_score or (best_s - second_s) < min_margin:
+                result = (None, max(0.0, best_s))
+            else:
+                # Reject accidental edge hits when another hero beats best_h on raw template score
+                # (e.g. shifted/sliced mid-draft cards where 132 heroes failed the edge gate, T-0169).
+                best_raw = raw_scores.get(best_h, best_s)
+                max_raw_other = max((v for h, v in raw_scores.items() if h != best_h), default=0.0)
+                if max_raw_other - best_raw > max_raw_competitor_lead:
+                    result = (None, max(0.0, best_s))
+                else:
+                    result = (best_h, best_s)
+        if cache_key is not None:
+            if len(self._splash_result_cache) > 4096:
+                self._splash_result_cache.clear()
+            self._splash_result_cache[cache_key] = result
+        return result
 
     def match_team_splashes(
         self,
@@ -957,6 +1019,26 @@ def parse_draft_frame(
                         hero_conf = round(hb.confidence * h_mult, 4)
                         match_kind = h_kind
                         break
+                if hero is None:
+                    # Active-pick card expansion can shift vertical labels slightly right past 24% width (T-0177).
+                    card_v = card_crops[f"{side}_card_{idx}"]
+                    ch_v, cw_v = card_v.shape[:2]
+                    wide_strip = card_v[int(ch_v * 0.02) : int(ch_v * 0.78), 0 : max(8, int(cw_v * 0.38))]
+                    wide_rot = cv2.rotate(wide_strip, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                    wide_boxes = vision.read_crops_parallel(
+                        {"wide": wide_rot}, max_workers=1, upscale=3.0
+                    ).get("wide", ())
+                    for hb in wide_boxes:
+                        h_name, h_kind, h_mult = resolver.resolve_with_kind(
+                            hb.text.strip(),
+                            allow_fuzzy=True,
+                            allow_prefix=False,
+                        )
+                        if h_name is not None:
+                            hero = h_name
+                            hero_conf = round(hb.confidence * h_mult, 4)
+                            match_kind = h_kind
+                            break
                 ign = None
                 ign_conf = None
                 footer_boxes = [

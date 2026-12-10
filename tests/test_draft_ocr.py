@@ -707,3 +707,58 @@ def test_t0177_match_ban_handles_flipped_and_zoomed_grayscale_icons_and_rejects_
     blank = np.full((64, 64, 3), 40, dtype=np.uint8)
     h3, s3 = matcher.match_ban(blank)
     assert h3 is None and s3 == 0.0
+
+
+def test_t0177_sibling_color_variants_and_vertical_wide_fallback(tmp_path: Path):
+    """T-0177: heroes_chead sibling portraits enable splash matching for updated splash art and
+    vertical_hero cards fall back to the wider 38% edge strip when shifted past 24%."""
+    import numpy as np
+    from draftvision.ocr.engines import OCRBox
+
+    resolver = HeroResolver(["Alpha", "Beta"])
+    heroes_dir = tmp_path / "heroes"
+    chead_dir = tmp_path / "heroes_chead"
+    heroes_dir.mkdir()
+    chead_dir.mkdir()
+
+    # Base circular portrait in heroes/ looks nothing like the revamped portrait in heroes_chead/.
+    old_alpha = np.full((100, 100, 3), 20, dtype=np.uint8)
+    cv2.rectangle(old_alpha, (10, 10), (90, 90), (40, 40, 210), 4)
+    cv2.imwrite(str(heroes_dir / "alpha.png"), old_alpha)
+
+    new_alpha = np.full((100, 100, 3), 30, dtype=np.uint8)
+    cv2.circle(new_alpha, (50, 50), 30, (220, 190, 40), -1)
+    cv2.line(new_alpha, (20, 25), (80, 75), (20, 20, 20), 4)
+    cv2.line(new_alpha, (80, 25), (20, 75), (245, 245, 245), 3)
+    cv2.imwrite(str(chead_dir / "alpha.png"), new_alpha)
+
+    beta = np.full((100, 100, 3), 25, dtype=np.uint8)
+    cv2.rectangle(beta, (18, 18), (82, 42), (60, 220, 60), -1)
+    cv2.imwrite(str(heroes_dir / "beta.png"), beta)
+
+    matcher = PortraitTemplateMatcher(heroes_dir, resolver)
+    card = np.full((220, 140, 3), 18, dtype=np.uint8)
+    card[40:136, 22:118] = cv2.resize(new_alpha, (96, 96), interpolation=cv2.INTER_AREA)
+    hero, score = matcher.match_splash(card, scales=(20, 28, 38, 48, 58))
+    assert hero == "Alpha" and score >= 0.85
+
+    # Vertical-hero fallback: stub returns empty for 24% strip, returns 'Beta' when wider 38% crop is queried.
+    prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16_gf.yaml")
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    returned_wide = False
+
+    class _WideFallbackVision:
+        def read_crops_parallel(self, crops, **_kw):
+            nonlocal returned_wide
+            out = {}
+            for k in crops:
+                if k == "wide" and not returned_wide:
+                    returned_wide = True
+                    out[k] = [OCRBox("BETA", 0.96, (0, 0, 40, 18))]
+                else:
+                    out[k] = []
+            return out
+
+    dr = parse_draft_frame(frame, prof, resolver, vision_engine=_WideFallbackVision())
+    assert dr.blue_picks[0].hero == "Beta"
+
