@@ -280,3 +280,46 @@ def test_t0154_load_match_list_rejects_duplicate_ids(tmp_path: Path) -> None:
         assert "Duplicate match_id" in str(exc)
     else:
         raise AssertionError("Expected duplicate match_id error")
+
+
+def test_t0154_batch_prefetch_caps_videos_at_two_and_cleans_up(tmp_path: Path) -> None:
+    """With --prefetch enabled, at most 2 downloaded videos exist on disk at any instant and 0 remain after."""
+    list_file = tmp_path / "matches.csv"
+    list_file.write_text(
+        "match_id,source,profile\n"
+        "p1,https://example.invalid/1,auto\n"
+        "p2,https://example.invalid/2,auto\n"
+        "p3,https://example.invalid/3,auto\n"
+        "p4,https://example.invalid/4,auto\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_pf"
+    peak = 0
+
+    def _downloader(url: str, ddir: Path, mid: str) -> Path:
+        nonlocal peak
+        p = ddir / f"{mid}.mp4"
+        p.write_bytes(b"v")
+        cur = len([x for x in ddir.iterdir() if x.is_file()])
+        peak = max(peak, cur)
+        return p
+
+    def _runner(vod, *, db_path, match_id, **_kw):
+        assert Path(vod).exists()
+        _write_fake_match_db(Path(db_path), match_id)
+        return _ok_summary(match_id)
+
+    summary = run_batch(
+        list_file,
+        out_dir,
+        prefetch=True,
+        keep_videos=False,
+        max_videos_on_disk=2,
+        runner_fn=_runner,
+        downloader_fn=_downloader,
+        free_bytes_fn=lambda _p: 50 * (1024**3),
+    )
+    assert summary.ok == 4
+    assert peak <= 2
+    assert list((out_dir / "downloads").iterdir()) == []
+

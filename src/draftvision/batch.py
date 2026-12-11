@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -347,6 +348,7 @@ def run_batch(
     min_free_gb: float = DEFAULT_MIN_FREE_GB,
     max_videos_on_disk: int = MAX_DOWNLOADED_VIDEOS_ON_DISK,
     retry_failed: bool = True,
+    prefetch: bool = False,
     yt_dlp_bin: Optional[str] = None,
     runner_fn: Optional[Callable[..., MatchAnalysisSummary]] = None,
     downloader_fn: Optional[Callable[[str, Path, str], Path]] = None,
@@ -405,122 +407,169 @@ def run_batch(
         _atomic_write_json(summary_path, summary.as_dict())
         return summary
 
-    for idx, entry in enumerate(entries, start=1):
+    def _should_skip(entry: BatchMatchEntry) -> bool:
         rec = manifest.get(entry.match_id)
-        if rec is not None:
-            st = str(rec.get("status") or "")
-            if st == "ok":
-                skipped_existing += 1
-                continue
-            if not retry_failed and st in ("failed", "incomplete"):
-                skipped_existing += 1
-                continue
+        if rec is None:
+            return False
+        st = str(rec.get("status") or "")
+        if st == "ok":
+            return True
+        if not retry_failed and st in ("failed", "incomplete"):
+            return True
+        return False
 
-        game_t0 = time.perf_counter()
-        final_db = dbs_dir / f"{entry.match_id}.db"
-        tmp_db = dbs_dir / f".{entry.match_id}.db.tmp"
-        tmp_db.unlink(missing_ok=True)
-        for wal_ext in ("-wal", "-shm"):
-            Path(f"{tmp_db}{wal_ext}").unlink(missing_ok=True)
+    todo_entries: List[BatchMatchEntry] = []
+    for entry in entries:
+        if _should_skip(entry):
+            skipped_existing += 1
+        else:
+            todo_entries.append(entry)
 
-        downloaded_path: Optional[Path] = None
-        vod_path: Optional[str] = None
-        remote = is_remote_url(entry.source)
+    # Clean leftover downloads from any crashed previous run before starting.
+    if not keep_videos:
+        for leftover in _list_downloaded_videos(downloads_dir):
+            leftover.unlink(missing_ok=True)
 
-        if remote:
-            # Disk safety: prune leftover downloads when not keeping videos so we never exceed cap.
-            if not keep_videos:
-                for leftover in _list_downloaded_videos(downloads_dir):
-                    leftover.unlink(missing_ok=True)
+    prefetch_pool = ThreadPoolExecutor(max_workers=1) if (prefetch and not keep_videos and max_vids >= 2) else None
+    prefetched: Dict[str, Future] = {}
+
+    def _maybe_start_prefetch(next_entry: BatchMatchEntry) -> None:
+        if prefetch_pool is None or not is_remote_url(next_entry.source):
+            return
+        if next_entry.match_id in prefetched:
+            return
+        # Never exceed max_videos_on_disk (at most 1 current + 1 prefetched = 2) and obey min_free_bytes.
+        if len(_list_downloaded_videos(downloads_dir)) + len(prefetched) >= max_vids:
+            return
+        if disk_free_fn(downloads_dir) < min_free_bytes:
+            return
+        prefetched[next_entry.match_id] = prefetch_pool.submit(
+            dl_fn, next_entry.source, downloads_dir, next_entry.match_id
+        )
+
+    try:
+        for pos, entry in enumerate(todo_entries):
+            idx = pos + 1
+            total_todo = len(todo_entries)
+            game_t0 = time.perf_counter()
+            final_db = dbs_dir / f"{entry.match_id}.db"
+            tmp_db = dbs_dir / f".{entry.match_id}.db.tmp"
+            tmp_db.unlink(missing_ok=True)
+            for wal_ext in ("-wal", "-shm"):
+                Path(f"{tmp_db}{wal_ext}").unlink(missing_ok=True)
+
+            downloaded_path: Optional[Path] = None
+            vod_path: Optional[str] = None
+            remote = is_remote_url(entry.source)
+
+            if remote:
+                fut = prefetched.pop(entry.match_id, None)
+                if fut is not None:
+                    try:
+                        downloaded_path = Path(fut.result())
+                        vod_path = str(downloaded_path)
+                    except Exception as exc:
+                        _cleanup_download_files(downloads_dir, entry.match_id)
+                        manifest[entry.match_id] = BatchGameResult(
+                            match_id=entry.match_id,
+                            source=entry.source,
+                            profile=entry.profile,
+                            title=entry.title,
+                            status="failed",
+                            error=f"download_error: {type(exc).__name__}: {exc}",
+                            db_path=None,
+                            elapsed_s=round(time.perf_counter() - game_t0, 2),
+                        ).as_dict()
+                        _persist_state()
+                        if on_progress:
+                            on_progress(f"[{idx}/{total_todo}] FAILED download {entry.match_id}: {exc}")
+                        continue
+                else:
+                    if keep_videos:
+                        existing_vids = _list_downloaded_videos(downloads_dir)
+                        if len(existing_vids) >= max_vids:
+                            for old in existing_vids[: len(existing_vids) - max_vids + 1]:
+                                old.unlink(missing_ok=True)
+                    else:
+                        for leftover in _list_downloaded_videos(downloads_dir):
+                            leftover.unlink(missing_ok=True)
+
+                    free_now = disk_free_fn(downloads_dir)
+                    if free_now < min_free_bytes:
+                        stopped_low_disk = True
+                        if on_progress:
+                            on_progress(
+                                f"[STOP] Low free disk space ({free_now / (1024**3):.2f} GB < {min_free_gb:.1f} GB) "
+                                f"before downloading {entry.match_id}; exiting cleanly (resumable)."
+                            )
+                        break
+
+                    if on_progress:
+                        on_progress(
+                            f"[{idx}/{total_todo}] Downloading {entry.match_id} ({entry.title or entry.source})..."
+                        )
+                    try:
+                        downloaded_path = Path(dl_fn(entry.source, downloads_dir, entry.match_id))
+                        vod_path = str(downloaded_path)
+                    except Exception as exc:
+                        _cleanup_download_files(downloads_dir, entry.match_id)
+                        manifest[entry.match_id] = BatchGameResult(
+                            match_id=entry.match_id,
+                            source=entry.source,
+                            profile=entry.profile,
+                            title=entry.title,
+                            status="failed",
+                            error=f"download_error: {type(exc).__name__}: {exc}",
+                            db_path=None,
+                            elapsed_s=round(time.perf_counter() - game_t0, 2),
+                        ).as_dict()
+                        _persist_state()
+                        if on_progress:
+                            on_progress(f"[{idx}/{total_todo}] FAILED download {entry.match_id}: {exc}")
+                        continue
             else:
-                existing_vids = _list_downloaded_videos(downloads_dir)
-                if len(existing_vids) >= max_vids:
-                    for old in existing_vids[: len(existing_vids) - max_vids + 1]:
-                        old.unlink(missing_ok=True)
+                vod_path = entry.source
 
-            free_now = disk_free_fn(downloads_dir)
-            if free_now < min_free_bytes:
-                stopped_low_disk = True
+            # Overlap download of the single next game while this game analyzes (strictly <= 2 videos on disk).
+            if pos + 1 < total_todo:
+                _maybe_start_prefetch(todo_entries[pos + 1])
+
+            try:
                 if on_progress:
                     on_progress(
-                        f"[STOP] Low free disk space ({free_now / (1024**3):.2f} GB < {min_free_gb:.1f} GB) "
-                        f"before downloading {entry.match_id}; exiting cleanly (resumable)."
+                        f"[{idx}/{total_todo}] Analyzing {entry.match_id} (profile={entry.profile}, fps={fps})..."
                     )
-                break
-
-            if on_progress:
-                on_progress(f"[{idx}/{len(entries)}] Downloading {entry.match_id} ({entry.title or entry.source})...")
-            try:
-                downloaded_path = Path(dl_fn(entry.source, downloads_dir, entry.match_id))
-                vod_path = str(downloaded_path)
-            except Exception as exc:
-                _cleanup_download_files(downloads_dir, entry.match_id)
-                manifest[entry.match_id] = BatchGameResult(
+                summary = analyze_fn(
+                    vod_path,
+                    profile_path=entry.profile,
+                    profiles_dir=profiles_dir,
+                    db_path=tmp_db,
                     match_id=entry.match_id,
-                    source=entry.source,
-                    profile=entry.profile,
+                    fps=fps,
+                    catalog_path=catalog_path,
+                    heroes_dir=heroes_dir,
+                    spells_dir=spells_dir,
+                    items_dir=items_dir,
+                    competition=entry.competition,
+                    region=entry.region,
+                    season=entry.season,
                     title=entry.title,
-                    status="failed",
-                    error=f"download_error: {type(exc).__name__}: {exc}",
-                    db_path=None,
-                    elapsed_s=round(time.perf_counter() - game_t0, 2),
-                ).as_dict()
-                _persist_state()
-                if on_progress:
-                    on_progress(f"[{idx}/{len(entries)}] FAILED download {entry.match_id}: {exc}")
-                continue
-        else:
-            vod_path = entry.source
-
-        try:
-            if on_progress:
-                on_progress(f"[{idx}/{len(entries)}] Analyzing {entry.match_id} (profile={entry.profile}, fps={fps})...")
-            summary = analyze_fn(
-                vod_path,
-                profile_path=entry.profile,
-                profiles_dir=profiles_dir,
-                db_path=tmp_db,
-                match_id=entry.match_id,
-                fps=fps,
-                catalog_path=catalog_path,
-                heroes_dir=heroes_dir,
-                spells_dir=spells_dir,
-                items_dir=items_dir,
-                competition=entry.competition,
-                region=entry.region,
-                season=entry.season,
-                title=entry.title,
-            )
-            if summary.incomplete:
-                tmp_db.unlink(missing_ok=True)
-                manifest[entry.match_id] = BatchGameResult(
-                    match_id=entry.match_id,
-                    source=entry.source,
-                    profile=summary.profile or entry.profile,
-                    title=entry.title,
-                    status="incomplete",
-                    error=summary.error or "incomplete run",
-                    db_path=None,
-                    elapsed_s=round(time.perf_counter() - game_t0, 2),
-                ).as_dict()
-                if on_progress:
-                    on_progress(f"[{idx}/{len(entries)}] INCOMPLETE {entry.match_id}: {summary.error}")
-            elif summary.error is not None:
-                tmp_db.unlink(missing_ok=True)
-                manifest[entry.match_id] = BatchGameResult(
-                    match_id=entry.match_id,
-                    source=entry.source,
-                    profile=summary.profile or entry.profile,
-                    title=entry.title,
-                    status="failed",
-                    error=summary.error,
-                    db_path=None,
-                    elapsed_s=round(time.perf_counter() - game_t0, 2),
-                ).as_dict()
-                if on_progress:
-                    on_progress(f"[{idx}/{len(entries)}] FAILED {entry.match_id}: {summary.error}")
-            else:
-                if not _is_valid_finished_db(tmp_db, entry.match_id):
+                )
+                if summary.incomplete:
+                    tmp_db.unlink(missing_ok=True)
+                    manifest[entry.match_id] = BatchGameResult(
+                        match_id=entry.match_id,
+                        source=entry.source,
+                        profile=summary.profile or entry.profile,
+                        title=entry.title,
+                        status="incomplete",
+                        error=summary.error or "incomplete run",
+                        db_path=None,
+                        elapsed_s=round(time.perf_counter() - game_t0, 2),
+                    ).as_dict()
+                    if on_progress:
+                        on_progress(f"[{idx}/{total_todo}] INCOMPLETE {entry.match_id}: {summary.error}")
+                elif summary.error is not None:
                     tmp_db.unlink(missing_ok=True)
                     manifest[entry.match_id] = BatchGameResult(
                         match_id=entry.match_id,
@@ -528,57 +577,80 @@ def run_batch(
                         profile=summary.profile or entry.profile,
                         title=entry.title,
                         status="failed",
-                        error="analyze_match completed without writing a vod_matches row",
+                        error=summary.error,
                         db_path=None,
                         elapsed_s=round(time.perf_counter() - game_t0, 2),
                     ).as_dict()
-                else:
-                    os.replace(tmp_db, final_db)
-                    for wal_ext in ("-wal", "-shm"):
-                        Path(f"{tmp_db}{wal_ext}").unlink(missing_ok=True)
-                    rc = count_db_rows(final_db)
-                    manifest[entry.match_id] = BatchGameResult(
-                        match_id=entry.match_id,
-                        source=entry.source,
-                        profile=summary.profile or entry.profile,
-                        title=entry.title,
-                        status="ok",
-                        error=None,
-                        db_path=str(final_db),
-                        elapsed_s=round(time.perf_counter() - game_t0, 2),
-                        row_counts=rc,
-                    ).as_dict()
                     if on_progress:
-                        on_progress(
-                            f"[{idx}/{len(entries)}] OK {entry.match_id} "
-                            f"({time.perf_counter() - game_t0:.1f}s, players={rc['vod_players']}, "
-                            f"hud={rc['vod_hud_frames']}, pg={rc['vod_player_postgame']})"
-                        )
-        except Exception as exc:
-            tmp_db.unlink(missing_ok=True)
-            manifest[entry.match_id] = BatchGameResult(
-                match_id=entry.match_id,
-                source=entry.source,
-                profile=entry.profile,
-                title=entry.title,
-                status="failed",
-                error=f"{type(exc).__name__}: {exc}",
-                db_path=None,
-                elapsed_s=round(time.perf_counter() - game_t0, 2),
-            ).as_dict()
-            if on_progress:
-                on_progress(f"[{idx}/{len(entries)}] ERROR {entry.match_id}: {exc}")
-        finally:
-            # Always clean temporary downloaded videos unless explicitly requested via --keep-videos.
-            if remote and not keep_videos:
-                _cleanup_download_files(downloads_dir, entry.match_id)
-                if downloaded_path is not None and downloaded_path.exists():
-                    try:
-                        if downloaded_path.resolve().parent == downloads_dir.resolve():
-                            downloaded_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                        on_progress(f"[{idx}/{total_todo}] FAILED {entry.match_id}: {summary.error}")
+                else:
+                    if not _is_valid_finished_db(tmp_db, entry.match_id):
+                        tmp_db.unlink(missing_ok=True)
+                        manifest[entry.match_id] = BatchGameResult(
+                            match_id=entry.match_id,
+                            source=entry.source,
+                            profile=summary.profile or entry.profile,
+                            title=entry.title,
+                            status="failed",
+                            error="analyze_match completed without writing a vod_matches row",
+                            db_path=None,
+                            elapsed_s=round(time.perf_counter() - game_t0, 2),
+                        ).as_dict()
+                    else:
+                        os.replace(tmp_db, final_db)
+                        for wal_ext in ("-wal", "-shm"):
+                            Path(f"{tmp_db}{wal_ext}").unlink(missing_ok=True)
+                        rc = count_db_rows(final_db)
+                        manifest[entry.match_id] = BatchGameResult(
+                            match_id=entry.match_id,
+                            source=entry.source,
+                            profile=summary.profile or entry.profile,
+                            title=entry.title,
+                            status="ok",
+                            error=None,
+                            db_path=str(final_db),
+                            elapsed_s=round(time.perf_counter() - game_t0, 2),
+                            row_counts=rc,
+                        ).as_dict()
+                        if on_progress:
+                            on_progress(
+                                f"[{idx}/{total_todo}] OK {entry.match_id} "
+                                f"({time.perf_counter() - game_t0:.1f}s, players={rc['vod_players']}, "
+                                f"hud={rc['vod_hud_frames']}, pg={rc['vod_player_postgame']})"
+                            )
+            except Exception as exc:
+                tmp_db.unlink(missing_ok=True)
+                manifest[entry.match_id] = BatchGameResult(
+                    match_id=entry.match_id,
+                    source=entry.source,
+                    profile=entry.profile,
+                    title=entry.title,
+                    status="failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                    db_path=None,
+                    elapsed_s=round(time.perf_counter() - game_t0, 2),
+                ).as_dict()
+                if on_progress:
+                    on_progress(f"[{idx}/{total_todo}] ERROR {entry.match_id}: {exc}")
+            finally:
+                # Always clean temporary downloaded videos unless explicitly requested via --keep-videos.
+                if remote and not keep_videos:
+                    _cleanup_download_files(downloads_dir, entry.match_id)
+                    if downloaded_path is not None and downloaded_path.exists():
+                        try:
+                            if downloaded_path.resolve().parent == downloads_dir.resolve():
+                                downloaded_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
-        _persist_state()
+            _persist_state()
+    finally:
+        if prefetch_pool is not None:
+            for mid, fut in list(prefetched.items()):
+                fut.cancel()
+            prefetch_pool.shutdown(wait=True)
+            if not keep_videos:
+                for leftover in _list_downloaded_videos(downloads_dir):
+                    leftover.unlink(missing_ok=True)
 
     return _persist_state()

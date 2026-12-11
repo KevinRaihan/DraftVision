@@ -252,6 +252,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stop cleanly before downloading if free disk space falls below this threshold in GB",
     )
     p_batch.add_argument("--no-retry-failed", action="store_true", help="Skip previously failed games on resume")
+    p_batch.add_argument(
+        "--prefetch",
+        action="store_true",
+        help="Overlap download of the single next video during analysis (strictly capped at 2 videos on disk)",
+    )
     p_batch.add_argument("--yt-dlp", default=None, help="Path to yt-dlp binary")
     return parser
 
@@ -856,6 +861,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             keep_videos=args.keep_videos,
             min_free_gb=args.min_free_gb,
             retry_failed=not args.no_retry_failed,
+            prefetch=args.prefetch,
             yt_dlp_bin=args.yt_dlp,
             on_progress=lambda msg: print(msg, file=sys.stderr, flush=True),
         )
