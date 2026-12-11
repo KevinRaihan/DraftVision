@@ -479,3 +479,15 @@ def test_t0169_auto_pre_profile_buffer_keeps_all_draft_frames_without_thinning(t
     ).fetchone()
     conn.close()
     assert row is not None and row[0] == "Kimmy"
+
+
+def test_t0177_tail_draft_index_selection_focuses_portrait_matching_on_settled_end():
+    from draftvision.pipeline import _select_tail_draft_indices
+
+    assert _select_tail_draft_indices(0) == []
+    assert _select_tail_draft_indices(4, max_frames=6) == [0, 1, 2, 3]
+    sel = _select_tail_draft_indices(30, max_frames=6)
+    assert len(sel) == 6
+    assert sel[-5:] == [25, 26, 27, 28, 29]
+    assert 0 <= sel[0] < 25
+

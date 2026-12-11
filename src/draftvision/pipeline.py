@@ -54,6 +54,7 @@ from draftvision.ocr.draft import (
     HeroResolver,
     PortraitTemplateMatcher,
     aggregate_draft_sequence,
+    fill_draft_portraits,
     parse_draft_frame,
     parse_lineup_frame,
     save_draft_to_db,
@@ -310,6 +311,18 @@ def reconcile_turret_events_in_db(
         conn.commit()
     if fallback_turrets:
         save_events_to_db(conn, match_id, fallback_turrets)
+
+
+def _select_tail_draft_indices(count: int, *, max_frames: int = 6) -> List[int]:
+    """Select up to `max_frames` draft frame indices biased to the settled post-swap end of draft (T-0177)."""
+    if count <= 0:
+        return []
+    if count <= max_frames:
+        return list(range(count))
+    tail_n = max(1, max_frames - 1)
+    tail_start = count - tail_n
+    anchor = min(tail_start - 1, max(0, int(tail_start * 0.70)))
+    return [anchor, *range(tail_start, count)]
 
 
 def _encode_pre_profile_frame(img_bgr) -> bytes:
@@ -739,6 +752,8 @@ def analyze_match(
     all_turret_events: List[VodEvent] = []
     core_events: List[VodEvent] = []
     draft_results: List[Tuple[float, DraftResult]] = []
+    tail_draft_frames: List[Tuple[int, object]] = []
+    tail_draft_max_frames = 5
     lineup_result: Optional[Tuple[float, DraftResult]] = None
     postgame_result: Optional[PostGameResult] = None
     hud_portrait_heroes: Dict[Tuple[str, int], Tuple[str, float]] = {}
@@ -824,6 +839,24 @@ def analyze_match(
                 )
             )
         draft_players = updated_refs
+
+    def _flush_pending_draft_frames() -> None:
+        nonlocal draft_players
+        if not tail_draft_frames or profile is None or resolver is None or portrait_matcher is None:
+            tail_draft_frames.clear()
+            return
+        buffered = list(tail_draft_frames)
+        tail_draft_frames.clear()
+        updated = False
+        for res_idx, d_img in buffered:
+            if 0 <= res_idx < len(draft_results):
+                d_vod_s, d_res = draft_results[res_idx]
+                filled = fill_draft_portraits(d_img, profile, resolver, d_res, portrait_matcher)
+                draft_results[res_idx] = (d_vod_s, filled)
+                updated = True
+        if updated and draft_results:
+            agg_cur = aggregate_draft_sequence(draft_results, resolver=resolver)
+            draft_players = draft_players_from_result(agg_cur, heroes_are_final=False)
 
     def _run_vision_checked(surface: str, img_bgr, v_time_s: float, fn):
         """Run a Vision-backed parser; if every Vision crop returns empty while RapidOCR sees text,
@@ -987,7 +1020,8 @@ def analyze_match(
             minimap_live_frames += 1
 
         if dec.scene == "DRAFT" and enable_draft and resolver is not None:
-            # Sample draft OCR at most every 4.5s so long drafts stay fast while capturing post-swap countdown.
+            # Run fast OCR-only draft parsing live at >= 4.5s intervals and keep the last 5 lossless
+            # frames in RAM so heavy portrait/ban template matching only runs on the settled end of draft (T-0177).
             if (v_time_s - last_draft_vod_s) >= 4.5:
                 last_draft_vod_s = v_time_s
                 d_res = _run_vision_checked(
@@ -999,12 +1033,21 @@ def analyze_match(
                         profile,
                         resolver,
                         vision_engine=ve,
-                        matcher=portrait_matcher,
+                        matcher=None,
                     ),
                 )
+                if vision_incomplete_error is not None:
+                    return obs, dec, is_live_minimap
+                res_idx = len(draft_results)
                 draft_results.append((v_time_s, d_res))
+                if portrait_matcher is not None:
+                    if len(tail_draft_frames) >= tail_draft_max_frames:
+                        tail_draft_frames.pop(0)
+                    tail_draft_frames.append((res_idx, img_bgr.copy()))
                 agg_cur = aggregate_draft_sequence(draft_results, resolver=resolver)
                 draft_players = draft_players_from_result(agg_cur, heroes_are_final=False)
+        elif tail_draft_frames and dec.scene in ("LOADING", "IN_GAME", "SCOREBOARD", "POST_GAME"):
+            _flush_pending_draft_frames()
 
         if (
             dec.scene == "LOADING"
@@ -1296,6 +1339,7 @@ def analyze_match(
                     all_minimap_tracks.clear()
                     all_turret_events.clear()
                     draft_results.clear()
+                    tail_draft_frames.clear()
                     hud_portrait_heroes.clear()
                     lineup_result = None
                     postgame_result = None
@@ -1316,6 +1360,9 @@ def analyze_match(
                     _replay_pre_profile_buffer(saved_pre_profile_buffer)
                     for c_idx, c_vod_s, c_img in replay_frames:
                         _process_active_frame(c_img, c_idx, c_vod_s)
+
+    if tail_draft_frames and vision_incomplete_error is None:
+        _flush_pending_draft_frames()
 
     vision_empty_reads = vision_proxy.empty_reads if vision_proxy is not None else 0
     layout_error: Optional[str] = None

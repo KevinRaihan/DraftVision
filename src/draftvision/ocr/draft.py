@@ -1129,6 +1129,99 @@ def parse_draft_frame(
     )
 
 
+def fill_draft_portraits(
+    frame_bgr: np.ndarray,
+    profile: LayoutProfile,
+    resolver: HeroResolver,
+    draft_result: DraftResult,
+    matcher: PortraitTemplateMatcher,
+    *,
+    ban_min_score: float = 0.58,
+    ban_min_margin: float = 0.04,
+) -> DraftResult:
+    """Fill missing pick heroes (via splash matching) and bans on an existing OCR-only DraftResult (T-0177)."""
+    h, w = frame_bgr.shape[:2]
+    is_bottom_dock = profile.draft_layout == "bottom_dock"
+    picks_by_side: Dict[str, List[DraftSlot]] = {
+        "blue": list(draft_result.blue_picks),
+        "red": list(draft_result.red_picks),
+    }
+    for side in ("blue", "red"):
+        x1, y1, x2, y2 = profile.get("draft", f"{side}_picks").to_pixels(w, h)
+        panel = frame_bgr[y1:y2, x1:x2]
+        cards = _split_horizontal(panel, 5) if is_bottom_dock else _split_vertical(panel, 5)
+        for idx, slot in enumerate(picks_by_side[side]):
+            if slot.hero is not None or idx >= len(cards):
+                continue
+            card = cards[idx]
+            portrait = card[: int(card.shape[0] * 0.78), :]
+            hsv_p = cv2.cvtColor(portrait, cv2.COLOR_BGR2HSV) if portrait.size > 0 else None
+            white_frac = (
+                float(((hsv_p[:, :, 1] < 30) & (hsv_p[:, :, 2] > 215)).mean())
+                if hsv_p is not None
+                else 0.0
+            )
+            if white_frac < 0.30:
+                m_hero, m_conf = matcher.match_splash(portrait, scales=(20, 28, 38, 48, 58))
+                if m_hero is not None:
+                    picks_by_side[side][idx] = DraftSlot(
+                        side=slot.side,
+                        slot=slot.slot,
+                        ign=slot.ign,
+                        hero=m_hero,
+                        ign_confidence=slot.ign_confidence,
+                        hero_confidence=m_conf,
+                        hero_match_kind="portrait_ncc",
+                    )
+
+    bans_by_side: Dict[str, List[Optional[str]]] = {
+        "blue": list(draft_result.blue_bans),
+        "red": list(draft_result.red_bans),
+    }
+    ban_confs_by_side: Dict[str, List[Optional[float]]] = {
+        "blue": list(draft_result.blue_ban_confidences) if draft_result.blue_ban_confidences else [None] * 5,
+        "red": list(draft_result.red_ban_confidences) if draft_result.red_ban_confidences else [None] * 5,
+    }
+    for side in ("blue", "red"):
+        x1, y1, x2, y2 = profile.get("draft", f"{side}_bans").to_pixels(w, h)
+        ban_strip = frame_bgr[y1:y2, x1:x2]
+        for idx, b_crop in enumerate(_split_horizontal(ban_strip, 5)):
+            if bans_by_side[side][idx] is not None:
+                continue
+            if hasattr(matcher, "match_ban"):
+                m_hero, m_conf = matcher.match_ban(b_crop)
+            else:
+                m_hero, m_conf = matcher.match(b_crop, min_score=ban_min_score, min_margin=ban_min_margin)
+            if m_hero is not None:
+                bans_by_side[side][idx] = m_hero
+                ban_confs_by_side[side][idx] = m_conf
+
+    _null_colliding_picks(picks_by_side)
+    _null_colliding_bans(picks_by_side, bans_by_side, ban_confs_by_side)
+    fps = draft_fingerprints(
+        [s.hero for s in picks_by_side["blue"]],
+        [s.hero for s in picks_by_side["red"]],
+        bans_by_side["blue"],
+        bans_by_side["red"],
+        resolver=resolver,
+    )
+    return DraftResult(
+        blue_team=draft_result.blue_team,
+        red_team=draft_result.red_team,
+        blue_picks=picks_by_side["blue"],
+        red_picks=picks_by_side["red"],
+        blue_bans=bans_by_side["blue"],
+        red_bans=bans_by_side["red"],
+        fp_picks=fps.fp_picks,
+        fp_full=fps.fp_full,
+        fp_unordered=fps.fp_unordered,
+        blue_ban_confidences=ban_confs_by_side["blue"],
+        red_ban_confidences=ban_confs_by_side["red"],
+        blue_team_confidence=draft_result.blue_team_confidence,
+        red_team_confidence=draft_result.red_team_confidence,
+    )
+
+
 def aggregate_draft_sequence(
     draft_frames: Sequence[Tuple[float, DraftResult]],
     *,
