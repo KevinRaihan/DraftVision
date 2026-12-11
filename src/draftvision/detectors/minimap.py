@@ -729,7 +729,7 @@ class MinimapHeroTracker:
 
         row_ind, col_ind = linear_sum_assignment(cost)
         assigned: Dict[int, Tuple[float, float, float]] = {}
-        for r_i, c_i in zip(row_ind, col_ind):
+        for r_i, c_i in zip(row_ind, col_ind, strict=True):
             if not valid_cell[r_i, c_i]:
                 continue
             slot = active_slots[r_i]
@@ -928,6 +928,8 @@ def compute_spatial_analytics(
         grid = np.zeros((grid_size, grid_size), dtype=int)
         zone_counts: Dict[str, int] = {}
         for pt in pts:
+            if pt.x is None or pt.y is None:
+                continue
             gx = min(grid_size - 1, max(0, int(pt.x * grid_size)))
             gy = min(grid_size - 1, max(0, int(pt.y * grid_size)))
             grid[gy, gx] += 1
@@ -968,20 +970,21 @@ def compute_spatial_analytics(
             and pt.game_clock_s is not None
             and t_lo <= pt.game_clock_s <= t_hi
         ]
-        blue_present: Optional[Set[int]] = set()
-        red_present: Optional[Set[int]] = set()
-        if pit is None or not window_pts:
-            blue_present = None
-            red_present = None
-        else:
+        blue_present: Optional[Set[int]] = None
+        red_present: Optional[Set[int]] = None
+        if pit is not None and window_pts:
+            b_set: Set[int] = set()
+            r_set: Set[int] = set()
             for pt in window_pts:
                 if pt.x is None or pt.y is None:
                     continue
                 if math.hypot(pt.x - pit[0], pt.y - pit[1]) <= 0.18:
                     if pt.side == "blue":
-                        blue_present.add(pt.slot)
+                        b_set.add(pt.slot)
                     else:
-                        red_present.add(pt.slot)
+                        r_set.add(pt.slot)
+            blue_present = b_set
+            red_present = r_set
         objective_setups.append(
             {
                 "event_type": ev.event_type,

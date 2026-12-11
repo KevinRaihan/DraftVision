@@ -239,7 +239,7 @@ def _fold_ign_for_align(value: Optional[str]) -> Optional[str]:
     if not value:
         return None
     cleaned = "".join(ch for ch in str(value).lower() if ch.isalnum())
-    return cleaned.translate(str.maketrans({"1": "l", "i": "l", "0": "o"})) or None
+    return cleaned.translate(str.maketrans("1i0", "llo")) or None
 
 
 def _align_side_players(

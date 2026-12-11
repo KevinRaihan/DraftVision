@@ -543,3 +543,38 @@ def test_t0168_catalog_fallback_keeps_tied_slots_null() -> None:
     )
     assert got_win == {("blue", 0): ("HeroX", 0.92)}
     assert sm_win.canonical_hero("blue", 0) == "HeroX" and sm_win.canonical_hero("blue", 1) is None
+
+
+def test_t0137_hud_slot_map_save_to_db_idempotent(tmp_path: Path) -> None:
+    """Running HudSlotMap.save_to_db twice keeps identical vod_players rows with no duplicates."""
+    from draftvision.hud_slots import HudSlotBinding, HudSlotMap
+    from draftvision.schema import open_db
+
+    conn = open_db(tmp_path / "slot_map_idem.db")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m_slot_idem', 'test_prof')")
+    for slot in range(5):
+        conn.execute(
+            "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence) VALUES ('m_slot_idem', 'blue', ?, ?, 0.91)",
+            (slot, f"Player{slot}"),
+        )
+    conn.commit()
+
+    sm = HudSlotMap(
+        {
+            ("blue", 0): HudSlotBinding("blue", 0, 2, "Player2", "HeroTwo", "Player2", 0.93),
+            ("blue", 1): HudSlotBinding("blue", 1, 0, "Player0", "HeroZero", "Player0", 0.95),
+        }
+    )
+    sm.save_to_db(conn, "m_slot_idem")
+    first = conn.execute(
+        "SELECT side, slot, hud_slot, ign FROM vod_players WHERE match_id = 'm_slot_idem' ORDER BY slot"
+    ).fetchall()
+    sm.save_to_db(conn, "m_slot_idem")
+    second = conn.execute(
+        "SELECT side, slot, hud_slot, ign FROM vod_players WHERE match_id = 'm_slot_idem' ORDER BY slot"
+    ).fetchall()
+    assert [tuple(r) for r in first] == [tuple(r) for r in second]
+    assert len(second) == 5
+    assert second[0]["hud_slot"] == 1
+    assert second[2]["hud_slot"] == 0
+    conn.close()

@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import requests
 
@@ -559,7 +559,7 @@ def sync_catalog(
         )
         os.replace(tmp_cat, out_file)
 
-        icon_stats = {"downloaded": 0, "skipped": 0, "failed": 0}
+        icon_stats: Dict[str, Any] = {"downloaded": 0, "skipped": 0, "failed": 0}
         failed_sq_slugs: Dict[str, str] = {}
         assets_root = Path(assets_dir)
         if download_icons:

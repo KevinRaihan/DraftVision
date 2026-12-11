@@ -106,7 +106,6 @@ def test_parse_postgame_lines_xband_binding_per_field_conf_and_ign_guard():
 
 def test_t0120_empty_hero_damage_stays_null_without_shifting_damage_taken_and_postswap_backfill():
     """T-0120 + Phase 3: per-column damage x-bands keep unread hero_damage NULL; post-game backfills post-swap heroes."""
-    import json
     from draftvision.ocr.draft import DraftResult, DraftSlot, aggregate_draft_sequence, save_draft_to_db
 
     width, height = 1000, 500
@@ -366,7 +365,6 @@ def test_t0170_mirrored_cards_rapidocr_fallback_reads_misread_k_gold_without_inv
     """T-0170 rule C: when Vision misreads K-gold (e.g. Cyrillic '4.ЗК'), RapidOCR fallback recovers exact K precision."""
     from pathlib import Path
     import numpy as np
-    from pathlib import Path
     from draftvision.ocr.postgame import parse_postgame_frame
     from draftvision.profiles import load_profile
 
@@ -511,7 +509,6 @@ def test_t0170_k_gold_reread_rejects_values_outside_500_50000():
     invent gold 400 ('0.4K') and 60000 ('60K')."""
     from pathlib import Path
     import numpy as np
-    from pathlib import Path
     from draftvision.ocr.postgame import parse_postgame_frame
     from draftvision.profiles import load_profile
 
@@ -608,7 +605,6 @@ def test_t0173_k_gold_reread_rejects_separate_non_ascii_digit():
     stays NULL; without the guard the integer regex invents 12345. A clean ASCII re-read is kept."""
     from pathlib import Path
     import numpy as np
-    from pathlib import Path
     from draftvision.ocr.postgame import parse_postgame_frame
     from draftvision.profiles import load_profile
 

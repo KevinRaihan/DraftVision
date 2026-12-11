@@ -218,7 +218,7 @@ def render_qa_video(
     match_id: Optional[str] = None,
     fps: float = 2.0,
     start_s: float = 0.0,
-    duration_s: float = 10.0,
+    duration_s: Optional[float] = 10.0,
     width: int = 1920,
     height: int = 1080,
 ) -> Dict[str, object]:

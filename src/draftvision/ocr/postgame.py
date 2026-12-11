@@ -11,7 +11,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from draftvision.hud_slots import _norm_ign, ign_similarity
+from draftvision.hud_slots import ign_similarity
 from draftvision.ocr.draft import DraftResult, HeroResolver, PortraitTemplateMatcher
 from draftvision.ocr.engines import (
     AppleVisionEngine,
@@ -1180,7 +1180,7 @@ def _caps_distinguishes_l_over_i(mixed_ign: str, caps_ign: str) -> bool:
         return False
     if _fold_ign_lookalike(m) != _fold_ign_lookalike(c):
         return False
-    return any(cm in ("i", "I") and cc == "L" for cm, cc in zip(m, c))
+    return any(cm in ("i", "I") and cc == "L" for cm, cc in zip(m, c, strict=True))
 
 
 def _strip_single_edge_token(text: str) -> Tuple[str, ...]:
@@ -1221,7 +1221,7 @@ def _is_single_edit(a: str, b: str) -> bool:
     if abs(la - lb) > 1:
         return False
     if la == lb:
-        return sum(1 for ca, cb in zip(a, b) if ca != cb) == 1
+        return sum(1 for ca, cb in zip(a, b, strict=True) if ca != cb) == 1
     short, long_s = (a, b) if la < lb else (b, a)
     i = j = diffs = 0
     while i < len(short) and j < len(long_s):
@@ -1412,6 +1412,9 @@ def reconcile_player_igns(
         )
         is_majority_override = False
         win_cluster: List[Tuple[str, str, float]] = []
+        chosen_ign: Optional[str]
+        chosen_conf: Optional[float]
+        chosen_src: Optional[str]
         if len(clusters) == 1:
             win_cluster = clusters[0]
             chosen_ign, chosen_conf, chosen_src = pick_from_cluster(win_cluster)
@@ -1421,7 +1424,9 @@ def reconcile_player_igns(
             chosen_ign, chosen_conf, chosen_src = pick_from_cluster(win_cluster)
         else:
             # Real disagreement without a strict multi-source majority: store NULL, never a guess.
-            chosen_ign = chosen_conf = chosen_src = None
+            chosen_ign = None
+            chosen_conf = None
+            chosen_src = None
 
         cur_is_caps_only = (
             cur_ign is not None
@@ -1451,6 +1456,7 @@ def reconcile_player_igns(
         # disagreement cleared it to NULL).
         if (
             chosen_ign is not None
+            and chosen_conf is not None
             and not is_majority_override
             and not is_caps_refinement
             and cur_ign is not None

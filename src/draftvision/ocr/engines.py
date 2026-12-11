@@ -93,7 +93,10 @@ class FixedFontDigitMatcher:
         self.min_agree_reads = max(1, min_agree_reads)
         # Keyed by roi_key -> char -> (normalized float32 template, binary float32 mask, cap_conf)
         self._templates: Dict[str, Dict[str, Tuple[np.ndarray, np.ndarray, float]]] = {}
-        self._pending: Dict[str, Dict[str, List[Tuple[np.ndarray, np.ndarray, float]]]] = {}
+        self._pending: Dict[
+            str,
+            Dict[str, List[Tuple[np.ndarray, np.ndarray, float, Optional[str], Optional[float]]]],
+        ] = {}
 
     @staticmethod
     def _binarize(crop_bgr: np.ndarray) -> np.ndarray:
@@ -212,7 +215,7 @@ class FixedFontDigitMatcher:
                 glyph_boxes = interior
             else:
                 return False
-        for ch, (_, _, _, _, g_img) in zip(cleaned, glyph_boxes):
+        for ch, (_, _, _, _, g_img) in zip(cleaned, glyph_boxes, strict=True):
             if ch not in bank:
                 continue
             norm, mask = self._encode_glyph(g_img)
@@ -229,7 +232,7 @@ class FixedFontDigitMatcher:
         crop_bgr: np.ndarray,
         text: str,
         *,
-        confidence: float = 0.90,
+        confidence: float,
         field_key: Optional[str] = None,
         vod_time_s: Optional[float] = None,
         min_time_span_s: float = 3.0,
@@ -255,7 +258,7 @@ class FixedFontDigitMatcher:
         pending_roi = self._pending.setdefault(roi_key, {})
         accepted_any = False
 
-        for ch, (_, g_img) in zip(cleaned, glyphs):
+        for ch, (_, g_img) in zip(cleaned, glyphs, strict=True):
             norm, mask = self._encode_glyph(g_img)
             if ch in bank:
                 prev_norm, prev_mask, prev_cap = bank[ch]

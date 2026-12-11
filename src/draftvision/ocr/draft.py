@@ -17,15 +17,6 @@ from draftvision.ocr.engines import AppleVisionEngine, OCRBox
 from draftvision.profiles import LayoutProfile
 from draftvision.schema import draft_fingerprints
 
-ALIASES: Dict[str, str] = {
-    "popolkupa": "popolandkupa",
-    "yinsunshin": "yisunshin",
-    "changee": "change",
-    "zhuxin": "zhuxin",
-    "xborge": "xborg",
-    "luoyi": "luoyi",
-}
-
 PLACEHOLDERS = {"transparent", "default", "tbd", "unknown", "none"}
 
 FUZZY_EDIT1_DISCOUNT = 0.85
@@ -48,6 +39,11 @@ class HeroResolver:
     ) -> None:
         self.canonical = list(canonical_names)
         self._by_key: Dict[str, str] = {normalise_hero_key(name): name for name in self.canonical}
+        for name in self.canonical:
+            if " and " in name.lower():
+                short_key = normalise_hero_key(re.sub(r"\band\b", "", name, flags=re.IGNORECASE))
+                if short_key and short_key not in self._by_key:
+                    self._by_key[short_key] = name
         self._extra: Dict[str, str] = {}
         for alias, target in (extra_aliases or {}).items():
             resolved = self._by_key.get(normalise_hero_key(target))
@@ -80,7 +76,6 @@ class HeroResolver:
         if key in self._extra:
             return (self._extra[key], "exact", 1.0)
 
-        key = ALIASES.get(key, key)
         if key in self._by_key:
             return (self._by_key[key], "exact", 1.0)
 
@@ -123,7 +118,7 @@ def _edit_distance_at_most_one(a: str, b: str) -> bool:
     if abs(la - lb) > 1:
         return False
     if la == lb:
-        return sum(1 for x, y in zip(a, b) if x != y) == 1
+        return sum(1 for x, y in zip(a, b, strict=True) if x != y) == 1
     short, long_s = (a, b) if la < lb else (b, a)
     i = j = diffs = 0
     while i < len(short) and j < len(long_s):
@@ -551,6 +546,7 @@ class PortraitTemplateMatcher:
         scores, raw_scores = self._score_splash_with_raw(
             crop_bgr, candidate_heroes=candidate_heroes, scales=scales
         )
+        result: Tuple[Optional[str], float]
         if not scores:
             result = (None, 0.0)
         else:
@@ -654,7 +650,7 @@ class PortraitTemplateMatcher:
                 if best_s >= min_catalog_score and (best_s - second_s) >= min_margin:
                     out[idx] = (best_h, round(best_s, 4))
                     chosen.setdefault(best_h, []).append(idx)
-            for hero, idxs in chosen.items():
+            for _hero, idxs in chosen.items():
                 if len(idxs) > 1:
                     best_idx = max(idxs, key=lambda k: out[k][1] or 0.0)
                     for k in idxs:
@@ -1347,7 +1343,7 @@ def aggregate_draft_sequence(
             h, _, _, h_ts = hero_best.get((side, idx), (None, None, None, -1.0))
             if h is not None:
                 by_hero.setdefault(h, []).append((idx, h_ts))
-        for h, occ in by_hero.items():
+        for _h, occ in by_hero.items():
             if len(occ) <= 1:
                 continue
             max_ts = max(t for _, t in occ)
@@ -1575,8 +1571,8 @@ def parse_lineup_frame(
     mixed_n = sum(1 for bs in ign_boxes_by_card.values() for b in bs if not _upper_case(b.text))
     if upper_n != mixed_n:
         keep_upper = upper_n > mixed_n
-        for key, bs in ign_boxes_by_card.items():
-            ign_boxes_by_card[key] = [b for b in bs if _upper_case(b.text) == keep_upper]
+        for card_key, bs in ign_boxes_by_card.items():
+            ign_boxes_by_card[card_key] = [b for b in bs if _upper_case(b.text) == keep_upper]
 
     picks_by_side: Dict[str, List[DraftSlot]] = {"blue": [], "red": []}
     for side, pool in (("blue", blue_draft_pool), ("red", red_draft_pool)):

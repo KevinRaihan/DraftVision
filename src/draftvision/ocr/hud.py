@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 from dataclasses import asdict, dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -409,7 +409,7 @@ def save_hud_frames_to_db(
     commit: bool = True,
 ) -> int:
     """Persist HUDFrameReading rows keyed on absolute VOD time with atomic confidence-gated merging and raw backup."""
-    existing_rows: Dict[int, sqlite3.Row] = {}
+    existing_rows: Dict[int, Sequence[Any]] = {}
     if frames:
         keys = [vod_time_to_frame_key(f.vod_time_s) for f in frames]
         min_k, max_k = min(keys), max(keys)
@@ -470,6 +470,7 @@ def save_hud_frames_to_db(
     for f in frames:
         row_key = vod_time_to_frame_key(f.vod_time_s)
         prev = existing_rows.get(row_key)
+        vals: Tuple[Any, ...]
         if prev is None:
             raw_obj = _raw_counters_dict(f)
             raw_json = json.dumps(raw_obj) if raw_obj is not None else None
@@ -508,6 +509,8 @@ def save_hud_frames_to_db(
 
             old_clk = float(prev[4]) if prev[4] is not None else None
             old_clk_c = float(prev[5]) if prev[5] is not None else None
+            merged_clk: Optional[float]
+            merged_clk_c: Optional[float]
             if (
                 f.is_valid
                 and f.game_clock_s is not None
@@ -692,12 +695,22 @@ def load_hud_frames_from_db(
         is_valid = bool(r[3])
         raw = json.loads(r[22]) if (use_raw and is_valid and r[22]) else None
 
-        def _ci(idx: int, key: str) -> Optional[int]:
-            v = raw.get(key) if raw is not None else r[idx]
+        def _ci(
+            idx: int,
+            key: str,
+            raw_map: Optional[Dict[str, Any]] = raw,
+            row_val: Sequence[Any] = r,
+        ) -> Optional[int]:
+            v = raw_map.get(key) if raw_map is not None else row_val[idx]
             return int(v) if v is not None else None
 
-        def _cf(idx: int, key: str) -> Optional[float]:
-            v = raw.get(key) if raw is not None else r[idx]
+        def _cf(
+            idx: int,
+            key: str,
+            raw_map: Optional[Dict[str, Any]] = raw,
+            row_val: Sequence[Any] = r,
+        ) -> Optional[float]:
+            v = raw_map.get(key) if raw_map is not None else row_val[idx]
             return float(v) if v is not None else None
 
         out.append(

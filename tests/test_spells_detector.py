@@ -16,7 +16,6 @@ from draftvision.detectors.spells import (
     SpellSlotReading,
     SpellTemplateMatcher,
     detect_ult_ready,
-    extract_slot_boxes,
     get_player_strip_boxes,
     is_countdown_consistent_with_radial,
     measure_spell_cooldown_signals,
@@ -147,7 +146,7 @@ def test_live_observed_edge_cast_and_ready_recovery() -> None:
     events: list[SpellEvent] = []
 
     # 3 READY frames arm the tracker.
-    for i, t in enumerate((100.0, 100.5, 101.0)):
+    for _i, t in enumerate((100.0, 100.5, 101.0)):
         events.extend(tracker.update(_reading(on_cd=False), scene="IN_GAME", vod_time_s=t, game_clock_s=t))
     assert events == []
 

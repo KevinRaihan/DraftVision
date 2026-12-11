@@ -37,35 +37,6 @@ _REGION_CODES = frozenset(
 )
 _GENERIC_ORG_WORDS = frozenset({"team", "esports", "esport", "gaming", "pro", "club", "official"})
 
-# Small table of standard broadcast abbreviations that drop vowels or combine brand prefixes.
-_COMMON_TEAM_TAGS: Dict[str, Tuple[str, ...]] = {
-    "ae": ("alter", "ego"),
-    "apbr": ("ap", "bren"),
-    "blck": ("blacklist",),
-    "bren": ("bren",),
-    "btr": ("bigetron",),
-    "c9": ("cloud9",),
-    "dewa": ("dewa",),
-    "echo": ("echo",),
-    "evos": ("evos",),
-    "flcn": ("falcons",),
-    "fnop": ("fnatic", "onic", "ph"),
-    "geek": ("geek", "fam"),
-    "navi": ("natus", "vincere"),
-    "nip": ("ninjas", "pyjamas"),
-    "omg": ("omega",),
-    "onic": ("onic",),
-    "rbl": ("rebellion",),
-    "rora": ("aurora",),
-    "rrq": ("rrq",),
-    "rsg": ("rsg",),
-    "srg": ("selangor", "red", "giants"),
-    "tlid": ("team", "liquid", "id"),
-    "tlph": ("team", "liquid", "ph"),
-    "tnc": ("tnc",),
-    "ts": ("team", "spirit"),
-}
-
 _OCR_NOISE_TOKEN_RE = re.compile(r"^(?:[a-z]+\d+|\d+[a-z]+)$")
 
 
@@ -94,20 +65,49 @@ def _team_tokens(raw: str) -> List[str]:
 
 
 def _team_generated_tags(team_words: Sequence[str]) -> Set[str]:
-    """Derive broadcast abbreviation tags from a full team name via initials."""
+    """Derive generic broadcast abbreviation tags from a full team name without hardcoded team tables."""
     tags: Set[str] = set()
+    non_generic = [w for w in team_words if w not in _GENERIC_ORG_WORDS]
     if len(team_words) >= 2:
         tags.add("".join(w[0] for w in team_words))
-        non_generic = [w for w in team_words if w not in _GENERIC_ORG_WORDS]
         if len(non_generic) >= 2:
             tags.add("".join(w[0] for w in non_generic))
-        # Prefix-2 + initials (e.g. 'Fnatic ONIC PH' -> 'fnop').
+            # Prefix-2 + prefix-2 for two-word names (e.g. 'Alpha Bravo' -> 'albr').
+            if len(non_generic) == 2 and len(non_generic[0]) >= 2 and len(non_generic[1]) >= 2:
+                tags.add(non_generic[0][:2] + non_generic[1][:2])
+        # Prefix-2 + initials for multi-word names.
         if len(team_words[0]) >= 2:
             tags.add(team_words[0][:2] + "".join(w[0] for w in team_words[1:]))
-        # Leading word initials + trailing region code (e.g. 'Team Liquid ID' -> 'tlid').
+        # Leading word initials + trailing region code.
         if team_words[-1] in _REGION_CODES and len(team_words) >= 3:
             tags.add("".join(w[0] for w in team_words[:-1]) + team_words[-1])
+        # Initials skipping short connector words (e.g. 'in', 'of', 'the').
+        no_conn = [w for w in team_words if w not in {"in", "of", "the", "and"}]
+        if len(no_conn) >= 2:
+            tags.add("".join(w[0] for w in no_conn))
+    # Word-level first-letter + trailing digits (e.g. 'Cloud9' -> 'c9').
+    for w in non_generic:
+        m = re.match(r"^([a-z])[a-z]+(\d+)$", w)
+        if m:
+            tags.add(m.group(1) + m.group(2))
     return {t for t in tags if len(t) >= 2 and t not in _REGION_CODES}
+
+
+def _is_word_abbreviation(tag: str, word: str) -> bool:
+    """Return True when `tag` is a generic single-word broadcast abbreviation of `word`.
+
+    Matches:
+    - 4+ char suffix of a longer word (e.g. 'nova' for 'supernova'), or
+    - 3-5 char ordered letter subsequence sharing the first letter (e.g. 'flcn' for 'falcons').
+    """
+    if len(word) <= len(tag) or len(tag) < 3 or len(tag) > 5:
+        return False
+    if len(tag) >= 4 and word.endswith(tag):
+        return True
+    if tag[0] != word[0]:
+        return False
+    it = iter(word)
+    return all(ch in it for ch in tag)
 
 
 def _team_matches_hint(hint: str, team_name: str) -> bool:
@@ -130,25 +130,19 @@ def _team_matches_hint(hint: str, team_name: str) -> bool:
     if not h_core:
         return False
 
-    # Contradicting explicit region codes (e.g. 'Team Liquid PH' vs 'Team Liquid ID').
+    # Contradicting explicit region codes (e.g. 'Team Alpha PH' vs 'Team Alpha ID').
     if h_regions and t_regions and not (h_regions & t_regions):
         return False
 
-    # Single-token tag check: exact table expansion or generated initials.
+    # Single-token tag check: generated multi-word tags or single-word abbreviation.
     if len(h_toks) == 1:
         tag = h_toks[0]
-        if tag in _COMMON_TEAM_TAGS:
-            exp = _COMMON_TEAM_TAGS[tag]
-            exp_regions = {w for w in exp if w in _REGION_CODES}
-            exp_core = [w for w in exp if w not in _REGION_CODES and w not in _GENERIC_ORG_WORDS]
-            if exp_regions and t_regions and not (exp_regions & t_regions):
-                return False
-            if exp_core and all(w in t_core for w in exp_core):
-                return True
         if tag in _team_generated_tags(t_toks):
             return True
+        if any(_is_word_abbreviation(tag, w) for w in t_core):
+            return True
 
-    # Token-level core overlap: every core hint token appears in team tokens, or vice versa (for short full names like 'ONIC' vs 'ONIC Esports').
+    # Token-level core overlap: every core hint token appears in team tokens, or vice versa.
     h_set = set(h_core)
     t_set = set(t_core)
     if h_set and t_set:
@@ -160,8 +154,8 @@ def _team_matches_hint(hint: str, team_name: str) -> bool:
 def _hint_should_veto_when_unmatched(hint: str, all_db_teams: Set[str]) -> bool:
     """Return True if an unmatched hint is a real contradiction (or invalid bare region/1-char noise).
 
-    An unknown 2-5 char broadcast tag not in the tag table and not matching any known team in
-    DraftPicks is treated as neutral so unseen tournament tags do not veto unique fingerprint joins.
+    An unknown 2-5 char broadcast tag not matching any known team in the database
+    is treated as neutral so unseen tournament tags do not veto unique fingerprint joins.
     """
     h_toks = _team_tokens(hint)
     if not h_toks:
@@ -175,7 +169,7 @@ def _hint_should_veto_when_unmatched(hint: str, all_db_teams: Set[str]) -> bool:
     if len(h_toks) >= 2:
         return True
     tag = h_toks[0]
-    if tag in _COMMON_TEAM_TAGS or len(tag) >= 6:
+    if len(tag) >= 6:
         return True
     if any(_team_matches_hint(hint, known) for known in all_db_teams):
         return True

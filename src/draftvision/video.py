@@ -212,45 +212,54 @@ def stream_frames(
         err_buf = bytearray()
         pts_deque: deque[tuple[int, Optional[float]]] = deque()
         tail: deque[str] = deque(maxlen=40)
-        stderr_eof = False
+        stderr_eof_state = [False]
         exhausted = False
         overshot = False
         raw_idx = 0
         idx = 0
 
-        def _drain_ready_stderr() -> None:
-            nonlocal stderr_eof
-            while not stderr_eof:
-                readable, _, _ = select.select([fd_err], [], [], 0.0)
+        def _drain_ready_stderr(
+            _fd_err: int = fd_err,
+            _err_buf: bytearray = err_buf,
+            _tail: deque[str] = tail,
+            _pts_deque: deque[tuple[int, Optional[float]]] = pts_deque,
+            _eof: list[bool] = stderr_eof_state,
+        ) -> None:
+            while not _eof[0]:
+                readable, _, _ = select.select([_fd_err], [], [], 0.0)
                 if not readable:
                     break
                 try:
-                    chunk = os.read(fd_err, 65536)
+                    chunk = os.read(_fd_err, 65536)
                 except BlockingIOError:
                     break
                 if not chunk:
-                    stderr_eof = True
-                    if err_buf:
+                    _eof[0] = True
+                    if _err_buf:
                         _consume_stderr_line(
-                            bytes(err_buf).decode("utf-8", "replace").rstrip("\r\n"),
-                            tail,
-                            pts_deque,
+                            bytes(_err_buf).decode("utf-8", "replace").rstrip("\r\n"),
+                            _tail,
+                            _pts_deque,
                         )
-                        err_buf.clear()
+                        _err_buf.clear()
                     break
-                err_buf.extend(chunk)
-                _flush_stderr_lines(err_buf, tail, pts_deque)
+                _err_buf.extend(chunk)
+                _flush_stderr_lines(_err_buf, _tail, _pts_deque)
 
-        def _read_raw_frame() -> Optional[bytes]:
+        def _read_raw_frame(
+            _fd_out: int = fd_out,
+            _fd_err: int = fd_err,
+            _eof: list[bool] = stderr_eof_state,
+        ) -> Optional[bytes]:
             chunks: list[bytes] = []
             remaining = frame_bytes
             while remaining > 0:
-                watch = [fd_out] if stderr_eof else [fd_out, fd_err]
+                watch = [_fd_out] if _eof[0] else [_fd_out, _fd_err]
                 readable, _, _ = select.select(watch, [], [])
-                if fd_err in readable:
+                if _fd_err in readable:
                     _drain_ready_stderr()
-                if fd_out in readable:
-                    chunk = os.read(fd_out, remaining)
+                if _fd_out in readable:
+                    chunk = os.read(_fd_out, remaining)
                     if not chunk:
                         return None
                     chunks.append(chunk)

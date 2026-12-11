@@ -855,8 +855,10 @@ class PlayerSpellTracker:
         if on_cd is False:
             self._pending_cast.clear()
             self._mid_cd_samples.clear()
+            eff_ready_sconf = max(reading.spell_confidence, self._last_ready_spell_conf)
+            ready_scale = min(1.0, eff_ready_sconf) if eff_ready_sconf > 0.0 else 1.0
             ready_signal_conf = round(
-                min(1.0, max(0.0, (1.0 - max(0.0, reading.step_ratio - 1.0)) * max(reading.spell_confidence, 0.25))),
+                min(1.0, max(0.0, (1.0 - max(0.0, reading.step_ratio - 1.0)) * ready_scale)),
                 4,
             )
             if self.spell_state in ("ON_COOLDOWN", "MID_COOLDOWN_PENDING"):
@@ -1033,7 +1035,8 @@ class PlayerSpellTracker:
                         max(sc_i for _, _, _, _, _, sc_i, _ in self._pending_cast),
                         self._last_ready_spell_conf,
                     )
-                    real_conf = max(step_strength, dim_strength) * max(0.20, min(1.0, eff_sconf))
+                    spell_scale = min(1.0, eff_sconf) if eff_sconf > 0.0 else 1.0
+                    real_conf = max(step_strength, dim_strength) * spell_scale
 
                     ev = SpellEvent(
                         side=self.side,

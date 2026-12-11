@@ -7,7 +7,7 @@ other digit-like character makes the whole reading unreadable (ADR-0007).
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 import cv2
 import numpy as np

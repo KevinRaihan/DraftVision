@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# DraftVision pre-commit hook (T-0137):
+# 1. Blocks staged artwork, video, database, outputs/, or data/ files.
+# 2. Blocks commits using a non-noreply personal git email.
+# 3. Runs Ruff, Mypy, and DraftVision project lint rules.
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+# 1. Require GitHub noreply email (prevents personal email leaks in public git history).
+USER_EMAIL="$(git config user.email || true)"
+if [[ ! "$USER_EMAIL" =~ @users\.noreply\.github\.com$ ]]; then
+  echo "pre-commit blocked: git user.email ('$USER_EMAIL') must end with @users.noreply.github.com" >&2
+  exit 1
+fi
+
+# 2. Block forbidden staged artifacts (artwork, video, SQLite DBs, outputs/, data/).
+STAGED_FILES="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [[ -n "$STAGED_FILES" ]]; then
+  BAD_FILES=""
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    case "$f" in
+      outputs/*|data/*|*.db|*.sqlite|*.sqlite3|*.db-wal|*.db-shm|*.mp4|*.mkv|*.mov|*.webm|*.avi|*.png|*.jpg|*.jpeg|*.webp|*.gif)
+        BAD_FILES="${BAD_FILES}${f}"$'\n'
+        ;;
+    esac
+  done <<< "$STAGED_FILES"
+  if [[ -n "$BAD_FILES" ]]; then
+    echo "pre-commit blocked: forbidden media/database/data files staged:" >&2
+    printf '%s' "$BAD_FILES" >&2
+    exit 1
+  fi
+fi
+
+# 3. Run Ruff, Mypy, and project lint rules.
+if command -v uv >/dev/null 2>&1; then
+  PY_RUN=(uv run)
+else
+  PY_RUN=()
+fi
+
+"${PY_RUN[@]}" ruff check src tests scripts
+"${PY_RUN[@]}" mypy src/draftvision
+"${PY_RUN[@]}" python scripts/lint_rules.py

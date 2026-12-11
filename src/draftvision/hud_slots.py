@@ -8,12 +8,11 @@ rather than silently inheriting the raw HUD row index.
 
 from __future__ import annotations
 
-import itertools
 import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -102,7 +101,7 @@ def _norm_ign(text: str) -> str:
 
 def _ocr_confusable_norm(text: str) -> str:
     s = _norm_ign(text)
-    return s.translate(str.maketrans({"1": "i", "l": "i", "0": "o", "c": "o"}))
+    return s.translate(str.maketrans("1l0c", "iioo"))
 
 
 def ign_similarity(a: str, b: str) -> float:
@@ -248,10 +247,10 @@ def match_side_hud_cards_to_draft(
     # produces nearly the same score, null that card per ADR-0007.
     assigned_set = {d for d in best_assign if d is not None}
     for hud_slot in range(5):
-        d_idx = best_assign[hud_slot]
+        assigned_d = best_assign[hud_slot]
         cands = card_candidates.get(hud_slot, [])
         default_raw = cands[0][0] if cands else None
-        if d_idx is None:
+        if assigned_d is None:
             bindings[(side, hud_slot)] = HudSlotBinding(
                 side=side,
                 hud_slot=hud_slot,
@@ -263,10 +262,10 @@ def match_side_hud_cards_to_draft(
             )
             continue
 
-        sim, raw_txt, ocr_conf = sim_matrix[hud_slot][d_idx]
+        sim, matched_raw, ocr_conf = sim_matrix[hud_slot][assigned_d]
         ambiguous = False
         for other_d in range(n_draft):
-            if other_d == d_idx:
+            if other_d == assigned_d:
                 continue
             other_sim = sim_matrix[hud_slot][other_d][0]
             if other_d not in assigned_set and (sim - other_sim) < min_margin:
@@ -277,11 +276,11 @@ def match_side_hud_cards_to_draft(
             for other_hud in range(5):
                 if other_hud == hud_slot:
                     continue
-                other_d = best_assign[other_hud]
-                if other_d is None:
+                swap_d = best_assign[other_hud]
+                if swap_d is None:
                     continue
-                cur_pair = sim + sim_matrix[other_hud][other_d][0]
-                swap_pair = sim_matrix[hud_slot][other_d][0] + sim_matrix[other_hud][d_idx][0]
+                cur_pair = sim + sim_matrix[other_hud][swap_d][0]
+                swap_pair = sim_matrix[hud_slot][swap_d][0] + sim_matrix[other_hud][assigned_d][0]
                 if (cur_pair - swap_pair) < min_margin:
                     ambiguous = True
                     break
@@ -293,19 +292,19 @@ def match_side_hud_cards_to_draft(
                 canonical_slot=None,
                 ign=None,
                 hero=None,
-                hud_ign_raw=raw_txt or default_raw,
+                hud_ign_raw=matched_raw or default_raw,
                 confidence=None,
             )
         else:
-            dp = side_drafts[d_idx]
-            conf = round(min(1.0, sim * max(0.5, min(1.0, ocr_conf))), 4)
+            dp = side_drafts[assigned_d]
+            conf = round(min(1.0, sim * max(0.0, min(1.0, ocr_conf))), 4)
             bindings[(side, hud_slot)] = HudSlotBinding(
                 side=side,
                 hud_slot=hud_slot,
                 canonical_slot=dp.slot,
                 ign=dp.ign,
                 hero=dp.hero,
-                hud_ign_raw=raw_txt,
+                hud_ign_raw=matched_raw,
                 confidence=conf,
             )
 
@@ -465,23 +464,30 @@ def resolve_played_heroes_from_hud_portraits(
         best_total = -1.0
         best_assign: Tuple[Optional[str], ...] = (None,) * len(unmatched_slots)
 
-        def _dfs(pos: int, used: set[str], acc: float, cur: List[Optional[str]]) -> None:
+        def _dfs(
+            pos: int,
+            used: set[str],
+            acc: float,
+            cur: List[Optional[str]],
+            slots_arg: List[int] = unmatched_slots,
+            mat_arg: Dict[int, Dict[str, float]] = mat,
+        ) -> None:
             nonlocal best_total, best_assign
-            if pos == len(unmatched_slots):
+            if pos == len(slots_arg):
                 if acc > best_total:
                     best_total = acc
                     best_assign = tuple(cur)
                 return
-            slot_i = unmatched_slots[pos]
+            slot_i = slots_arg[pos]
             cur.append(None)
-            _dfs(pos + 1, used, acc, cur)
+            _dfs(pos + 1, used, acc, cur, slots_arg, mat_arg)
             cur.pop()
-            for hero, sc in mat[slot_i].items():
+            for hero, sc in mat_arg[slot_i].items():
                 if hero in used or sc < min_score:
                     continue
                 used.add(hero)
                 cur.append(hero)
-                _dfs(pos + 1, used, acc + sc, cur)
+                _dfs(pos + 1, used, acc + sc, cur, slots_arg, mat_arg)
                 cur.pop()
                 used.remove(hero)
 

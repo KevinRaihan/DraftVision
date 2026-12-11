@@ -20,7 +20,6 @@ from draftvision.ocr.hud import HUDFrameReading, HUDReader, save_hud_frames_to_d
 from draftvision.ocr.smoother import smooth_hud_series
 from draftvision.profiles import load_profile
 from draftvision.scene import (
-    SceneDecision,
     SceneObservation,
     SceneStateMachine,
     detect_draft_banner_heuristic,

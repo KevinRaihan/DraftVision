@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# DraftVision commit-msg hook (T-0137):
+# 1. Requires a task ID (T-nnnn) in the commit message.
+# 2. Blocks commits that reduce the count of `def test_` or `assert ` in tests/
+#    unless the commit message contains a `Test-change:` line.
+set -euo pipefail
+
+MSG_FILE="${1:-}"
+if [[ -z "$MSG_FILE" || ! -f "$MSG_FILE" ]]; then
+  echo "commit-msg error: missing commit message file" >&2
+  exit 1
+fi
+
+MSG_TEXT="$(grep -v '^#' "$MSG_FILE" || true)"
+
+# Allow auto-generated Merge / Revert commits.
+if printf '%s\n' "$MSG_TEXT" | head -n 1 | grep -Eq '^(Merge |Revert )'; then
+  exit 0
+fi
+
+# 1. Require a task ID (T-nnnn).
+if ! printf '%s\n' "$MSG_TEXT" | grep -Eq '\bT-[0-9]{4}\b'; then
+  echo "commit-msg blocked: commit message must reference a task ID matching T-nnnn" >&2
+  exit 1
+fi
+
+# 2. Enforce non-decreasing test & assertion counts vs HEAD unless `Test-change:` is present.
+if git rev-parse --verify HEAD >/dev/null 2>&1; then
+  python3 - "$MSG_FILE" <<'PY'
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+msg_file = Path(sys.argv[1])
+msg_text = "\n".join(
+    ln for ln in msg_file.read_text(encoding="utf-8").splitlines() if not ln.startswith("#")
+)
+has_test_change = bool(re.search(r"^\s*Test-change:\s*\S+", msg_text, re.MULTILINE))
+
+def _git_lines(cmd: list[str]) -> list[str]:
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return []
+    return [ln for ln in res.stdout.splitlines() if ln.strip()]
+
+def _count_blob(spec: str) -> tuple[int, int]:
+    res = subprocess.run(["git", "show", spec], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return (0, 0)
+    txt = res.stdout
+    tests = len(re.findall(r"^\s*(?:async\s+)?def\s+test_", txt, re.MULTILINE))
+    asserts = len(re.findall(r"\bassert\b", txt))
+    return (tests, asserts)
+
+head_files = [
+    f for f in _git_lines(["git", "ls-tree", "-r", "--name-only", "HEAD", "tests"])
+    if Path(f).name.startswith("test_") and f.endswith(".py")
+]
+staged_files = [
+    f for f in _git_lines(["git", "ls-files", "--cached", "tests"])
+    if Path(f).name.startswith("test_") and f.endswith(".py")
+]
+
+head_tests = head_asserts = 0
+for f in head_files:
+    t, a = _count_blob(f"HEAD:{f}")
+    head_tests += t
+    head_asserts += a
+
+staged_tests = staged_asserts = 0
+for f in staged_files:
+    t, a = _count_blob(f":{f}")
+    staged_tests += t
+    staged_asserts += a
+
+if (staged_tests < head_tests or staged_asserts < head_asserts) and not has_test_change:
+    print(
+        f"commit-msg blocked: test/assertion count decreased "
+        f"(tests {head_tests}->{staged_tests}, asserts {head_asserts}->{staged_asserts}). "
+        f"Add a 'Test-change: <reason>' line to the commit message if intentional.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+fi

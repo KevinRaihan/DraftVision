@@ -646,7 +646,7 @@ def run_batch(
             _persist_state()
     finally:
         if prefetch_pool is not None:
-            for mid, fut in list(prefetched.items()):
+            for _mid, fut in list(prefetched.items()):
                 fut.cancel()
             prefetch_pool.shutdown(wait=True)
             if not keep_videos:

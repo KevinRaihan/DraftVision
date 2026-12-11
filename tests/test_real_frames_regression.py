@@ -9,7 +9,6 @@ environments that intentionally omit gitignored calibration frames).
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Tuple
 
@@ -251,7 +250,7 @@ def test_t0132_mpl_gf_all_36_counters_and_zero_false_red_turtles_on_live_clips(t
         dec = SceneDecision(idx, float(ts), "IN_GAME", True, float(idx * 200 + 80), 0.98, float(idx * 200 + 80), "live")
         h = reader.read_frame(img, dec)
         got = (h.blue_turtles, h.red_turtles, h.blue_lords, h.red_lords, h.blue_turrets, h.red_turrets)
-        for val, exp_v in zip(got, exp):
+        for val, exp_v in zip(got, exp, strict=True):
             if val is not None:
                 assert val == exp_v, f"gf_{ts}: wrong counter {val} != {exp_v} (got={got}, exp={exp})"
                 read_count += 1

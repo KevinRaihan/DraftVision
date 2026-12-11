@@ -8,7 +8,7 @@ import sqlite3
 from collections import Counter, deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 import cv2
 import numpy as np
@@ -345,7 +345,7 @@ class ItemTemplateMatcher:
         min_score: float = 0.78,
         min_margin: float = 0.08,
         player_spell: Optional[str] = None,
-        prior_inventory: Optional[Counter] = None,
+        prior_inventory: Optional[Collection[int]] = None,
     ) -> SlotMatch:
         if is_empty_item_slot(crop_bgr):
             return SlotMatch(slot_idx, None, None, None, 0.0, True)

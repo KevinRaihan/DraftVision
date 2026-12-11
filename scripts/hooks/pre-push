@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# DraftVision pre-push hook (T-0137):
+# 1. Blocks force-push, non-fast-forward rewrite, or deletion of main.
+# 2. Runs Ruff, Mypy, project lint rules, and non-local pytest suite.
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [[ -z "${local_ref:-}" ]] && continue
+  if [[ "$remote_ref" == "refs/heads/main" ]]; then
+    if [[ "$local_sha" == "$ZERO_SHA" ]]; then
+      echo "pre-push blocked: deleting remote main branch is forbidden" >&2
+      exit 1
+    fi
+    if [[ "$remote_sha" != "$ZERO_SHA" ]]; then
+      if ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+        echo "pre-push blocked: non-fast-forward push / history rewrite on main is forbidden ($remote_sha -> $local_sha)" >&2
+        exit 1
+      fi
+    fi
+  fi
+done
+
+if command -v uv >/dev/null 2>&1; then
+  PY_RUN=(uv run)
+else
+  PY_RUN=()
+fi
+
+"${PY_RUN[@]}" ruff check src tests scripts
+"${PY_RUN[@]}" mypy src/draftvision
+"${PY_RUN[@]}" python scripts/lint_rules.py
+"${PY_RUN[@]}" pytest -q -m "not local"

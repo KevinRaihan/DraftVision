@@ -404,7 +404,7 @@ def test_t0169_auto_pre_profile_buffer_keeps_all_draft_frames_without_thinning(t
     """T-0169: --profile auto retains full pre-profile draft sequence without 16-frame thinning so late swaps are read."""
     import numpy as np
     from draftvision import pipeline
-    from draftvision.ocr.draft import DraftResult, DraftSlot, HeroResolver
+    from draftvision.ocr.draft import DraftResult, DraftSlot
     from draftvision.profiles import load_profile
     from draftvision.scene import SceneObservation
     from draftvision.video import Frame
@@ -497,11 +497,9 @@ def test_t0177_post_gameplay_false_draft_frames_never_overwrite_pregame_draft(tm
     import numpy as np
     from draftvision import pipeline
     from draftvision.ocr.draft import DraftResult, DraftSlot
-    from draftvision.profiles import load_profile
     from draftvision.scene import SceneObservation
     from draftvision.video import Frame
 
-    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
     cat = tmp_path / "catalog.json"
     cat.write_text(json.dumps({"heroes": [{"name": "Alpha"}, {"name": "Beta"}, {"name": "Gamma"}], "items": []}))
 

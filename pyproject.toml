@@ -23,7 +23,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "mypy>=1.13.0",
     "pytest>=8.3.0",
+    "ruff>=0.8.0",
+    "types-PyYAML>=6.0.12",
+    "types-requests>=2.32.0",
 ]
 
 [project.scripts]
@@ -31,6 +35,24 @@ draftvision = "draftvision.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/draftvision"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src/draftvision"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+check_untyped_defs = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

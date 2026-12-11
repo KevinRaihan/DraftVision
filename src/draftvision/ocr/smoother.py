@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from statistics import median
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from draftvision.ocr.hud import HUDFrameReading
 
@@ -122,7 +122,9 @@ def _median_with_conf(
         return (None, None)
     lo = max(0, idx - radius)
     hi = min(len(values), idx + radius + 1)
-    pairs = [(values[j], confs[j]) for j in range(lo, hi) if values[j] is not None]
+    pairs: List[Tuple[int, Optional[float]]] = [
+        (val, confs[j]) for j in range(lo, hi) if (val := values[j]) is not None
+    ]
     if len(pairs) < 3:
         return (values[idx], confs[idx])
     med = int(round(median(v for v, _ in pairs)))
@@ -201,8 +203,9 @@ def _confirm_monotonic_column(
         # T-0163: Reject physically impossible jumps from the last confirmed counter value.
         if high_water is not None and v > high_water:
             dt_s = 0.0
-            if clocks is not None and clocks[i] is not None and high_water_clock is not None:
-                dt_s = max(0.0, float(clocks[i]) - float(high_water_clock))
+            clk_i = clocks[i] if clocks is not None else None
+            if clk_i is not None and high_water_clock is not None:
+                dt_s = max(0.0, float(clk_i) - float(high_water_clock))
             max_step = _max_plausible_step(col_kind, dt_s)
             if max_step is not None and (v - high_water) > max_step:
                 out[i] = None
@@ -266,10 +269,12 @@ def _confirm_monotonic_column(
                         if plateau_first_clk is None:
                             plateau_first_clk = clocks[k]
                         plateau_last_clk = clocks[k]
-                    if confs is not None and confs[k] is not None:
-                        plateau_has_any_conf = True
-                        if float(confs[k]) >= low_conf_threshold:
-                            plateau_has_high_conf = True
+                    if confs is not None:
+                        ck = confs[k]
+                        if ck is not None:
+                            plateau_has_any_conf = True
+                            if float(ck) >= low_conf_threshold:
+                                plateau_has_high_conf = True
 
                 # 3. Later lower-reading withdrawal (T-0163): monotonic counters never fall.
                 # If a sustained run of `< v` readings follows this plateau, withdraw the rise.
@@ -295,10 +300,10 @@ def _confirm_monotonic_column(
                 # (`< 0.70`) needs either a later high-confidence read `>= v` or long sustained persistence.
                 if confs is not None and plateau_has_any_conf and not plateau_has_high_conf:
                     later_high_conf = any(
-                        values[k] is not None
-                        and values[k] >= v
-                        and confs[k] is not None
-                        and float(confs[k]) >= low_conf_threshold
+                        (vk := values[k]) is not None
+                        and vk >= v
+                        and (ck := confs[k]) is not None
+                        and float(ck) >= low_conf_threshold
                         for k in range(plateau_end + 1, n)
                     )
                     if not later_high_conf:
@@ -328,18 +333,18 @@ def _confirm_monotonic_column(
                 tail_indices = [k for k in range(i, n) if values[k] is not None]
                 if (
                     1 <= len(tail_indices) < min_agree
-                    and all(values[k] is not None and values[k] >= v for k in tail_indices)
+                    and all((vk := values[k]) is not None and vk >= v for k in tail_indices)
                 ):
                     delta = v - high_water
                     tail_confs_ok = (
                         confs is not None
-                        and all(confs[k] is not None and float(confs[k]) >= 0.75 for k in tail_indices)
+                        and all((ck := confs[k]) is not None and float(ck) >= 0.75 for k in tail_indices)
                     )
                     if len(tail_indices) >= 2:
                         c0 = clocks[tail_indices[0]]
                         c1 = clocks[tail_indices[-1]]
                         tail_span = (float(c1) - float(c0)) if (c0 is not None and c1 is not None) else 0.0
-                        max_tail_step = {"kills": 5, "turrets": 2, "turtles": 1, "lords": 1}.get(col_kind, 2)
+                        max_tail_step = {"kills": 5, "turrets": 2, "turtles": 1, "lords": 1}.get(col_kind or "", 2)
                         if (
                             tail_span >= 3.0
                             and delta <= max_tail_step
@@ -353,7 +358,7 @@ def _confirm_monotonic_column(
                             if (ci is not None and high_water_clock is not None)
                             else 0.0
                         )
-                        max_single_step = {"kills": 3, "turrets": 1, "turtles": 1, "lords": 1}.get(col_kind, 1)
+                        max_single_step = {"kills": 3, "turrets": 1, "turtles": 1, "lords": 1}.get(col_kind or "", 1)
                         if dt_hw >= 3.0 and delta <= max_single_step:
                             tail_confirmed = True
             if tail_confirmed:
@@ -458,7 +463,7 @@ def smooth_hud_series(
 
         for k, orig_idx in enumerate(valid_indices):
             f = valid_frames[k]
-            updates = {}
+            updates: Dict[str, Any] = {}
             for b_col, r_col, c_col in (*_MONOTONIC_FIELDS, ("blue_gold", "red_gold", "gold_confidence")):
                 bv = smoothed_cols[b_col][k]
                 rv = smoothed_cols[r_col][k]

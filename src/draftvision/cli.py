@@ -21,7 +21,6 @@ from draftvision.hud_slots import (
     HudSlotMap,
     load_draft_players_from_db,
     merge_hud_slot_mapping,
-    resolve_hud_slot_mapping,
 )
 from draftvision.qa import render_qa_video
 from draftvision.detectors.items import (
@@ -351,7 +350,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "ocr-postgame":
         profile = load_profile(args.profile)
-        resolver = HeroResolver.from_catalog(args.catalog) if Path(args.catalog).exists() else None
+        pg_resolver = HeroResolver.from_catalog(args.catalog) if Path(args.catalog).exists() else None
         img = cv2.imread(args.image, cv2.IMREAD_COLOR)
         if img is None:
             raise RuntimeError(f"Could not read image {args.image}")
@@ -375,13 +374,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     last_hud["blue_gold"],
                     last_hud["red_gold"],
                 )
-        result = parse_postgame_frame(
+        pg_result = parse_postgame_frame(
             img,
             profile,
-            resolver=resolver,
+            resolver=pg_resolver,
             portrait_matcher=(
-                PortraitTemplateMatcher(args.heroes_dir, resolver)
-                if (resolver is not None and getattr(args, "heroes_dir", None) and Path(args.heroes_dir).exists())
+                PortraitTemplateMatcher(args.heroes_dir, pg_resolver)
+                if (pg_resolver is not None and getattr(args, "heroes_dir", None) and Path(args.heroes_dir).exists())
                 else None
             ),
             hud_blue_kills=hb_k,
@@ -401,9 +400,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 source_url=None if existing_match else args.image,
                 profile_name=profile.name,
             )
-            save_postgame_to_db(conn, args.match_id, result)
+            save_postgame_to_db(conn, args.match_id, pg_result)
             conn.close()
-        print(json.dumps(result.as_dict(), indent=2))
+        print(json.dumps(pg_result.as_dict(), indent=2))
         return 0
 
     if args.command == "detect-profile":
@@ -491,11 +490,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "analyze-spells":
         profile = load_profile(args.profile)
         rapid = RapidOCREngine()
-        matcher = SpellTemplateMatcher(args.spells_dir) if Path(args.spells_dir).exists() else None
+        spell_matcher = SpellTemplateMatcher(args.spells_dir) if Path(args.spells_dir).exists() else None
         slot_map = HudSlotMap({})
-        tracker = MatchSpellTracker(
+        spell_tracker = MatchSpellTracker(
             profile,
-            matcher=matcher,
+            matcher=spell_matcher,
             read_line_fn=rapid.read_line,
             pyt_mode=args.pyt_mode,
             slot_map=slot_map,
@@ -506,7 +505,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             text, conf = rapid.read_line(crop)
             return (parse_game_clock(text), conf)
 
-        all_events = []
+        spell_events = []
         frame_count = 0
         gameplay_frames = 0
         last_game_index = 0
@@ -528,7 +527,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             dec = fsm.step(obs)
             if dec.game_index != last_game_index:
-                tracker.reset_game(game_index=dec.game_index)
+                spell_tracker.reset_game(game_index=dec.game_index)
                 last_game_index = dec.game_index
             if dec.scene in ("IN_GAME", "SCOREBOARD") and dec.game_clock_s is not None:
                 gameplay_frames += 1
@@ -539,14 +538,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ):
                     last_slot_map_try_s = frame.vod_time_s
                     slot_map = merge_hud_slot_mapping(slot_map, frame.image_bgr, profile, draft_players)
-                    tracker.apply_slot_map(slot_map)
-            _, evs = tracker.process_frame(
+                    spell_tracker.apply_slot_map(slot_map)
+            _, evs = spell_tracker.process_frame(
                 frame.image_bgr,
                 scene=dec.scene,
                 vod_time_s=frame.vod_time_s,
                 game_clock_s=dec.game_clock_s,
             )
-            all_events.extend(evs)
+            spell_events.extend(evs)
 
         if args.db and args.match_id and gameplay_frames > 0:
             conn = open_db(args.db)
@@ -554,12 +553,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             if slot_map.resolved_count() > 0:
                 slot_map.save_to_db(conn, args.match_id)
             span_hi = args.start + args.duration if args.duration is not None else float("inf")
-            save_spell_events_to_db(conn, args.match_id, all_events, vod_span=(args.start, span_hi))
+            save_spell_events_to_db(conn, args.match_id, spell_events, vod_span=(args.start, span_hi))
             conn.close()
 
         detected_spells = {
             f"{side}_{slot}": t.spell_name
-            for (side, slot), t in sorted(tracker.players.items())
+            for (side, slot), t in sorted(spell_tracker.players.items())
         }
         print(
             json.dumps(
@@ -568,8 +567,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "frames": frame_count,
                     "gameplay_frames": gameplay_frames,
                     "detected_spells": detected_spells,
-                    "unresolved_cooldowns": tracker.count_unresolved_cooldowns(),
-                    "events": [e.as_dict() for e in all_events],
+                    "unresolved_cooldowns": spell_tracker.count_unresolved_cooldowns(),
+                    "events": [e.as_dict() for e in spell_events],
                     "error": None if gameplay_frames > 0 else "No valid gameplay frames detected (check layout profile)",
                 },
                 indent=2,
@@ -580,9 +579,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "analyze-items":
         profile = load_profile(args.profile)
         catalog = ItemCatalogIndex.from_catalog_json(args.catalog)
-        matcher = ItemTemplateMatcher(args.items_dir, catalog, size=32)
+        item_matcher = ItemTemplateMatcher(args.items_dir, catalog, size=32)
         slot_map = HudSlotMap({})
-        detector = MatchItemToastDetector(profile, matcher, slot_map=slot_map)
+        detector = MatchItemToastDetector(profile, item_matcher, slot_map=slot_map)
         rapid = RapidOCREngine()
         fsm = SceneStateMachine()
 
@@ -590,7 +589,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             text, conf = rapid.read_line(crop)
             return (parse_game_clock(text), conf)
 
-        all_events = []
+        item_events = []
         frame_count = 0
         valid_frames = 0
         draft_players = []
@@ -621,7 +620,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     last_slot_map_try_s = frame.vod_time_s
                     slot_map = merge_hud_slot_mapping(slot_map, frame.image_bgr, profile, draft_players)
                     detector.apply_slot_map(slot_map)
-            all_events.extend(
+            item_events.extend(
                 detector.scan_frame(
                     frame.image_bgr,
                     scene=dec.scene,
@@ -637,7 +636,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if slot_map.resolved_count() > 0:
                 slot_map.save_to_db(conn, args.match_id)
             span_hi = args.start + args.duration if args.duration is not None else float("inf")
-            save_item_purchases_to_db(conn, args.match_id, all_events, vod_span=(args.start, span_hi))
+            save_item_purchases_to_db(conn, args.match_id, item_events, vod_span=(args.start, span_hi))
             conn.close()
 
         print(
@@ -647,7 +646,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "frames": frame_count,
                     "valid_frames": valid_frames,
                     "unresolved_toasts": detector.unresolved_toast_count,
-                    "events": [e.as_dict() for e in all_events],
+                    "events": [e.as_dict() for e in item_events],
                     "error": None if valid_frames > 0 else "No valid gameplay frames detected (check layout profile)",
                 },
                 indent=2,
@@ -657,9 +656,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "analyze-minimap":
         profile = load_profile(args.profile)
-        blue_h = [h.strip() for h in args.blue_heroes.split(",") if h.strip()]
-        red_h = [h.strip() for h in args.red_heroes.split(",") if h.strip()]
-        tracker = MinimapHeroTracker(profile, args.heroes_dir, blue_heroes=blue_h, red_heroes=red_h)
+        mm_blue_h = [h.strip() for h in args.blue_heroes.split(",") if h.strip()]
+        mm_red_h = [h.strip() for h in args.red_heroes.split(",") if h.strip()]
+        mm_tracker = MinimapHeroTracker(profile, args.heroes_dir, blue_heroes=mm_blue_h, red_heroes=mm_red_h)
         rapid = RapidOCREngine()
         fsm = SceneStateMachine()
 
@@ -667,8 +666,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             text, conf = rapid.read_line(crop)
             return (parse_game_clock(text), conf)
 
-        all_tracks = []
-        all_turret_events = []
+        mm_tracks = []
+        mm_turret_events = []
         frame_count = 0
         valid_frames = 0
         draft_players = []
@@ -699,7 +698,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ):
                     last_slot_map_try_s = frame.vod_time_s
                     slot_map = merge_hud_slot_mapping(slot_map, frame.image_bgr, profile, draft_players)
-            pts, tevs = tracker.process_frame(
+            mm_pts, mm_tevs = mm_tracker.process_frame(
                 frame.image_bgr,
                 scene=dec.scene,
                 is_valid=dec.is_valid,
@@ -707,8 +706,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 game_clock_s=dec.game_clock_s,
                 slot_map=slot_map,
             )
-            all_tracks.extend(pts)
-            all_turret_events.extend(tevs)
+            mm_tracks.extend(mm_pts)
+            mm_turret_events.extend(mm_tevs)
 
         objective_events: List[VodEvent] = []
         if args.db and args.match_id and valid_frames > 0:
@@ -716,8 +715,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             ensure_match_row(conn, args.match_id, source_url=args.vod, profile_name=profile.name)
             if slot_map.resolved_count() > 0:
                 slot_map.save_to_db(conn, args.match_id)
-            save_minimap_tracks_to_db(conn, args.match_id, all_tracks)
-            save_events_to_db(conn, args.match_id, all_turret_events)
+            save_minimap_tracks_to_db(conn, args.match_id, mm_tracks)
+            save_events_to_db(conn, args.match_id, mm_turret_events)
             for row in conn.execute(
                 "SELECT event_type, game_clock_s, side, confidence, dedup_key FROM vod_events "
                 "WHERE match_id = ? AND event_type IN ('TURTLE_TAKEN', 'LORD_TAKEN')",
@@ -736,9 +735,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             conn.close()
 
         analytics = compute_spatial_analytics(
-            all_tracks,
+            mm_tracks,
             objective_events=objective_events,
-            pit_observations=tracker.objective_pit_history(),
+            pit_observations=mm_tracker.objective_pit_history(),
         )
         print(
             json.dumps(
@@ -746,12 +745,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "profile": profile.name,
                     "frames": frame_count,
                     "valid_frames": valid_frames,
-                    "tracks": len(all_tracks),
-                    "visible_tracks": sum(1 for t in all_tracks if t.visibility == "visible"),
-                    "heroes_unseen": tracker.unseen_heroes(),
-                    "blue_turrets_standing": tracker.turrets.standing_count("blue"),
-                    "red_turrets_standing": tracker.turrets.standing_count("red"),
-                    "turret_events": [e.as_dict() for e in all_turret_events],
+                    "tracks": len(mm_tracks),
+                    "visible_tracks": sum(1 for t in mm_tracks if t.visibility == "visible"),
+                    "heroes_unseen": mm_tracker.unseen_heroes(),
+                    "blue_turrets_standing": mm_tracker.turrets.standing_count("blue"),
+                    "red_turrets_standing": mm_tracker.turrets.standing_count("red"),
+                    "turret_events": [e.as_dict() for e in mm_turret_events],
                     "analytics": analytics,
                     "error": None if valid_frames > 0 else "No valid gameplay frames detected (check layout profile)",
                 },
@@ -761,9 +760,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if valid_frames > 0 else 1
 
     if args.command == "analyze-match":
-        blue_h = [h.strip() for h in args.blue_heroes.split(",") if h.strip()] or None
-        red_h = [h.strip() for h in args.red_heroes.split(",") if h.strip()] or None
-        summary = analyze_match(
+        match_blue_h = [h.strip() for h in args.blue_heroes.split(",") if h.strip()] or None
+        match_red_h = [h.strip() for h in args.red_heroes.split(",") if h.strip()] or None
+        match_summary = analyze_match(
             args.vod,
             profile_path=args.profile,
             profiles_dir=args.profiles_dir,
@@ -776,8 +775,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             heroes_dir=args.heroes_dir,
             spells_dir=args.spells_dir,
             items_dir=args.items_dir,
-            blue_heroes=blue_h,
-            red_heroes=red_h,
+            blue_heroes=match_blue_h,
+            red_heroes=match_red_h,
             pyt_mode=args.pyt_mode,
             qa_out=args.qa_out,
             qa_duration_s=args.qa_duration,
@@ -785,27 +784,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             tournament_hint=args.tournament,
             title=args.title,
         )
-        print(json.dumps(summary.as_dict(), indent=2))
-        return 0 if summary.error is None else 1
+        print(json.dumps(match_summary.as_dict(), indent=2))
+        return 0 if match_summary.error is None else 1
 
     if args.command == "qa-render":
         profile = load_profile(args.profile)
-        conn = open_db(args.db) if args.db else None
+        qa_conn = open_db(args.db) if args.db else None
         try:
-            summary = render_qa_video(
+            qa_summary = render_qa_video(
                 args.vod,
                 profile,
                 args.out,
-                conn=conn,
+                conn=qa_conn,
                 match_id=args.match_id,
                 fps=args.fps,
                 start_s=args.start,
                 duration_s=args.duration,
             )
         finally:
-            if conn is not None:
-                conn.close()
-        print(json.dumps(summary, indent=2))
+            if qa_conn is not None:
+                qa_conn.close()
+        print(json.dumps(qa_summary, indent=2))
         return 0
 
     if args.command == "eval":
@@ -825,7 +824,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "export-draftpicks":
         src_conn = open_db(args.src_db)
         try:
-            summary = export_to_draftpicks_db(
+            export_summary = export_to_draftpicks_db(
                 src_conn,
                 args.dst_db,
                 args.match_id,
@@ -833,23 +832,23 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         finally:
             src_conn.close()
-        print(json.dumps(summary.as_dict(), indent=2))
-        return 1 if summary.refusal else 0
+        print(json.dumps(export_summary.as_dict(), indent=2))
+        return 1 if export_summary.refusal else 0
 
     if args.command == "accuracy":
-        summary = evaluate_accuracy_dir(
+        acc_summary = evaluate_accuracy_dir(
             args.labels,
             args.db,
             window_tolerance_s=args.tolerance,
         )
         if args.as_json:
-            print(json.dumps(summary.as_dict(), indent=2))
+            print(json.dumps(acc_summary.as_dict(), indent=2))
         else:
-            print(format_accuracy_table(summary, verbose=args.verbose))
-        return 1 if summary.missing_dbs else 0
+            print(format_accuracy_table(acc_summary, verbose=args.verbose))
+        return 1 if acc_summary.missing_dbs else 0
 
     if args.command == "batch":
-        summary = run_batch(
+        batch_summary = run_batch(
             args.list_file,
             args.out,
             fps=args.fps,
@@ -865,10 +864,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             yt_dlp_bin=args.yt_dlp,
             on_progress=lambda msg: print(msg, file=sys.stderr, flush=True),
         )
-        print(json.dumps(summary.as_dict(), indent=2))
-        if summary.stopped_low_disk:
+        print(json.dumps(batch_summary.as_dict(), indent=2))
+        if batch_summary.stopped_low_disk:
             return 2
-        return 0 if (summary.failed == 0 and summary.incomplete == 0 and summary.pending == 0) else 1
+        return 0 if (batch_summary.failed == 0 and batch_summary.incomplete == 0 and batch_summary.pending == 0) else 1
 
     return 2
 

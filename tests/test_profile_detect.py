@@ -289,7 +289,6 @@ def _run_synthetic_auto_pipeline(
     from draftvision.pipeline import analyze_match
     from draftvision.scene import SceneObservation
 
-    registry = load_profile_registry(REPO_ROOT / "profiles")
     stream_counts: list[int] = []
 
     def fake_stream(vod, fps=1.0, start_s=0.0, duration_s=None):

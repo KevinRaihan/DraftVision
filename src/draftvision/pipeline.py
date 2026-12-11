@@ -10,9 +10,9 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-logger = logging.getLogger(__name__)
+import numpy as np
 
 from draftvision.bridge import find_draftpicks_game_key
 from draftvision.detectors.items import (
@@ -42,7 +42,6 @@ from draftvision.events import (
 )
 from draftvision.hud_slots import (
     DraftPlayerRef,
-    HudSlotBinding,
     HudSlotMap,
     draft_players_from_result,
     load_draft_players_from_db,
@@ -87,6 +86,8 @@ from draftvision.qa import render_qa_video
 from draftvision.scene import SceneStateMachine, detect_minimap_present, observe_frame
 from draftvision.schema import open_db
 from draftvision.video import stream_frames
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -226,20 +227,23 @@ def reconcile_turret_events_in_db(
         ).fetchall()
 
         # Deduplicate minimap events by turret_id (keep earliest observed clock per turret).
-        by_tid: Dict[str, VodEvent] = {}
+        by_tid: Dict[str, Tuple[float, VodEvent]] = {}
         for mev in side_mm:
             if mev.game_clock_s is None:
                 continue
+            mev_clk = float(mev.game_clock_s)
             tid = str((mev.payload or {}).get("turret_id") or mev.dedup_key)
             prev_m = by_tid.get(tid)
-            if prev_m is None or float(mev.game_clock_s) < float(prev_m.game_clock_s):
-                by_tid[tid] = mev
-        unique_mm = sorted(by_tid.values(), key=lambda e: (float(e.game_clock_s), float(e.vod_time_s)))
+            if prev_m is None or mev_clk < prev_m[0]:
+                by_tid[tid] = (mev_clk, mev)
+        unique_mm: List[Tuple[float, VodEvent]] = sorted(
+            by_tid.values(), key=lambda pair: (pair[0], float(pair[1].vod_time_s))
+        )
 
         # Cluster HUD turret rows occurring close together (<= 10 s apart) so order-preserving matching
         # can verify whether lane order is uniquely determined, leaving lane NULL when ambiguous (T-0151).
         timed_hud = [r for r in hud_rows if r[1] is not None]
-        clusters: List[List] = []
+        clusters: List[List[Any]] = []
         for row in timed_hud:
             if not clusters or (float(row[1]) - float(clusters[-1][-1][1])) > 10.0:
                 clusters.append([row])
@@ -251,10 +255,10 @@ def reconcile_turret_events_in_db(
             t_lo = float(cluster[0][1])
             t_hi = float(cluster[-1][1])
             cands = [
-                mev
-                for mev in unique_mm
+                (m_clk, mev)
+                for m_clk, mev in unique_mm
                 if str((mev.payload or {}).get("turret_id") or mev.dedup_key) not in used_tids
-                and (t_lo - 5.0) <= float(mev.game_clock_s) <= (t_hi + 10.0)
+                and (t_lo - 5.0) <= m_clk <= (t_hi + 10.0)
             ]
             if not cands:
                 # No minimap turret events in this part's window for this cluster: preserve prior enrichment.
@@ -263,41 +267,43 @@ def reconcile_turret_events_in_db(
             assigned_pairs: List[Tuple[int, str, Optional[VodEvent]]] = []
             if len(cluster) == 1:
                 h_id, h_clk, h_pay = cluster[0]
-                ranked = sorted(cands, key=lambda m: abs(float(m.game_clock_s) - float(h_clk)))
+                ranked = sorted(cands, key=lambda pair: abs(pair[0] - float(h_clk)))
                 if len(ranked) == 1 or (
-                    abs(float(ranked[1].game_clock_s) - float(h_clk))
-                    - abs(float(ranked[0].game_clock_s) - float(h_clk))
-                    >= 1.5
+                    abs(ranked[1][0] - float(h_clk)) - abs(ranked[0][0] - float(h_clk)) >= 1.5
                 ):
-                    assigned_pairs.append((h_id, h_pay, ranked[0]))
+                    assigned_pairs.append((h_id, h_pay, ranked[0][1]))
                 else:
                     assigned_pairs.append((h_id, h_pay, None))
             else:
                 # k >= 2 turrets fell close together: only bind lanes when all k distinct turrets are observed
                 # with strictly increasing timestamps matching chronological order; otherwise leave lane NULL!
-                cands_sorted = sorted(cands, key=lambda m: (float(m.game_clock_s), float(m.vod_time_s)))
+                cands_sorted = sorted(cands, key=lambda pair: (pair[0], float(pair[1].vod_time_s)))
                 strictly_ordered = len(cands_sorted) == len(cluster) and all(
-                    float(cands_sorted[j].game_clock_s) < float(cands_sorted[j + 1].game_clock_s)
+                    cands_sorted[j][0] < cands_sorted[j + 1][0]
                     for j in range(len(cands_sorted) - 1)
                 )
                 within_each = strictly_ordered and all(
-                    -5.0 <= (float(cands_sorted[j].game_clock_s) - float(cluster[j][1])) <= 10.0
+                    -5.0 <= (cands_sorted[j][0] - float(cluster[j][1])) <= 10.0
                     for j in range(len(cluster))
                 )
                 if within_each:
                     for j, (h_id, _, h_pay) in enumerate(cluster):
-                        assigned_pairs.append((h_id, h_pay, cands_sorted[j]))
+                        assigned_pairs.append((h_id, h_pay, cands_sorted[j][1]))
                 else:
                     for h_id, _, h_pay in cluster:
                         assigned_pairs.append((h_id, h_pay, None))
 
-            for h_id, h_pay, mev in assigned_pairs:
+            for h_id, h_pay, assigned_mev in assigned_pairs:
                 merged_pay = json.loads(h_pay) if h_pay else {}
-                if mev is not None and mev.payload:
-                    tid = str(mev.payload.get("turret_id") or mev.dedup_key)
+                if assigned_mev is not None and assigned_mev.payload:
+                    tid = str(assigned_mev.payload.get("turret_id") or assigned_mev.dedup_key)
                     used_tids.add(tid)
                     merged_pay.update(
-                        {k: v for k, v in mev.payload.items() if k in ("turret_id", "owner_side", "lane", "tier")}
+                        {
+                            k: v
+                            for k, v in assigned_mev.payload.items()
+                            if k in ("turret_id", "owner_side", "lane", "tier")
+                        }
                     )
                 else:
                     for k in ("turret_id", "owner_side", "lane", "tier"):
@@ -392,10 +398,10 @@ class _TrackedVisionEngine:
         return res
 
 
-def _extract_vision_check_crops(frame_bgr, profile: LayoutProfile, surface: str) -> List[object]:
+def _extract_vision_check_crops(frame_bgr: np.ndarray, profile: LayoutProfile, surface: str) -> List[np.ndarray]:
     """Return the crops Vision was asked to read on `surface` so another reader can cross-check empties."""
     h, w = frame_bgr.shape[:2]
-    crops: List[object] = []
+    crops: List[np.ndarray] = []
     if surface == "draft" and "draft" in profile.groups:
         is_bottom_dock = profile.draft_layout == "bottom_dock"
         is_vertical_hero = profile.draft_card_style == "vertical_hero"
@@ -463,7 +469,9 @@ def _extract_vision_check_crops(frame_bgr, profile: LayoutProfile, surface: str)
     return crops
 
 
-def _count_other_reader_text_hits(crops: Sequence[object], rapid: RapidOCREngine, *, single_table: bool = False) -> int:
+def _count_other_reader_text_hits(
+    crops: Sequence[Optional[np.ndarray]], rapid: RapidOCREngine, *, single_table: bool = False
+) -> int:
     """Count readable alphanumeric text hits found by RapidOCR on crops where Vision returned nothing."""
     hits = 0
     for crop in crops:
@@ -752,7 +760,7 @@ def analyze_match(
     all_turret_events: List[VodEvent] = []
     core_events: List[VodEvent] = []
     draft_results: List[Tuple[float, DraftResult]] = []
-    tail_draft_frames: List[Tuple[int, object]] = []
+    tail_draft_frames: List[Tuple[int, np.ndarray]] = []
     tail_draft_max_frames = 5
     lineup_result: Optional[Tuple[float, DraftResult]] = None
     postgame_result: Optional[PostGameResult] = None
@@ -1536,7 +1544,7 @@ def analyze_match(
                 _tried_profiles=sorted(next_tried),
             )
 
-    if layout_error is not None:
+    if layout_error is not None or profile is None:
         return MatchAnalysisSummary(
             match_id=match_id,
             profile=profile.name if profile else None,
@@ -1557,7 +1565,7 @@ def analyze_match(
             vision_empty_reads=vision_empty_reads,
             vision_retries=vision_retries,
             incomplete=False,
-            error=layout_error,
+            error=layout_error or "No layout profile resolved",
         )
 
     smoothed = smooth_hud_series(raw_hud_frames)

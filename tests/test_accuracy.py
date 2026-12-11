@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from draftvision.accuracy import evaluate_accuracy_dir, format_accuracy_table
+from draftvision.accuracy import evaluate_accuracy_dir
 from draftvision.schema import open_db
 
 
