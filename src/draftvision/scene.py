@@ -585,38 +585,47 @@ def detect_draft_banner_heuristic(frame_bgr: np.ndarray, profile: LayoutProfile)
         return False
     left_footer = left[int(left.shape[0] * 0.80):, :]
     right_footer = right[int(right.shape[0] * 0.80):, :]
-    dark_footer = (
-        float((cv2.cvtColor(left_footer, cv2.COLOR_BGR2GRAY) < 85).mean()) > 0.65
-        and float((cv2.cvtColor(right_footer, cv2.COLOR_BGR2GRAY) < 85).mean()) > 0.65
-    )
+    lf_dark = float((cv2.cvtColor(left_footer, cv2.COLOR_BGR2GRAY) < 85).mean())
+    rf_dark = float((cv2.cvtColor(right_footer, cv2.COLOR_BGR2GRAY) < 85).mean())
+    dark_footer = (lf_dark > 0.65 and rf_dark > 0.65) or (min(lf_dark, rf_dark) > 0.58 and max(lf_dark, rf_dark) > 0.80)
     if not dark_footer:
         return False
 
-    if (
-        _vertical_five_card_edge_score(left) > 1.15
-        and _vertical_five_card_edge_score(right) > 1.15
-    ):
+    le = _vertical_five_card_edge_score(left)
+    re = _vertical_five_card_edge_score(right)
+    if le > 1.15 and re > 1.15:
         return True
 
-    # Bottom-dock vertical-hero draft layouts (e.g. MPL ID S16 GF): dark IGN footer +
-    # desaturated grayscale ban portraits above both pick rows + bright center draft panel.
-    if profile.draft_card_style == "vertical_hero":
-        draft_group = profile.groups.get("draft") or {}
-        if "blue_bans" in draft_group and "red_bans" in draft_group and rp[0] > bp[2]:
-            bb = draft_group["blue_bans"].to_pixels(w, h)
-            rb = draft_group["red_bans"].to_pixels(w, h)
-            ban_b = frame_bgr[bb[1]:bb[3], bb[0]:bb[2]]
-            ban_r = frame_bgr[rb[1]:rb[3], rb[0]:rb[2]]
-            mid = frame_bgr[bp[1] : int(bp[1] + (bp[3] - bp[1]) * 0.65), bp[2]:rp[0]]
-            if ban_b.size > 0 and ban_r.size > 0 and mid.size > 0:
-                hsv_bb = cv2.cvtColor(ban_b, cv2.COLOR_BGR2HSV)
-                hsv_rb = cv2.cvtColor(ban_r, cv2.COLOR_BGR2HSV)
-                ban_low_sat = (
-                    float((hsv_bb[:, :, 1] < 45).mean()) + float((hsv_rb[:, :, 1] < 45).mean())
-                ) * 0.5
-                mid_mean = float(cv2.cvtColor(mid, cv2.COLOR_BGR2GRAY).mean())
-                if ban_low_sat >= 0.78 and mid_mean >= 135.0:
-                    return True
+    draft_group = profile.groups.get("draft") or {}
+    if "blue_bans" in draft_group and "red_bans" in draft_group:
+        bb = draft_group["blue_bans"].to_pixels(w, h)
+        rb = draft_group["red_bans"].to_pixels(w, h)
+        ban_b = frame_bgr[bb[1]:bb[3], bb[0]:bb[2]]
+        ban_r = frame_bgr[rb[1]:rb[3], rb[0]:rb[2]]
+        if ban_b.size > 0 and ban_r.size > 0:
+            hsv_bb = cv2.cvtColor(ban_b, cv2.COLOR_BGR2HSV)
+            hsv_rb = cv2.cvtColor(ban_r, cv2.COLOR_BGR2HSV)
+            ban_low_sat = (
+                float((hsv_bb[:, :, 1] < 45).mean()) + float((hsv_rb[:, :, 1] < 45).mean())
+            ) * 0.5
+            # Bottom-dock draft screens with all 5 busy hero splashes locked on one side can dip
+            # below 1.15 edge ratio on that side while the opposite 5-card dock (>=1.30) and
+            # grayscale ban strips (>=0.78) confirm the draft screen is still active (T-0177).
+            if (
+                profile.draft_layout == "bottom_dock"
+                and ban_low_sat >= 0.78
+                and max(le, re) >= 1.30
+                and min(le, re) >= 0.75
+            ):
+                return True
+            # Bottom-dock vertical-hero draft layouts (e.g. MPL ID S16 GF): dark IGN footer +
+            # desaturated grayscale ban portraits above both pick rows + bright center draft panel.
+            if profile.draft_card_style == "vertical_hero" and rp[0] > bp[2]:
+                mid = frame_bgr[bp[1] : int(bp[1] + (bp[3] - bp[1]) * 0.65), bp[2]:rp[0]]
+                if mid.size > 0:
+                    mid_mean = float(cv2.cvtColor(mid, cv2.COLOR_BGR2GRAY).mean())
+                    if ban_low_sat >= 0.78 and mid_mean >= 135.0:
+                        return True
     return False
 
 

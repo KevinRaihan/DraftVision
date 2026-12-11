@@ -72,3 +72,44 @@ def test_scene_state_machine_replay_clock_guard_spike_and_pause():
     fsm.step(SceneObservation(15, 201.0, clock_s=31.0, clock_confidence=0.95, has_minimap=True))
     d_g2 = fsm.step(SceneObservation(16, 202.0, clock_s=32.0, clock_confidence=0.95, has_minimap=True))
     assert d_g2.scene == "IN_GAME" and d_g2.is_valid is True and d_g2.game_index == 1 and d_g2.high_water_clock_s == 32.0
+
+
+def test_t0177_draft_banner_heuristic_handles_busy_one_side_with_grayscale_bans():
+    """T-0177: bottom-dock draft screen with busy hero splashes dipping one side's edge score below 1.15
+    is still detected via the opposite 5-card dock + grayscale ban strips, while colorful non-draft frames fail."""
+    from pathlib import Path
+    import cv2
+    import numpy as np
+    from draftvision.profiles import load_profile
+    from draftvision.scene import detect_draft_banner_heuristic
+
+    prof = load_profile(Path(__file__).resolve().parent.parent / "profiles" / "m6_world.yaml")
+    frame = np.full((1080, 1920, 3), 25, dtype=np.uint8)
+    bp = prof.get("draft", "blue_picks").to_pixels(1920, 1080)
+    rp = prof.get("draft", "red_picks").to_pixels(1920, 1080)
+
+    # Blue panel: crisp 5-card vertical dividers (high edge score > 1.5).
+    left = frame[bp[1]:bp[3], bp[0]:bp[2]]
+    left[: int(left.shape[0] * 0.78), :] = (120, 110, 100)
+    for k in range(1, 5):
+        cx = int(round(left.shape[1] * k / 5.0))
+        cv2.line(left, (cx, 0), (cx, int(left.shape[0] * 0.78)), (250, 250, 250), 3)
+
+    # Red panel: busy uniform alternating vertical stripes (edge ratio ~ 1.0 < 1.15, >= 0.75).
+    right = frame[rp[1]:rp[3], rp[0]:rp[2]]
+    top_r = right[: int(right.shape[0] * 0.78), :]
+    for x in range(0, top_r.shape[1], 4):
+        top_r[:, x : x + 2] = (200, 160, 120)
+
+    # Grayscale ban strips -> detected as DRAFT.
+    for bk in ("blue_bans", "red_bans"):
+        x1, y1, x2, y2 = prof.get("draft", bk).to_pixels(1920, 1080)
+        frame[y1:y2, x1:x2] = (140, 140, 140)
+    assert detect_draft_banner_heuristic(frame, prof) is True
+
+    # Opposite case: saturated colorful ban strip region (intermission/lineup) -> NOT detected as DRAFT.
+    for bk in ("blue_bans", "red_bans"):
+        x1, y1, x2, y2 = prof.get("draft", bk).to_pixels(1920, 1080)
+        frame[y1:y2, x1:x2] = (20, 200, 240)
+    assert detect_draft_banner_heuristic(frame, prof) is False
+
