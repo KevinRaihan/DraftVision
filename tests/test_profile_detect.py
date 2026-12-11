@@ -608,6 +608,21 @@ def test_t0177_pre_probed_auto_mode_never_wipes_draft_on_pre_overlay_frames(tmp_
     monkeypatch.setattr("draftvision.pipeline.parse_draft_frame", fake_parse_draft)
     monkeypatch.setattr("draftvision.ocr.hud.HUDReader.read_frame", fake_read_frame)
 
+    import json
+
+    cat = tmp_path / "catalog.json"
+    cat.write_text(json.dumps({"heroes": [{"name": "Fanny"}, {"name": "Hylos"}], "items": []}))
+
+    class _StubVision:
+        total_reads = 0
+        empty_reads = 0
+
+        def read_boxes(self, *_a, **_kw):
+            return []
+
+        def read_crops_parallel(self, crops, **_kw):
+            return {k: [] for k in crops}
+
     db = tmp_path / "po.db"
     summary = analyze_match(
         "synthetic_po.mp4",
@@ -616,12 +631,15 @@ def test_t0177_pre_probed_auto_mode_never_wipes_draft_on_pre_overlay_frames(tmp_
         db_path=db,
         match_id="po_test",
         fps=0.2,
+        catalog_path=cat,
+        heroes_dir=tmp_path / "no_heroes",
         enable_spells=False,
         enable_items=False,
         enable_minimap=False,
         enable_draft=True,
         enable_postgame=False,
         rapid_engine=_FakeRapid(),
+        vision_engine=_StubVision(),
     )
     assert summary.error is None
     assert summary.profile == "mpl_id_s16_gf"

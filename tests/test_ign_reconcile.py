@@ -674,6 +674,16 @@ def test_pipeline_passes_draft_lineup_and_results_to_reconcile_player_igns(tmp_p
 
     monkeypatch.setattr(pipeline, "parse_postgame_frame", _fake_postgame)
 
+    class _StubVision:
+        total_reads = 0
+        empty_reads = 0
+
+        def read_boxes(self, *_a, **_kw):
+            return []
+
+        def read_crops_parallel(self, crops, **_kw):
+            return {k: [] for k in crops}
+
     db = tmp_path / "reconcile_e2e.db"
     summary = pipeline.analyze_match(
         vod="synthetic.mp4",
@@ -689,6 +699,7 @@ def test_pipeline_passes_draft_lineup_and_results_to_reconcile_player_igns(tmp_p
         enable_minimap=False,
         enable_draft=True,
         enable_postgame=True,
+        vision_engine=_StubVision(),
     )
     assert summary.error is None
     conn = open_db(db)

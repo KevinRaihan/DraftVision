@@ -453,6 +453,16 @@ def test_t0169_auto_pre_profile_buffer_keeps_all_draft_frames_without_thinning(t
 
     monkeypatch.setattr(pipeline, "parse_draft_frame", _fake_parse_draft)
 
+    class _StubVision:
+        total_reads = 0
+        empty_reads = 0
+
+        def read_boxes(self, *_a, **_kw):
+            return []
+
+        def read_crops_parallel(self, crops, **_kw):
+            return {k: [] for k in crops}
+
     db = tmp_path / "auto_full_draft.db"
     summary = pipeline.analyze_match(
         vod="synthetic.mp4",
@@ -468,6 +478,7 @@ def test_t0169_auto_pre_profile_buffer_keeps_all_draft_frames_without_thinning(t
         enable_minimap=False,
         enable_draft=True,
         enable_postgame=False,
+        vision_engine=_StubVision(),
     )
     assert summary.error is None
     assert summary.profile == "mpl_id_s16_gf"
@@ -550,6 +561,16 @@ def test_t0177_post_gameplay_false_draft_frames_never_overwrite_pregame_draft(tm
     monkeypatch.setattr(pipeline, "parse_draft_frame", _fake_parse_draft)
     monkeypatch.setattr(pipeline, "_hud_reading_fits_layout", lambda *a, **kw: True)
 
+    class _StubVision:
+        total_reads = 0
+        empty_reads = 0
+
+        def read_boxes(self, *_a, **_kw):
+            return []
+
+        def read_crops_parallel(self, crops, **_kw):
+            return {k: [] for k in crops}
+
     db = tmp_path / "postgame_draft_guard.db"
     summary = pipeline.analyze_match(
         vod="synthetic.mp4",
@@ -564,6 +585,7 @@ def test_t0177_post_gameplay_false_draft_frames_never_overwrite_pregame_draft(tm
         enable_minimap=False,
         enable_draft=True,
         enable_postgame=False,
+        vision_engine=_StubVision(),
     )
     assert summary.error is None
     conn = open_db(db)
@@ -650,6 +672,16 @@ def test_t0177_sparse_draft_end_gap_probe_recovers_last_pick_between_frames(tmp_
 
     monkeypatch.setattr(pipeline, "parse_draft_frame", _fake_parse_draft)
 
+    class _StubVision:
+        total_reads = 0
+        empty_reads = 0
+
+        def read_boxes(self, *_a, **_kw):
+            return []
+
+        def read_crops_parallel(self, crops, **_kw):
+            return {k: [] for k in crops}
+
     db = tmp_path / "gap_probe.db"
     summary = pipeline.analyze_match(
         vod=str(fake_vod),
@@ -664,6 +696,7 @@ def test_t0177_sparse_draft_end_gap_probe_recovers_last_pick_between_frames(tmp_
         enable_minimap=False,
         enable_draft=True,
         enable_postgame=False,
+        vision_engine=_StubVision(),
     )
     assert summary.error is None
     conn = open_db(db)
