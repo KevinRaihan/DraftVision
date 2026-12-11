@@ -1423,6 +1423,10 @@ def aggregate_draft_sequence(
 
         _, best_group = max(by_norm.items(), key=_group_rank)
         winner = max(best_group, key=lambda x: (sum(1 for y in best_group if y[0] == x[0]), x[1]))
+        # When OCR never exceeds low confidence (<= 0.55) AND frames disagree across multiple distinct
+        # spellings (e.g. 'VXQ' vs 'VXO' at 0.3/0.5), leave team name NULL rather than guessing (T-0177).
+        if len(by_norm) >= 2 and max(c for _, c in best_group) <= 0.55:
+            return (None, None)
         return (winner[0], round(winner[1], 4) if winner[1] else None)
 
     best_bt, best_bt_c = _vote_team_name(bt_reads)

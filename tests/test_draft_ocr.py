@@ -762,3 +762,41 @@ def test_t0177_sibling_color_variants_and_vertical_wide_fallback(tmp_path: Path)
     dr = parse_draft_frame(frame, prof, resolver, vision_engine=_WideFallbackVision())
     assert dr.blue_picks[0].hero == "Beta"
 
+
+def test_t0177_vote_team_name_returns_null_on_low_confidence_split():
+    """T-0177: when draft team OCR is low-confidence (<=0.55) and split across spellings, store NULL."""
+    from draftvision.ocr.draft import DraftResult, DraftSlot, aggregate_draft_sequence
+
+    def _dr(bt, bc, rt, rc):
+        return DraftResult(
+            blue_team=bt,
+            red_team=rt,
+            blue_picks=[DraftSlot("blue", i, None, None, None, None, None) for i in range(5)],
+            red_picks=[DraftSlot("red", i, None, None, None, None, None) for i in range(5)],
+            blue_bans=[None] * 5,
+            red_bans=[None] * 5,
+            fp_picks=None,
+            fp_full=None,
+            blue_team_confidence=bc,
+            red_team_confidence=rc,
+        )
+
+    seq = [
+        (10.0, _dr("NOVA", 0.98, "VXQ", 0.30)),
+        (20.0, _dr("NOVA", 0.99, "VXO", 0.50)),
+        (30.0, _dr("NOVA", 0.99, "VXQ", 0.30)),
+        (40.0, _dr("NOVA", 0.98, "VXO", 0.50)),
+    ]
+    agg = aggregate_draft_sequence(seq)
+    assert agg.blue_team == "NOVA"
+    assert agg.red_team is None
+
+    # Opposite case: unanimous low-confidence or confident winner (>0.55) is still kept.
+    seq_confident = [
+        (10.0, _dr("NOVA", 0.98, "VXQ", 0.92)),
+        (20.0, _dr("NOVA", 0.99, "VXO", 0.50)),
+    ]
+    agg2 = aggregate_draft_sequence(seq_confident)
+    assert agg2.red_team == "VXQ"
+
+
