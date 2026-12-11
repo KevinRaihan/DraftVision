@@ -491,3 +491,88 @@ def test_t0177_tail_draft_index_selection_focuses_portrait_matching_on_settled_e
     assert sel[-5:] == [25, 26, 27, 28, 29]
     assert 0 <= sel[0] < 25
 
+
+def test_t0177_post_gameplay_false_draft_frames_never_overwrite_pregame_draft(tmp_path: Path, monkeypatch) -> None:
+    """T-0177: false DRAFT detections after gameplay begins must never overwrite real pre-game draft picks/bans."""
+    import numpy as np
+    from draftvision import pipeline
+    from draftvision.ocr.draft import DraftResult, DraftSlot
+    from draftvision.profiles import load_profile
+    from draftvision.scene import SceneObservation
+    from draftvision.video import Frame
+
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    cat = tmp_path / "catalog.json"
+    cat.write_text(json.dumps({"heroes": [{"name": "Alpha"}, {"name": "Beta"}, {"name": "Gamma"}], "items": []}))
+
+    # t=0..10: real DRAFT; t=20..40: live IN_GAME (>=3 valid frames); t=60..70: false post-game DRAFT.
+    frames = []
+    for i, t in enumerate((0.0, 5.0, 10.0, 20.0, 25.0, 30.0, 35.0, 40.0, 60.0, 65.0, 70.0)):
+        img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        img[0, 0, 0] = int(t)
+        frames.append(Frame(index=i, vod_time_s=t, image_bgr=img))
+
+    monkeypatch.setattr(pipeline, "stream_frames", lambda *a, **kw: iter(frames))
+    monkeypatch.setattr(
+        pipeline,
+        "observe_frame",
+        lambda img, *a, frame_idx, vod_time_s, **kw: SceneObservation(
+            frame_idx=frame_idx,
+            vod_time_s=vod_time_s,
+            clock_s=(vod_time_s - 10.0) if 20.0 <= vod_time_s <= 40.0 else None,
+            clock_confidence=0.95 if 20.0 <= vod_time_s <= 40.0 else 0.0,
+            has_minimap=20.0 <= vod_time_s <= 40.0,
+            has_draft_ui=(vod_time_s <= 10.0 or vod_time_s >= 60.0),
+        ),
+    )
+
+    def _fake_parse_draft(img, *_a, **_kw) -> DraftResult:
+        t = int(img[0, 0, 0])
+        hero = "Alpha" if t <= 10 else "Gamma"
+        ban = "Beta" if t <= 10 else "Gamma"
+        b_picks = [DraftSlot("blue", 0, "ZARO", hero, 0.99, 0.95, "exact")] + [
+            DraftSlot("blue", i, None, None, None, None, None) for i in range(1, 5)
+        ]
+        r_picks = [DraftSlot("red", i, None, None, None, None, None) for i in range(5)]
+        return DraftResult(
+            blue_team="SOL",
+            red_team="LUN",
+            blue_picks=b_picks,
+            red_picks=r_picks,
+            blue_bans=[ban, None, None, None, None],
+            red_bans=[None] * 5,
+            fp_picks=None,
+            fp_full=None,
+            blue_ban_confidences=[0.95, None, None, None, None],
+            red_ban_confidences=[None] * 5,
+            blue_team_confidence=0.99,
+            red_team_confidence=0.99,
+        )
+
+    monkeypatch.setattr(pipeline, "parse_draft_frame", _fake_parse_draft)
+    monkeypatch.setattr(pipeline, "_hud_reading_fits_layout", lambda *a, **kw: True)
+
+    db = tmp_path / "postgame_draft_guard.db"
+    summary = pipeline.analyze_match(
+        vod="synthetic.mp4",
+        profile_path=str(REPO_ROOT / "profiles" / "m6_world.yaml"),
+        db_path=db,
+        match_id="m177_pg_draft",
+        fps=0.25,
+        catalog_path=cat,
+        heroes_dir=tmp_path / "no_heroes",
+        enable_spells=False,
+        enable_items=False,
+        enable_minimap=False,
+        enable_draft=True,
+        enable_postgame=False,
+    )
+    assert summary.error is None
+    conn = open_db(db)
+    picks = [r[0] for r in conn.execute("SELECT actor_hero FROM vod_events WHERE event_type='DRAFT_PICK'")]
+    bans = [r[0] for r in conn.execute("SELECT actor_hero FROM vod_events WHERE event_type='DRAFT_BAN'")]
+    conn.close()
+    assert picks == ["Alpha"]
+    assert bans == ["Beta"]
+
+

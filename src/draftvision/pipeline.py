@@ -1019,9 +1019,11 @@ def analyze_match(
         if is_live_minimap:
             minimap_live_frames += 1
 
-        if dec.scene == "DRAFT" and enable_draft and resolver is not None:
+        if dec.scene == "DRAFT" and enable_draft and resolver is not None and valid_gameplay_frames < 3:
             # Run fast OCR-only draft parsing live at >= 4.5s intervals and keep the last 5 lossless
             # frames in RAM so heavy portrait/ban template matching only runs on the settled end of draft (T-0177).
+            # Gate on `valid_gameplay_frames < 3` so post-gameplay/pause false DRAFT detections never
+            # overwrite the real pre-game draft.
             if (v_time_s - last_draft_vod_s) >= 4.5:
                 last_draft_vod_s = v_time_s
                 d_res = _run_vision_checked(
@@ -1041,9 +1043,11 @@ def analyze_match(
                 res_idx = len(draft_results)
                 draft_results.append((v_time_s, d_res))
                 if portrait_matcher is not None:
-                    if len(tail_draft_frames) >= tail_draft_max_frames:
-                        tail_draft_frames.pop(0)
-                    tail_draft_frames.append((res_idx, img_bgr.copy()))
+                    n_igns = sum(1 for s in (*d_res.blue_picks, *d_res.red_picks) if s.ign)
+                    if not tail_draft_frames or n_igns >= 3 or d_res.blue_team or d_res.red_team:
+                        if len(tail_draft_frames) >= tail_draft_max_frames:
+                            tail_draft_frames.pop(0)
+                        tail_draft_frames.append((res_idx, img_bgr.copy()))
                 agg_cur = aggregate_draft_sequence(draft_results, resolver=resolver)
                 draft_players = draft_players_from_result(agg_cur, heroes_are_final=False)
         elif tail_draft_frames and dec.scene in ("LOADING", "IN_GAME", "SCOREBOARD", "POST_GAME"):
