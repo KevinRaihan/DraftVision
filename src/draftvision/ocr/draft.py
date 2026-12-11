@@ -1272,6 +1272,15 @@ def aggregate_draft_sequence(
         if cnt >= 2:
             side_confirmed_heroes[sd].add(h_name)
 
+    # Identify the latest settled draft frame (>= 6 picked heroes) so a genuine final-pick hero
+    # appearing on only 1 sparse frame at the end of a completed draft is kept on an empty slot (T-0177).
+    settled_ts = [
+        ts_f
+        for ts_f, dr_f in ordered
+        if sum(1 for s in (*dr_f.blue_picks, *dr_f.red_picks) if s.hero is not None) >= 6
+    ]
+    last_settled_ts = max(settled_ts) if settled_ts else None
+
     for ts, dr in ordered:
         if dr.blue_team is not None and dr.blue_team.strip():
             bt_reads.append((dr.blue_team.strip(), float(dr.blue_team_confidence or 0.0)))
@@ -1288,11 +1297,18 @@ def aggregate_draft_sequence(
                 cur_h, cur_hc, cur_mk, cur_ts = hero_best.get(key, (None, None, None, -1.0))
                 new_hc = slot.hero_confidence or 0.0
                 sk = (slot.side, slot.slot, slot.hero)
+                is_settled_final_empty = (
+                    cur_h is None
+                    and last_settled_ts is not None
+                    and ts == last_settled_ts
+                    and new_hc >= 0.82
+                )
                 is_single_weak_portrait = (
                     slot.hero_match_kind == "portrait_ncc"
                     and slot_hero_count.get(sk, 0) < 2
                     and not slot_hero_has_text.get(sk, False)
                     and new_hc < 0.86
+                    and not is_settled_final_empty
                     and slot.hero not in side_confirmed_heroes[slot.side]
                 )
                 if n_frames >= 4 and is_single_weak_portrait:

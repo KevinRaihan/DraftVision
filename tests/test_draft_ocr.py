@@ -800,3 +800,39 @@ def test_t0177_vote_team_name_returns_null_on_low_confidence_split():
     assert agg2.red_team == "VXQ"
 
 
+def test_t0177_aggregate_draft_keeps_settled_final_frame_last_pick_on_empty_slot():
+    """T-0177: a genuine final-pick hero (>=0.82 portrait_ncc) on the last settled >=6-pick draft frame
+    fills an empty slot even on sparse 1-frame coverage, without weakening mid-draft glitch rejection."""
+    from draftvision.ocr.draft import DraftResult, DraftSlot, aggregate_draft_sequence
+
+    def _mk(b_heroes, r_heroes):
+        bp = [
+            DraftSlot("blue", i, f"B{i}", b_heroes[i][0] if b_heroes[i] else None, 0.99, b_heroes[i][1] if b_heroes[i] else None, b_heroes[i][2] if b_heroes[i] else None)
+            for i in range(5)
+        ]
+        rp = [
+            DraftSlot("red", i, f"R{i}", r_heroes[i][0] if r_heroes[i] else None, 0.99, r_heroes[i][1] if r_heroes[i] else None, r_heroes[i][2] if r_heroes[i] else None)
+            for i in range(5)
+        ]
+        return DraftResult("SOL", "LUN", bp, rp, [None] * 5, [None] * 5, None, None, blue_team_confidence=0.99, red_team_confidence=0.99)
+
+    b_full = [("H0", 0.92, "portrait_ncc"), ("H1", 0.92, "portrait_ncc"), ("H2", 0.92, "portrait_ncc"), ("H3", 0.92, "portrait_ncc"), ("H4", 0.92, "portrait_ncc")]
+    r_four = [("R0", 0.92, "portrait_ncc"), ("R1", 0.92, "portrait_ncc"), ("R2", 0.92, "portrait_ncc"), ("R3", 0.92, "portrait_ncc"), None]
+    r_five = [*r_four[:4], ("R4", 0.83, "portrait_ncc")]
+
+    seq = [
+        (10.0, _mk(b_full, r_four)),
+        (20.0, _mk(b_full, r_four)),
+        (30.0, _mk(b_full, r_four)),
+        (40.0, _mk(b_full, r_five)),
+    ]
+    agg = aggregate_draft_sequence(seq)
+    assert agg.red_picks[4].hero == "R4"
+
+    # Opposite case: low-confidence 0.78 on the final frame still stays NULL.
+    r_weak = [*r_four[:4], ("R4", 0.78, "portrait_ncc")]
+    seq_weak = [(10.0, _mk(b_full, r_four)), (20.0, _mk(b_full, r_four)), (30.0, _mk(b_full, r_four)), (40.0, _mk(b_full, r_weak))]
+    assert aggregate_draft_sequence(seq_weak).red_picks[4].hero is None
+
+
+
