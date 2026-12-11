@@ -12,6 +12,7 @@ from typing import List, Optional
 import cv2
 
 from draftvision.accuracy import evaluate_accuracy_dir, format_accuracy_table
+from draftvision.batch import DEFAULT_MIN_FREE_GB, run_batch
 from draftvision.bridge import export_to_draftpicks_db
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
@@ -229,6 +230,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_acc.add_argument("--tolerance", type=float, default=2.0, help="Play-window boundary tolerance in seconds")
     p_acc.add_argument("--verbose", action="store_true", help="Print per-game mismatch details")
     p_acc.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output instead of table")
+
+    p_batch = sub.add_parser("batch", help="Process a match list into per-game DBs with resume & disk safety")
+    p_batch.add_argument("--list", required=True, dest="list_file", help="Match list file (CSV, JSON, or JSONL)")
+    p_batch.add_argument("--out", required=True, help="Output directory (writes dbs/, manifest.json, summary.json)")
+    p_batch.add_argument("--fps", type=float, default=0.25, help="Sampling rate in frames per second (default: 0.25)")
+    p_batch.add_argument("--profiles-dir", default="profiles")
+    p_batch.add_argument("--catalog", default="data/catalog/catalog.json")
+    p_batch.add_argument("--heroes-dir", default="data/assets/heroes")
+    p_batch.add_argument("--spells-dir", default="data/assets/spells")
+    p_batch.add_argument("--items-dir", default="data/assets/items")
+    p_batch.add_argument(
+        "--keep-videos",
+        action="store_true",
+        help="Keep downloaded videos in <out>/downloads/ (never use for full-season runs)",
+    )
+    p_batch.add_argument(
+        "--min-free-gb",
+        type=float,
+        default=DEFAULT_MIN_FREE_GB,
+        help="Stop cleanly before downloading if free disk space falls below this threshold in GB",
+    )
+    p_batch.add_argument("--no-retry-failed", action="store_true", help="Skip previously failed games on resume")
+    p_batch.add_argument("--yt-dlp", default=None, help="Path to yt-dlp binary")
     return parser
 
 
@@ -818,6 +842,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             print(format_accuracy_table(summary, verbose=args.verbose))
         return 1 if summary.missing_dbs else 0
+
+    if args.command == "batch":
+        summary = run_batch(
+            args.list_file,
+            args.out,
+            fps=args.fps,
+            profiles_dir=args.profiles_dir,
+            catalog_path=args.catalog,
+            heroes_dir=args.heroes_dir,
+            spells_dir=args.spells_dir,
+            items_dir=args.items_dir,
+            keep_videos=args.keep_videos,
+            min_free_gb=args.min_free_gb,
+            retry_failed=not args.no_retry_failed,
+            yt_dlp_bin=args.yt_dlp,
+            on_progress=lambda msg: print(msg, file=sys.stderr, flush=True),
+        )
+        print(json.dumps(summary.as_dict(), indent=2))
+        if summary.stopped_low_disk:
+            return 2
+        return 0 if (summary.failed == 0 and summary.incomplete == 0 and summary.pending == 0) else 1
 
     return 2
 
