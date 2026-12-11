@@ -576,3 +576,102 @@ def test_t0177_post_gameplay_false_draft_frames_never_overwrite_pregame_draft(tm
     assert bans == ["Beta"]
 
 
+def test_t0177_sparse_draft_end_gap_probe_recovers_last_pick_between_frames(tmp_path: Path, monkeypatch) -> None:
+    """T-0177: at sparse fps (<0.5), probing the gap after the last DRAFT frame catches a final pick
+    that locked in between sparse frames without changing dense-fps behavior."""
+    import cv2
+    import numpy as np
+    from draftvision import pipeline
+    from draftvision.ocr.draft import DraftResult, DraftSlot
+    from draftvision.scene import SceneObservation
+    from draftvision.video import Frame
+
+    cat = tmp_path / "catalog.json"
+    heroes = [f"Hero{i}" for i in range(10)]
+    cat.write_text(json.dumps({"heroes": [{"name": h} for h in heroes], "items": []}))
+    heroes_dir = tmp_path / "heroes"
+    heroes_dir.mkdir()
+    # One dummy hero PNG so portrait_matcher is instantiated.
+    cv2.imwrite(str(heroes_dir / "hero0.png"), np.full((64, 64, 3), 80, dtype=np.uint8))
+
+    # Create a real tiny video file so Path(vod).is_file() is True; stub cv2.VideoCapture to serve a frame at t=12.5s.
+    fake_vod = tmp_path / "sparse_draft.mp4"
+    fake_vod.write_bytes(b"fake")
+
+    frames = []
+    for i, t in enumerate((0.0, 10.0, 20.0, 30.0, 40.0)):
+        img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        img[0, 0, 0] = int(t)
+        frames.append(Frame(index=i, vod_time_s=t, image_bgr=img))
+
+    class _FakeCap:
+        def __init__(self, _p):
+            self._pos = 0.0
+
+        def isOpened(self):
+            return True
+
+        def set(self, _prop, val):
+            self._pos = float(val) / 1000.0
+
+        def read(self):
+            img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            img[0, 0, 0] = int(round(self._pos))
+            return True, img
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(cv2, "VideoCapture", _FakeCap)
+    monkeypatch.setattr("draftvision.scene.detect_draft_banner_heuristic", lambda img, _p: int(img[0, 0, 0]) <= 15)
+    monkeypatch.setattr(pipeline, "stream_frames", lambda *a, **kw: iter(frames))
+    monkeypatch.setattr(pipeline, "_hud_reading_fits_layout", lambda *a, **kw: True)
+    monkeypatch.setattr(pipeline, "fill_draft_portraits", lambda _im, _p, _r, dr, _m: dr)
+    monkeypatch.setattr(
+        pipeline,
+        "observe_frame",
+        lambda img, *a, frame_idx, vod_time_s, **kw: SceneObservation(
+            frame_idx=frame_idx,
+            vod_time_s=vod_time_s,
+            clock_s=(vod_time_s - 10.0) if vod_time_s >= 20.0 else None,
+            clock_confidence=0.95 if vod_time_s >= 20.0 else 0.0,
+            has_minimap=vod_time_s >= 20.0,
+            has_draft_ui=vod_time_s <= 10.0,
+        ),
+    )
+
+    def _fake_parse_draft(img, *_a, **_kw) -> DraftResult:
+        t = int(img[0, 0, 0])
+        bp = [DraftSlot("blue", i, f"B{i}", f"Hero{i}", 0.99, 0.95, "exact") for i in range(5)]
+        # Red slot 4 ('Hero9') only appears in the gap at t=12..15s (missed by 0.1 fps t=0,10,20)!
+        rp = [
+            DraftSlot("red", i, f"R{i}", f"Hero{5 + i}" if (i < 4 or t >= 12) else None, 0.99, 0.95 if (i < 4 or t >= 12) else None, "exact" if (i < 4 or t >= 12) else None)
+            for i in range(5)
+        ]
+        return DraftResult("SOL", "LUN", bp, rp, [None] * 5, [None] * 5, None, None, blue_team_confidence=0.99, red_team_confidence=0.99)
+
+    monkeypatch.setattr(pipeline, "parse_draft_frame", _fake_parse_draft)
+
+    db = tmp_path / "gap_probe.db"
+    summary = pipeline.analyze_match(
+        vod=str(fake_vod),
+        profile_path=str(REPO_ROOT / "profiles" / "m6_world.yaml"),
+        db_path=db,
+        match_id="m177_gap",
+        fps=0.1,
+        catalog_path=cat,
+        heroes_dir=heroes_dir,
+        enable_spells=False,
+        enable_items=False,
+        enable_minimap=False,
+        enable_draft=True,
+        enable_postgame=False,
+    )
+    assert summary.error is None
+    conn = open_db(db)
+    picks = sorted(r[0] for r in conn.execute("SELECT actor_hero FROM vod_events WHERE event_type='DRAFT_PICK'"))
+    conn.close()
+    assert picks == sorted(heroes)
+
+
+

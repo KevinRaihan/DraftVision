@@ -840,6 +840,61 @@ def analyze_match(
             )
         draft_players = updated_refs
 
+    def _probe_draft_end_gap(last_d_ts: float) -> None:
+        """Seek across a sparse sampling gap right after the last DRAFT frame to catch final-pick countdowns (T-0177)."""
+        if (
+            profile is None
+            or resolver is None
+            or portrait_matcher is None
+            or fps >= 0.5
+            or not Path(vod).is_file()
+        ):
+            return
+        import cv2
+        from draftvision.scene import detect_draft_banner_heuristic
+
+        cap = cv2.VideoCapture(str(vod))
+        if not cap.isOpened():
+            return
+        try:
+            non_draft_streak = 0
+            for step in range(1, 6):
+                probe_t = last_d_ts + step * 2.5
+                cap.set(cv2.CAP_PROP_POS_MSEC, probe_t * 1000.0)
+                ok, p_img = cap.read()
+                if not ok or p_img is None:
+                    break
+                if not detect_draft_banner_heuristic(p_img, profile):
+                    non_draft_streak += 1
+                    if non_draft_streak >= 2:
+                        break
+                    continue
+                non_draft_streak = 0
+                d_res = _run_vision_checked(
+                    "draft",
+                    p_img,
+                    probe_t,
+                    lambda ve, _im=p_img: parse_draft_frame(
+                        _im,
+                        profile,
+                        resolver,
+                        vision_engine=ve,
+                        matcher=portrait_matcher,
+                    ),
+                )
+                if vision_incomplete_error is not None:
+                    return
+                draft_results.append((probe_t, d_res))
+                n_cur = sum(
+                    1
+                    for s in (*d_res.blue_picks, *d_res.red_picks)
+                    if s.hero is not None
+                )
+                if n_cur >= 10:
+                    break
+        finally:
+            cap.release()
+
     def _flush_pending_draft_frames() -> None:
         nonlocal draft_players
         if not tail_draft_frames or profile is None or resolver is None or portrait_matcher is None:
@@ -856,6 +911,12 @@ def analyze_match(
                 updated = True
         if updated and draft_results:
             agg_cur = aggregate_draft_sequence(draft_results, resolver=resolver)
+            n_picked = sum(1 for s in (*agg_cur.blue_picks, *agg_cur.red_picks) if s.hero is not None)
+            if n_picked < 10:
+                _probe_draft_end_gap(draft_results[-1][0])
+                if vision_incomplete_error is not None:
+                    return
+                agg_cur = aggregate_draft_sequence(draft_results, resolver=resolver)
             draft_players = draft_players_from_result(agg_cur, heroes_are_final=False)
 
     def _run_vision_checked(surface: str, img_bgr, v_time_s: float, fn):
