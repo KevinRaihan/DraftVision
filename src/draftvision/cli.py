@@ -13,7 +13,7 @@ import cv2
 
 from draftvision.accuracy import evaluate_accuracy_dir, format_accuracy_table
 from draftvision.batch import DEFAULT_MIN_FREE_GB, run_batch
-from draftvision.bridge import export_to_draftpicks_db
+from draftvision.bridge import export_to_vod_db
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
 from draftvision.eval import evaluate_match_from_file
@@ -217,10 +217,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--gt", required=True, help="Ground-truth JSON manifest path")
     p_ev.add_argument("--tolerance", type=float, default=4.0, help="Event timestamp match tolerance in seconds")
 
-    p_br = sub.add_parser("export-draftpicks", help="Export VOD telemetry into isolated vod_* tables on DraftPicks mlbb.db")
-    p_br.add_argument("--src-db", required=True, help="Source DraftVision SQLite DB path")
-    p_br.add_argument("--dst-db", required=True, help="Target DraftPicks mlbb.db path")
-    p_br.add_argument("--match-id", required=True, help="Match ID to export")
+    p_br = sub.add_parser(
+        "export-draftpicks",
+        help="Export DraftVision match DB(s) into a separate DraftPicks vod.db (never writes to mlbb.db)",
+    )
+    p_br.add_argument("--src-db", required=True, help="Source DraftVision SQLite DB file or directory of .db files")
+    p_br.add_argument("--dst-db", required=True, help="Destination standalone vod.db path (refuses mlbb.db)")
+    p_br.add_argument("--match-id", default=None, help="Optional single Match ID to export (default: all matches)")
+    p_br.add_argument(
+        "--draftpicks-db",
+        default=None,
+        help="Optional read-only DraftPicks mlbb.db path to populate draftpicks_game_key, tournament, and match_date",
+    )
     p_br.add_argument("--tournament", default=None, help="Optional tournament filter hint for faster fingerprint join")
 
     p_acc = sub.add_parser("accuracy", help="Score DraftVision DBs against eye-labelled full-match JSON files")
@@ -822,16 +830,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "export-draftpicks":
-        src_conn = open_db(args.src_db)
-        try:
-            export_summary = export_to_draftpicks_db(
-                src_conn,
-                args.dst_db,
-                args.match_id,
-                tournament_hint=args.tournament,
-            )
-        finally:
-            src_conn.close()
+        export_summary = export_to_vod_db(
+            args.src_db,
+            args.dst_db,
+            match_id=args.match_id,
+            draftpicks_db=args.draftpicks_db,
+            tournament_hint=args.tournament,
+        )
         print(json.dumps(export_summary.as_dict(), indent=2))
         return 1 if export_summary.refusal else 0
 

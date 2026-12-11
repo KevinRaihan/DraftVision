@@ -341,3 +341,135 @@ def test_t0161_bridge_generic_bare_region_contradiction_initials_and_analyze_cle
     stored_key = verify.execute("SELECT draftpicks_game_key FROM vod_matches WHERE match_id='m_stale'").fetchone()[0]
     verify.close()
     assert stored_key is None
+
+
+def test_t0159_export_to_vod_db_refuses_mlbb_and_exports_directory_idempotently(tmp_path: Path) -> None:
+    """T-0159: export_to_vod_db refuses mlbb.db (byte-identical), creates standalone vod.db from a dir, joins read-only, and is idempotent."""
+    import hashlib
+    from draftvision.bridge import export_to_vod_db
+    from draftvision.cli import main as cli_main
+
+    # 1. Build a fake read-only DraftPicks mlbb.db with made-up heroes and teams.
+    dp_path = tmp_path / "mlbb.db"
+    b_heroes = ["HeroA1", "HeroA2", "HeroA3", "HeroA4", "HeroA5"]
+    r_heroes = ["HeroB1", "HeroB2", "HeroB3", "HeroB4", "HeroB5"]
+    dp = sqlite3.connect(str(dp_path))
+    dp.execute(
+        """
+        CREATE TABLE game (
+            game_key TEXT PRIMARY KEY, tournament TEXT, date TEXT,
+            team1 TEXT, team2 TEXT, side_known INTEGER NOT NULL, blue_team_index INTEGER,
+            team1_picks TEXT NOT NULL, team2_picks TEXT NOT NULL,
+            team1_bans TEXT NOT NULL, team2_bans TEXT NOT NULL
+        )
+        """
+    )
+    dp.execute(
+        "INSERT INTO game VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "fake_g1",
+            "Test League S1",
+            "2025-10-15 18:00",
+            "Solar Wolves",
+            "Lunar Foxes",
+            1,
+            1,
+            json.dumps(b_heroes),
+            json.dumps(r_heroes),
+            "[]",
+            "[]",
+        ),
+    )
+    dp.commit()
+    dp.close()
+    sha_before = hashlib.sha256(dp_path.read_bytes()).hexdigest()
+
+    # 2. Build a directory of two synthetic DraftVision per-match DBs.
+    dbs_dir = tmp_path / "season_dbs"
+    dbs_dir.mkdir()
+    fps1 = draft_fingerprints(b_heroes, r_heroes)
+
+    for idx, (mid, fp_p, fp_u, winner) in enumerate(
+        (
+            ("fake_m1", fps1.fp_picks, fps1.fp_unordered, "blue"),
+            ("fake_m2", None, None, "red"),
+        )
+    ):
+        c = open_db(dbs_dir / f"{mid}.db")
+        c.execute(
+            "INSERT INTO vod_matches (match_id, blue_team, red_team, winner_side, fp_picks, fp_unordered) "
+            "VALUES (?, 'Solar Wolves', 'Lunar Foxes', ?, ?, ?)",
+            (mid, winner, fp_p, fp_u),
+        )
+        c.execute(
+            "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence, hero, hero_confidence) "
+            "VALUES (?, 'blue', 0, 'Zelmar', 0.95, ?, 0.96)",
+            (mid, b_heroes[idx]),
+        )
+        c.execute(
+            "INSERT INTO vod_player_postgame (match_id, side, slot, hero, kills, deaths, assists, confidence) "
+            "VALUES (?, 'blue', 0, ?, ?, 1, 5, 0.94)",
+            (mid, b_heroes[idx], 4 + idx),
+        )
+        c.commit()
+        c.close()
+
+    # 3. Direct refusal on mlbb.db (by filename AND by native `game` table on a renamed copy).
+    ref_named = export_to_vod_db(dbs_dir, dp_path)
+    assert ref_named.refusal is not None and "mlbb.db" in ref_named.refusal
+    renamed_dp = tmp_path / "other_name.db"
+    renamed_dp.write_bytes(dp_path.read_bytes())
+    ref_table = export_to_vod_db(dbs_dir, renamed_dp)
+    assert ref_table.refusal is not None and "game" in ref_table.refusal
+
+    # CLI must also return exit 1 when pointed at mlbb.db.
+    assert cli_main(["export-draftpicks", "--src-db", str(dbs_dir), "--dst-db", str(dp_path)]) == 1
+
+    # 4. Export directory into a brand-new standalone vod.db with read-only draftpicks_db join.
+    vod_db = tmp_path / "out" / "vod.db"
+    assert (
+        cli_main(
+            [
+                "export-draftpicks",
+                "--src-db",
+                str(dbs_dir),
+                "--dst-db",
+                str(vod_db),
+                "--draftpicks-db",
+                str(dp_path),
+                "--tournament",
+                "Test League S1",
+            ]
+        )
+        == 0
+    )
+    assert vod_db.exists()
+
+    # Run a second time to verify idempotency.
+    second = export_to_vod_db(
+        dbs_dir,
+        vod_db,
+        draftpicks_db=dp_path,
+        tournament_hint="Test League S1",
+    )
+    assert second.refusal is None
+    assert second.matches_exported == 2
+    assert second.matches_joined == 1
+
+    # Verify vod.db contents and byte-identical mlbb.db.
+    vconn = sqlite3.connect(f"file:{vod_db}?mode=ro", uri=True)
+    vconn.row_factory = sqlite3.Row
+    matches = {
+        r["match_id"]: dict(r)
+        for r in vconn.execute("SELECT match_id, draftpicks_game_key, tournament, match_date FROM vod_matches")
+    }
+    assert len(matches) == 2
+    assert matches["fake_m1"]["draftpicks_game_key"] == "fake_g1"
+    assert matches["fake_m1"]["match_date"] == "2025-10-15 18:00"
+    assert matches["fake_m2"]["match_date"] is None
+    assert vconn.execute("SELECT COUNT(*) FROM vod_players").fetchone()[0] == 2
+    assert vconn.execute("SELECT COUNT(*) FROM vod_player_postgame").fetchone()[0] == 2
+    vconn.close()
+
+    sha_after = hashlib.sha256(dp_path.read_bytes()).hexdigest()
+    assert sha_after == sha_before

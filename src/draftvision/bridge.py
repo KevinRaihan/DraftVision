@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from draftvision.schema import DDL, TABLE_NAMES, draft_fingerprints
+from draftvision.schema import DDL, TABLE_NAMES, draft_fingerprints, open_db
 
 _REGION_CODES = frozenset(
     {
@@ -190,6 +190,18 @@ class BridgeExportSummary:
     match_id: str
     draftpicks_game_key: Optional[str]
     match_method: Optional[str]
+    rows_exported: Dict[str, int]
+    refusal: Optional[str] = None
+
+    def as_dict(self) -> Dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class VodExportSummary:
+    dst_db: str
+    matches_exported: int
+    matches_joined: int
     rows_exported: Dict[str, int]
     refusal: Optional[str] = None
 
@@ -448,5 +460,170 @@ def export_to_draftpicks_db(
         match_id=match_id,
         draftpicks_game_key=bridge_match.game_key,
         match_method=bridge_match.match_method,
+        rows_exported=rows_exported,
+    )
+
+
+def _is_protected_mlbb_target(dst_path: Path) -> Optional[str]:
+    """Return a refusal reason if `dst_path` is mlbb.db or holds DraftPicks's native `game` table."""
+    if dst_path.name.lower() == "mlbb.db":
+        return "refusing to write into mlbb.db; export into a separate vod.db instead"
+    if dst_path.exists():
+        ro: Optional[sqlite3.Connection] = None
+        try:
+            ro = sqlite3.connect(f"file:{dst_path.resolve()}?mode=ro", uri=True)
+            has_game = (
+                ro.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='game'").fetchone()
+                is not None
+            )
+            if has_game:
+                return "destination database contains a native `game` table; refusing to write into DraftPicks mlbb.db"
+        except sqlite3.Error:
+            return None
+        finally:
+            if ro is not None:
+                ro.close()
+    return None
+
+
+def export_to_vod_db(
+    src_path: Path | str,
+    dst_vod_db: Path | str,
+    *,
+    match_id: Optional[str] = None,
+    draftpicks_db: Optional[Path | str] = None,
+    tournament_hint: Optional[str] = None,
+) -> VodExportSummary:
+    """Export one or more DraftVision SQLite DBs into a standalone `vod.db` (T-0159).
+
+    Creates `dst_vod_db` if absent, NEVER writes into `mlbb.db` (refuses by filename or presence
+    of a native `game` table), and opens any optional `draftpicks_db` strictly read-only (`mode=ro`)
+    for `draftpicks_game_key`, `tournament`, and `match_date` enrichment.
+    """
+    dst_path = Path(dst_vod_db)
+    refusal = _is_protected_mlbb_target(dst_path)
+    if refusal is not None:
+        return VodExportSummary(str(dst_path), 0, 0, {}, refusal=refusal)
+
+    src = Path(src_path)
+    if not src.exists():
+        return VodExportSummary(str(dst_path), 0, 0, {}, refusal=f"source path does not exist: {src}")
+    if src.is_dir():
+        db_files = sorted(p for p in src.glob("*.db") if p.is_file())
+    else:
+        db_files = [src]
+    if not db_files:
+        return VodExportSummary(str(dst_path), 0, 0, {}, refusal=f"no .db files found under {src}")
+
+    ro_dp: Optional[sqlite3.Connection] = None
+    if draftpicks_db is not None:
+        dp_path = Path(draftpicks_db)
+        if not dp_path.exists():
+            return VodExportSummary(
+                str(dst_path), 0, 0, {}, refusal=f"draftpicks_db does not exist: {dp_path}"
+            )
+        ro_dp = sqlite3.connect(f"file:{dp_path.resolve()}?mode=ro", uri=True)
+        ro_dp.row_factory = sqlite3.Row
+
+    dst_conn = open_db(dst_path)
+    dst_conn.execute("CREATE INDEX IF NOT EXISTS idx_vod_players_ign_lower ON vod_players(lower(ign))")
+    dst_conn.execute("CREATE INDEX IF NOT EXISTS idx_vod_players_hero ON vod_players(hero)")
+    dst_conn.commit()
+
+    auto_pk = {
+        "vod_events": "event_id",
+        "vod_item_purchases": "purchase_id",
+        "vod_spell_events": "spell_event_id",
+    }
+    rows_exported: Dict[str, int] = {t: 0 for t in TABLE_NAMES}
+    matches_exported = 0
+    matches_joined = 0
+
+    try:
+        for db_file in db_files:
+            src_conn = sqlite3.connect(f"file:{db_file.resolve()}?mode=ro", uri=True)
+            src_conn.row_factory = sqlite3.Row
+            try:
+                if match_id is not None:
+                    match_rows = src_conn.execute(
+                        "SELECT * FROM vod_matches WHERE match_id = ?", (match_id,)
+                    ).fetchall()
+                else:
+                    match_rows = src_conn.execute(
+                        "SELECT * FROM vod_matches ORDER BY match_id ASC"
+                    ).fetchall()
+
+                for m_row in match_rows:
+                    mid = str(m_row["match_id"])
+                    m_dict = dict(m_row)
+                    if ro_dp is not None:
+                        bm = find_draftpicks_game_key(
+                            ro_dp,
+                            fp_picks=m_row["fp_picks"],
+                            fp_full=m_row["fp_full"],
+                            fp_unordered=m_row["fp_unordered"],
+                            tournament_hint=tournament_hint,
+                            team_hints=(m_row["blue_team"], m_row["red_team"]),
+                        )
+                        m_dict["draftpicks_game_key"] = bm.game_key
+                        if bm.game_key is not None:
+                            matches_joined += 1
+                            if not m_dict.get("tournament") and bm.tournament:
+                                m_dict["tournament"] = bm.tournament
+                            if not m_dict.get("match_date") and bm.date:
+                                m_dict["match_date"] = bm.date
+
+                    with dst_conn:
+                        for table in TABLE_NAMES:
+                            if table != "vod_matches":
+                                dst_conn.execute(f"DELETE FROM {table} WHERE match_id = ?", (mid,))
+
+                        cols = list(m_dict.keys())
+                        placeholders = ", ".join("?" for _ in cols)
+                        update_clause = ", ".join(f"{c}=excluded.{c}" for c in cols if c != "match_id")
+                        dst_conn.execute(
+                            f"INSERT INTO vod_matches ({', '.join(cols)}) VALUES ({placeholders}) "
+                            f"ON CONFLICT(match_id) DO UPDATE SET {update_clause}",
+                            tuple(m_dict[c] for c in cols),
+                        )
+                        rows_exported["vod_matches"] += 1
+
+                        for table in TABLE_NAMES:
+                            if table == "vod_matches":
+                                continue
+                            src_rows = list(
+                                src_conn.execute(f"SELECT * FROM {table} WHERE match_id = ?", (mid,))
+                            )
+                            if not src_rows:
+                                continue
+                            skip_col = auto_pk.get(table)
+                            t_cols = [c for c in src_rows[0].keys() if c != skip_col]
+                            ph = ", ".join("?" for _ in t_cols)
+                            dst_conn.executemany(
+                                f"INSERT INTO {table} ({', '.join(t_cols)}) VALUES ({ph})",
+                                [tuple(r[c] for c in t_cols) for r in src_rows],
+                            )
+                            rows_exported[table] += len(src_rows)
+                    matches_exported += 1
+            finally:
+                src_conn.close()
+    finally:
+        dst_conn.close()
+        if ro_dp is not None:
+            ro_dp.close()
+
+    if match_id is not None and matches_exported == 0:
+        return VodExportSummary(
+            str(dst_path),
+            0,
+            0,
+            rows_exported,
+            refusal=f"match_id {match_id!r} not found in {src}",
+        )
+
+    return VodExportSummary(
+        dst_db=str(dst_path),
+        matches_exported=matches_exported,
+        matches_joined=matches_joined,
         rows_exported=rows_exported,
     )
