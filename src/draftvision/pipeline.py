@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from draftvision.bridge import find_draftpicks_game_key
+from draftvision.bridge import find_draftpicks_game_key, load_competition_teams_from_db
 from draftvision.detectors.items import (
     ItemCatalogIndex,
     ItemPurchaseEvent,
@@ -56,6 +56,8 @@ from draftvision.ocr.draft import (
     fill_draft_portraits,
     parse_draft_frame,
     parse_lineup_frame,
+    read_top_bar_team_tags,
+    reconcile_team_tag,
     save_draft_to_db,
     save_lineup_to_db,
 )
@@ -829,6 +831,10 @@ def analyze_match(
     last_any_sample_vod_s = -999.0
     early_fallback_candidates: Optional[List[LayoutProfile]] = None
     early_fallback_checked = False
+    top_bar_blue_tags: List[Tuple[str, float]] = []
+    top_bar_red_tags: List[Tuple[str, float]] = []
+    top_bar_tag_samples = 0
+    last_top_bar_tag_try_s = -999.0
 
     def _collect_draft_pools() -> Tuple[List[str], List[str]]:
         b_pool: List[str] = []
@@ -1104,6 +1110,7 @@ def analyze_match(
         nonlocal last_postgame_try_s, best_postgame_filled, postgame_result
         nonlocal last_slot_map_try_s, slot_map_attempts, last_hud_portrait_try_s, hud_portrait_attempts
         nonlocal draft_players, lineup_result, slot_map
+        nonlocal top_bar_tag_samples, last_top_bar_tag_try_s
 
         assert profile is not None and hud_reader is not None
         obs = observe_frame(
@@ -1237,6 +1244,21 @@ def analyze_match(
             valid_gameplay_frames += 1
             if _hud_reading_fits_layout(hud_reading):
                 hud_fit_frames += 1
+            # T-0248: Sample in-game top-bar team tags for cross-screen team confirmation.
+            tb_group = profile.groups.get("top_bar") or {}
+            if (
+                "blue_team_tag" in tb_group
+                and "red_team_tag" in tb_group
+                and top_bar_tag_samples < 5
+                and (top_bar_tag_samples == 0 or (v_time_s - last_top_bar_tag_try_s) >= 20.0)
+            ):
+                last_top_bar_tag_try_s = v_time_s
+                top_bar_tag_samples += 1
+                tb_b, tb_r = read_top_bar_team_tags(img_bgr, profile, vision_engine=_get_vision())
+                if tb_b is not None:
+                    top_bar_blue_tags.append(tb_b)
+                if tb_r is not None:
+                    top_bar_red_tags.append(tb_r)
             # T-0133 / T-0247: Retry unresolved HUD cards with backoff so long 1 fps runs never spam
             # hundreds of redundant Vision calls when a slot stays unreadable.
             hud_card_interval = 2.0 if slot_map_attempts < 8 else 15.0
@@ -1485,6 +1507,10 @@ def analyze_match(
                     slot_map_attempts = 0
                     last_hud_portrait_try_s = -999.0
                     hud_portrait_attempts = 0
+                    top_bar_blue_tags.clear()
+                    top_bar_red_tags.clear()
+                    top_bar_tag_samples = 0
+                    last_top_bar_tag_try_s = -999.0
                     _init_trackers(profile)
                     _replay_pre_profile_buffer(saved_pre_profile_buffer)
                     for c_idx, c_vod_s, c_img in replay_frames:
@@ -1740,6 +1766,58 @@ def analyze_match(
                 postgame=postgame_result,
                 postgame_slots=pg_slots,
             )
+
+            # T-0248: Confirm team tags across screens (draft, top_bar, lineup, postgame) or a
+            # per-competition team list built read-only from DraftPicks DB; unconfirmed tags store NULL.
+            known_comp_teams: Optional[set[str]] = None
+            if draftpicks_db and Path(draftpicks_db).exists():
+                ro_teams = sqlite3.connect(f"file:{Path(draftpicks_db).resolve()}?mode=ro", uri=True)
+                try:
+                    known_comp_teams = load_competition_teams_from_db(
+                        ro_teams, tournament_hint=tournament_hint
+                    )
+                finally:
+                    ro_teams.close()
+
+            other_blue: List[Tuple[str, str, Optional[float]]] = [
+                ("top_bar", t, c) for t, c in top_bar_blue_tags
+            ]
+            other_red: List[Tuple[str, str, Optional[float]]] = [
+                ("top_bar", t, c) for t, c in top_bar_red_tags
+            ]
+            if lu_res is not None:
+                if lu_res.blue_team:
+                    other_blue.append(("lineup", lu_res.blue_team, lu_res.blue_team_confidence))
+                if lu_res.red_team:
+                    other_red.append(("lineup", lu_res.red_team, lu_res.red_team_confidence))
+            if postgame_result is not None:
+                if postgame_result.blue_team:
+                    other_blue.append(("postgame", postgame_result.blue_team, postgame_result.blue_team_confidence))
+                if postgame_result.red_team:
+                    other_red.append(("postgame", postgame_result.red_team, postgame_result.red_team_confidence))
+
+            rec_blue, rec_blue_c = reconcile_team_tag(
+                agg_draft.blue_team if agg_draft is not None else None,
+                agg_draft.blue_team_confidence if agg_draft is not None else None,
+                other_blue,
+                known_teams=known_comp_teams,
+            )
+            rec_red, rec_red_c = reconcile_team_tag(
+                agg_draft.red_team if agg_draft is not None else None,
+                agg_draft.red_team_confidence if agg_draft is not None else None,
+                other_red,
+                known_teams=known_comp_teams,
+            )
+            conn.execute(
+                """
+                UPDATE vod_matches
+                SET blue_team = ?, blue_team_confidence = ?,
+                    red_team = ?, red_team_confidence = ?
+                WHERE match_id = ?
+                """,
+                (rec_blue, rec_blue_c, rec_red, rec_red_c, match_id),
+            )
+            conn.commit()
 
             # Backfill confirmed played heroes from vod_players onto spell/item/minimap rows that still have hero IS NULL.
             for tbl in ("vod_spell_events", "vod_item_purchases", "vod_minimap_tracks"):

@@ -18,6 +18,8 @@ description: "MPL ID Season 16 Regular Season / Playoffs / Grand Finals 1920x108
 
 rois:
   top_bar:
+    blue_team_tag: [0.2050, 0.0520, 0.0800, 0.0340]
+    red_team_tag: [0.7150, 0.0520, 0.0800, 0.0340]
     blue_turtle: [0.2938, 0.0139, 0.0167, 0.0343]
     blue_lord: [0.3219, 0.0139, 0.0156, 0.0343]
     blue_turret: [0.3469, 0.0139, 0.0156, 0.0343]
@@ -38,4 +40,6 @@ rois:
     red_picks: [0.6042, 0.7444, 0.3958, 0.2240]
   postgame:
     header: [0.0800, 0.0050, 0.8400, 0.1200]
+    blue_team_name: [0.0750, 0.0120, 0.2850, 0.0680]
+    red_team_name: [0.6400, 0.0120, 0.3200, 0.0680]
     stats_table: [0.0156, 0.1806, 0.9688, 0.7407]

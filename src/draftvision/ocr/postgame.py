@@ -84,6 +84,10 @@ class PostGameResult:
     red_gold: Optional[int]
     winner_side: Optional[str]
     reconciled_with_hud: Optional[int]
+    blue_team: Optional[str] = None
+    red_team: Optional[str] = None
+    blue_team_confidence: Optional[float] = None
+    red_team_confidence: Optional[float] = None
 
     def as_dict(self) -> Dict:
         return {
@@ -94,6 +98,10 @@ class PostGameResult:
             "red_gold": self.red_gold,
             "winner_side": self.winner_side,
             "reconciled_with_hud": self.reconciled_with_hud,
+            "blue_team": self.blue_team,
+            "red_team": self.red_team,
+            "blue_team_confidence": self.blue_team_confidence,
+            "red_team_confidence": self.red_team_confidence,
         }
 
 
@@ -805,8 +813,62 @@ def parse_postgame_frame(
                 break
             if "DEFEAT" in upper:
                 winner_side = "red" if cx < h_mid else "blue"
-    if winner_side != parsed.winner_side:
-        parsed = replace(parsed, winner_side=winner_side)
+
+    # Read optional postgame team-name banners for cross-screen team tag confirmation (T-0248).
+    pg_blue_team: Optional[str] = parsed.blue_team
+    pg_red_team: Optional[str] = parsed.red_team
+    pg_blue_conf: Optional[float] = parsed.blue_team_confidence
+    pg_red_conf: Optional[float] = parsed.red_team_confidence
+    if "blue_team_name" in pg_group and "red_team_name" in pg_group:
+        t_crops: Dict[str, np.ndarray] = {}
+        for t_key in ("blue_team_name", "red_team_name"):
+            tx1, ty1, tx2, ty2 = pg_group[t_key].to_pixels(w, h)
+            t_crops[t_key] = frame_bgr[ty1:ty2, tx1:tx2]
+        t_map = vision.read_crops_parallel(t_crops, max_workers=2, upscale=2.0)
+
+        def _clean_pg_team(boxes: Sequence[OCRBox]) -> Tuple[Optional[str], Optional[float]]:
+            drop_words = {"VICTORY", "DEFEAT", "WIN", "WINNER", "LOSE", "LOSER"}
+            parts: List[Tuple[str, float]] = []
+            for b in boxes:
+                raw = b.text.strip()
+                if not raw or not raw.isascii():
+                    continue
+                toks = [
+                    re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", tok)
+                    for tok in raw.split()
+                ]
+                kept = [
+                    tok
+                    for tok in toks
+                    if tok
+                    and tok.upper() not in drop_words
+                    and any(ch.isalpha() for ch in tok)
+                ]
+                if kept:
+                    parts.append((" ".join(kept), float(b.confidence)))
+            if not parts:
+                return (None, None)
+            best_txt, best_c = max(parts, key=lambda p: (len(p[0]), p[1]))
+            if sum(1 for ch in best_txt if ch.isalpha()) < 2:
+                return (None, None)
+            return (best_txt, round(best_c, 4))
+
+        pg_blue_team, pg_blue_conf = _clean_pg_team(t_map.get("blue_team_name", ()))
+        pg_red_team, pg_red_conf = _clean_pg_team(t_map.get("red_team_name", ()))
+
+    if (
+        winner_side != parsed.winner_side
+        or pg_blue_team != parsed.blue_team
+        or pg_red_team != parsed.red_team
+    ):
+        parsed = replace(
+            parsed,
+            winner_side=winner_side,
+            blue_team=pg_blue_team,
+            red_team=pg_red_team,
+            blue_team_confidence=pg_blue_conf,
+            red_team_confidence=pg_red_conf,
+        )
 
     return reconcile_postgame_with_hud(
         parsed,

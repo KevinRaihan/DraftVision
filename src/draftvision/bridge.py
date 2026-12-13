@@ -151,6 +151,67 @@ def _team_matches_hint(hint: str, team_name: str) -> bool:
     return False
 
 
+def strict_tag_matches_team(tag: str, team_name: str) -> bool:
+    """Strict directional check: True iff broadcast tag `tag` validly abbreviates or names `team_name` (T-0248).
+
+    Unlike `_team_matches_hint`, this rejects extra glued sponsor tokens (e.g. 'TAG SPONSOR' vs 'TAG')
+    and trailing split fragments of a multi-word name (e.g. second word alone of a two-word team).
+    """
+    h_toks = _team_tokens(tag)
+    t_toks = _team_tokens(team_name)
+    if not h_toks or not t_toks:
+        return False
+    if len("".join(h_toks)) < 2:
+        return False
+
+    h_regions = {w for w in h_toks if w in _REGION_CODES}
+    t_regions = {w for w in t_toks if w in _REGION_CODES}
+    h_core = [w for w in h_toks if w not in _REGION_CODES and w not in _GENERIC_ORG_WORDS]
+    t_core = [w for w in t_toks if w not in _REGION_CODES and w not in _GENERIC_ORG_WORDS]
+    if not h_core or not t_core:
+        return False
+    if h_regions and t_regions and not (h_regions & t_regions):
+        return False
+
+    if len(h_toks) == 1:
+        t0 = h_toks[0]
+        if t0 in _team_generated_tags(t_toks):
+            return True
+        if any(_is_word_abbreviation(t0, w) for w in t_core):
+            return True
+        if t0 == t_core[0] and (len(t0) >= 3 or len(t_core) == 1):
+            return True
+        return False
+
+    return set(h_core) <= set(t_core) and (len(h_core) == len(t_core) or h_core[0] == t_core[0])
+
+
+def load_competition_teams_from_db(
+    dp_conn: sqlite3.Connection,
+    *,
+    tournament_hint: Optional[str] = None,
+) -> Set[str]:
+    """Read the per-competition team name list from a DraftPicks DB (read-only, T-0248)."""
+    sql = "SELECT DISTINCT team1, team2 FROM game"
+    params: List[object] = []
+    if tournament_hint:
+        sql += " WHERE lower(COALESCE(tournament, '')) LIKE ?"
+        params.append(f"%{tournament_hint.strip().lower()}%")
+    teams: Set[str] = set()
+    for t1, t2 in dp_conn.execute(sql, params):
+        if t1 and str(t1).strip():
+            teams.add(str(t1).strip())
+        if t2 and str(t2).strip():
+            teams.add(str(t2).strip())
+    if not teams and tournament_hint:
+        for t1, t2 in dp_conn.execute("SELECT DISTINCT team1, team2 FROM game"):
+            if t1 and str(t1).strip():
+                teams.add(str(t1).strip())
+            if t2 and str(t2).strip():
+                teams.add(str(t2).strip())
+    return teams
+
+
 def _hint_should_veto_when_unmatched(hint: str, all_db_teams: Set[str]) -> bool:
     """Return True if an unmatched hint is a real contradiction (or invalid bare region/1-char noise).
 
@@ -183,6 +244,9 @@ class BridgeMatchResult:
     candidate_count: int
     tournament: Optional[str] = None
     date: Optional[str] = None
+    blue_team_name: Optional[str] = None
+    red_team_name: Optional[str] = None
+    side_known: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -247,10 +311,10 @@ def find_draftpicks_game_key(
         sql += " WHERE lower(COALESCE(tournament, '')) LIKE ?"
         params.append(f"%{tournament_hint.strip().lower()}%")
 
-    full_hits: List[Tuple[str, Optional[str], Optional[str], str, str]] = []
-    picks_hits: List[Tuple[str, Optional[str], Optional[str], str, str]] = []
-    unord_hits: List[Tuple[str, Optional[str], Optional[str], str, str]] = []
-    swap_hits: List[Tuple[str, Optional[str], Optional[str], str, str]] = []
+    full_hits: List[Tuple[str, Optional[str], Optional[str], str, str, int]] = []
+    picks_hits: List[Tuple[str, Optional[str], Optional[str], str, str, int]] = []
+    unord_hits: List[Tuple[str, Optional[str], Optional[str], str, str, int]] = []
+    swap_hits: List[Tuple[str, Optional[str], Optional[str], str, str, int]] = []
 
     for row in dp_conn.execute(sql, params):
         (
@@ -276,11 +340,13 @@ def find_draftpicks_game_key(
         side_known = int(side_known_raw or 0)
         if side_known == 1 and b_idx == 2:
             bp, rp, bb, rb = t2_p, t1_p, t2_b, t1_b
+            b_team, r_team = str(team2_raw or ""), str(team1_raw or "")
         else:
             bp, rp, bb, rb = t1_p, t2_p, t1_b, t2_b
+            b_team, r_team = str(team1_raw or ""), str(team2_raw or "")
 
         fps = draft_fingerprints(bp, rp, bb, rb)
-        rec = (str(game_key_raw), tournament_raw, date_raw, str(team1_raw or ""), str(team2_raw or ""))
+        rec = (str(game_key_raw), tournament_raw, date_raw, b_team, r_team, side_known)
 
         if side_known == 1 and fp_full and fps.fp_full == fp_full:
             full_hits.append(rec)
@@ -301,7 +367,7 @@ def find_draftpicks_game_key(
             if t2_r:
                 all_db_teams.add(str(t2_r))
 
-    def _vetoed(candidates: List[Tuple[str, Optional[str], Optional[str], str, str]]):
+    def _vetoed(candidates: List[Tuple[str, Optional[str], Optional[str], str, str, int]]):
         if not clean_teams:
             return candidates
         kept = []
@@ -322,12 +388,15 @@ def find_draftpicks_game_key(
     picks_hits = _vetoed(picks_hits)
     unord_hits = _vetoed(unord_hits)
 
-    def _narrow(candidates: List[Tuple[str, Optional[str], Optional[str], str, str]], method: str) -> Optional[BridgeMatchResult]:
+    def _narrow(
+        candidates: List[Tuple[str, Optional[str], Optional[str], str, str, int]],
+        method: str,
+    ) -> Optional[BridgeMatchResult]:
         if not candidates:
             return None
         if len(candidates) == 1:
             g = candidates[0]
-            return BridgeMatchResult(g[0], method, 1, g[1], g[2])
+            return BridgeMatchResult(g[0], method, 1, g[1], g[2], g[3] or None, g[4] or None, g[5])
         if clean_teams:
             filtered = [
                 c for c in candidates
@@ -335,7 +404,7 @@ def find_draftpicks_game_key(
             ]
             if len(filtered) == 1:
                 g = filtered[0]
-                return BridgeMatchResult(g[0], method, 1, g[1], g[2])
+                return BridgeMatchResult(g[0], method, 1, g[1], g[2], g[3] or None, g[4] or None, g[5])
         return BridgeMatchResult(None, None, len(candidates))
 
     for hits, method in ((full_hits, "fp_full"), (picks_hits, "fp_picks"), (unord_hits, "fp_unordered")):
@@ -539,6 +608,12 @@ def export_to_vod_db(
     matches_exported = 0
     matches_joined = 0
 
+    comp_teams: Set[str] = (
+        load_competition_teams_from_db(ro_dp, tournament_hint=tournament_hint)
+        if ro_dp is not None
+        else set()
+    )
+
     try:
         for db_file in db_files:
             src_conn = sqlite3.connect(f"file:{db_file.resolve()}?mode=ro", uri=True)
@@ -557,13 +632,26 @@ def export_to_vod_db(
                     mid = str(m_row["match_id"])
                     m_dict = dict(m_row)
                     if ro_dp is not None:
+                        # T-0248: Reject stored team tags that do not match any known team in the competition
+                        # (store NULL rather than a misread or sponsor-glued tag).
+                        if comp_teams:
+                            for col_t, col_c in (
+                                ("blue_team", "blue_team_confidence"),
+                                ("red_team", "red_team_confidence"),
+                            ):
+                                raw_t = m_dict.get(col_t)
+                                if raw_t and not any(strict_tag_matches_team(str(raw_t), kt) for kt in comp_teams):
+                                    m_dict[col_t] = None
+                                    if col_c in m_dict:
+                                        m_dict[col_c] = None
+
                         bm = find_draftpicks_game_key(
                             ro_dp,
                             fp_picks=m_row["fp_picks"],
                             fp_full=m_row["fp_full"],
                             fp_unordered=m_row["fp_unordered"],
                             tournament_hint=tournament_hint,
-                            team_hints=(m_row["blue_team"], m_row["red_team"]),
+                            team_hints=(m_dict.get("blue_team"), m_dict.get("red_team")),
                         )
                         m_dict["draftpicks_game_key"] = bm.game_key
                         if bm.game_key is not None:
@@ -572,6 +660,25 @@ def export_to_vod_db(
                                 m_dict["tournament"] = bm.tournament
                             if not m_dict.get("match_date") and bm.date:
                                 m_dict["match_date"] = bm.date
+                            # Verify stored team tags also agree with the joined game's actual teams (T-0248).
+                            game_pair = [t for t in (bm.blue_team_name, bm.red_team_name) if t]
+                            if game_pair:
+                                for col_t, col_c, expected_side_team in (
+                                    ("blue_team", "blue_team_confidence", bm.blue_team_name),
+                                    ("red_team", "red_team_confidence", bm.red_team_name),
+                                ):
+                                    cur_t = m_dict.get(col_t)
+                                    if not cur_t:
+                                        continue
+                                    allowed = (
+                                        [expected_side_team]
+                                        if (bm.side_known == 1 and expected_side_team)
+                                        else game_pair
+                                    )
+                                    if not any(strict_tag_matches_team(str(cur_t), kt) for kt in allowed):
+                                        m_dict[col_t] = None
+                                        if col_c in m_dict:
+                                            m_dict[col_c] = None
 
                     with dst_conn:
                         for table in TABLE_NAMES:

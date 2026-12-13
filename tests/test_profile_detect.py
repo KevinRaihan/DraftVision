@@ -621,7 +621,17 @@ def test_t0177_pre_probed_auto_mode_never_wipes_draft_on_pre_overlay_frames(tmp_
             return []
 
         def read_crops_parallel(self, crops, **_kw):
-            return {k: [] for k in crops}
+            from draftvision.ocr.engines import OCRBox
+
+            out = {}
+            for k in crops:
+                if k == "blue_team_tag":
+                    out[k] = [OCRBox("ALP", 0.95, (2.0, 2.0, 30.0, 12.0))]
+                elif k == "red_team_tag":
+                    out[k] = [OCRBox("BET", 0.95, (2.0, 2.0, 30.0, 12.0))]
+                else:
+                    out[k] = []
+            return out
 
     db = tmp_path / "po.db"
     summary = analyze_match(

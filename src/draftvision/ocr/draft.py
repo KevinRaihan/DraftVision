@@ -2031,3 +2031,177 @@ def save_lineup_to_db(
         )
     conn.commit()
     return updated
+
+
+def read_top_bar_team_tags(
+    frame_bgr: np.ndarray,
+    profile: LayoutProfile,
+    *,
+    vision_engine: object,
+) -> Tuple[Optional[Tuple[str, float]], Optional[Tuple[str, float]]]:
+    """Read team tags from in-game `top_bar.blue_team_tag` / `red_team_tag` ROIs when configured (T-0248)."""
+    tb = profile.groups.get("top_bar") or {}
+    if "blue_team_tag" not in tb or "red_team_tag" not in tb:
+        return (None, None)
+    h, w = frame_bgr.shape[:2]
+    crops: Dict[str, np.ndarray] = {}
+    for key in ("blue_team_tag", "red_team_tag"):
+        x1, y1, x2, y2 = tb[key].to_pixels(w, h)
+        crops[key] = frame_bgr[y1:y2, x1:x2]
+    res: Dict[str, Sequence[OCRBox]] = vision_engine.read_crops_parallel(  # type: ignore[attr-defined]
+        crops, max_workers=2, upscale=3.0
+    )
+
+    def _clean(boxes: Sequence[OCRBox]) -> Optional[Tuple[str, float]]:
+        ascii_boxes = [b for b in boxes if b.text.strip() and b.text.strip().isascii()]
+        if not ascii_boxes:
+            return None
+        tag, conf = _select_draft_team_from_boxes(ascii_boxes)
+        if not tag or conf is None:
+            return None
+        return (tag, conf)
+
+    return (_clean(res.get("blue_team_tag", ())), _clean(res.get("red_team_tag", ())))
+
+
+def reconcile_team_tag(
+    draft_tag: Optional[str],
+    draft_conf: Optional[float],
+    other_screen_tags: Sequence[Tuple[str, str, Optional[float]]],
+    *,
+    known_teams: Optional[Iterable[str]] = None,
+) -> Tuple[Optional[str], Optional[float]]:
+    """Confirm a team tag across independent screens or a data-built competition list; else NULL (T-0248).
+
+    - When `known_teams` (built from DraftPicks DB data) is provided, only tags matching a known team
+      via `strict_tag_matches_team` are eligible; a contradiction between screens returns `(None, None)`.
+    - Otherwise, a tag is accepted only when at least 2 distinct screens (`draft`, `top_bar`, `lineup`,
+      `postgame`) agree on it. When a concise tag matches a longer variant (e.g. a full team name or a
+      tag with a glued sponsor word), the concise agreed tag is kept.
+    """
+    from draftvision.bridge import strict_tag_matches_team
+
+    all_reads: List[Tuple[str, str, Optional[float]]] = []
+    if draft_tag and draft_tag.strip():
+        all_reads.append(("draft", draft_tag.strip(), draft_conf))
+    for src, tag, conf in other_screen_tags:
+        if tag and tag.strip():
+            all_reads.append((src, tag.strip(), conf))
+    if not all_reads:
+        return (None, None)
+
+    src_rank = {"draft": 4, "top_bar": 3, "lineup": 2, "postgame": 1}
+
+    def _agree(a: str, b: str) -> bool:
+        return strict_tag_matches_team(a, b) or strict_tag_matches_team(b, a)
+
+    def _pick_cleanest(group: List[Tuple[str, str, Optional[float]]]) -> Tuple[str, Optional[float]]:
+        # Deduplicate per (source, upper-tag) keeping highest confidence per screen.
+        best_per_src_tag: Dict[Tuple[str, str], Tuple[str, str, Optional[float]]] = {}
+        for src, tag, conf in group:
+            k = (src, tag.upper())
+            prev = best_per_src_tag.get(k)
+            if prev is None or float(conf or 0.0) > float(prev[2] or 0.0):
+                best_per_src_tag[k] = (src, tag, conf)
+        dedup = list(best_per_src_tag.values())
+
+        def _cand_key(item: Tuple[str, str, Optional[float]]) -> Tuple[int, int, int, float, int]:
+            src, tag, conf = item
+            # Prefer a tag that strictly matches EVERY other reading in the agreeing group
+            # (strips sponsor words glued onto draft and keeps concise tags over full names).
+            strict_covers = sum(1 for _, other_t, _ in dedup if strict_tag_matches_team(tag, other_t))
+            exact_sources = len({s for s, t, _ in dedup if t.upper() == tag.upper()})
+            return (
+                strict_covers,
+                exact_sources,
+                src_rank.get(src, 0),
+                float(conf or 0.0),
+                -len(tag),
+            )
+
+        _, best_tag, best_conf = max(dedup, key=_cand_key)
+        return (best_tag, round(float(best_conf), 4) if best_conf is not None else None)
+
+    known_list = [k.strip() for k in (known_teams or ()) if k and k.strip()]
+    if known_list:
+        valid_with_teams: List[Tuple[Tuple[str, str, Optional[float]], frozenset[str]]] = []
+        for item in all_reads:
+            matched = frozenset(kt for kt in known_list if strict_tag_matches_team(item[1], kt))
+            if matched:
+                valid_with_teams.append((item, matched))
+        if not valid_with_teams:
+            return (None, None)
+
+        clusters: List[Tuple[List[Tuple[str, str, Optional[float]]], set[str]]] = []
+        for item, matched in valid_with_teams:
+            placed = False
+            for grp, team_set in clusters:
+                if (team_set & matched) or any(_agree(item[1], g[1]) for g in grp):
+                    grp.append(item)
+                    team_set.update(matched)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append(([item], set(matched)))
+
+        scored_k = [
+            (len({r[0] for r in grp}), max(float(r[2] or 0.0) for r in grp), grp)
+            for grp, _ in clusters
+        ]
+        max_src = max(s[0] for s in scored_k)
+        top_k = [s for s in scored_k if s[0] == max_src]
+        if len(top_k) > 1:
+            return (None, None)
+        return _pick_cleanest(top_k[0][2])
+
+    # Standalone mode (no external team list): require >= 2 distinct agreeing screens.
+    groups_by_idx: List[Tuple[int, List[Tuple[str, str, Optional[float]]]]] = []
+    for item in all_reads:
+        grp = [r for r in all_reads if _agree(item[1], r[1])]
+        n_src = len({r[0] for r in grp})
+        if n_src >= 2:
+            # If draft read a tag and this agreeing group excludes draft, require >= 0.70 confidence
+            # on the non-draft screens so low-confidence lookalike misreads cannot override draft.
+            has_draft_in_grp = any(r[0] == "draft" for r in grp)
+            if draft_tag and draft_tag.strip() and not has_draft_in_grp:
+                by_s: Dict[str, float] = {}
+                for s_name, _, s_conf in grp:
+                    by_s[s_name] = max(by_s.get(s_name, 0.0), float(s_conf or 0.0))
+                if sum(1 for c_val in by_s.values() if c_val >= 0.70) < 2:
+                    continue
+            groups_by_idx.append((n_src, grp))
+
+    if not groups_by_idx:
+        return (None, None)
+
+    # Collapse equivalent agreeing groups (those sharing an agreed reading).
+    merged_groups: List[List[Tuple[str, str, Optional[float]]]] = []
+    for _, grp in groups_by_idx:
+        g_tags = {r[1].upper() for r in grp}
+        target = next(
+            (mg for mg in merged_groups if any(r[1].upper() in g_tags for r in mg)),
+            None,
+        )
+        if target is None:
+            merged_groups.append(list(grp))
+        else:
+            seen = {(r[0], r[1].upper(), r[2]) for r in target}
+            for r in grp:
+                k = (r[0], r[1].upper(), r[2])
+                if k not in seen:
+                    target.append(r)
+                    seen.add(k)
+
+    scored = [
+        (len({r[0] for r in mg}), any(r[0] == "draft" for r in mg), mg)
+        for mg in merged_groups
+    ]
+    max_src = max(s[0] for s in scored)
+    top = [s for s in scored if s[0] == max_src]
+    if len(top) > 1:
+        # Prefer the group that includes the draft screen if uniquely one does; otherwise ambiguous -> NULL.
+        with_draft = [s for s in top if s[1]]
+        if len(with_draft) == 1:
+            return _pick_cleanest(with_draft[0][2])
+        return (None, None)
+    return _pick_cleanest(top[0][2])
