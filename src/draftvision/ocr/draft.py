@@ -972,6 +972,7 @@ def parse_draft_frame(
         crops[team_key] = frame_bgr[y1:y2, x1:x2]
 
     card_crops: Dict[str, np.ndarray] = {}
+    card_unpicked: Dict[str, bool] = {}
     is_bottom_dock = profile.draft_layout == "bottom_dock"
     is_vertical_hero = profile.draft_card_style == "vertical_hero"
     for side in ("blue", "red"):
@@ -982,8 +983,18 @@ def parse_draft_frame(
             card_crops[f"{side}_card_{idx}"] = card
             if is_vertical_hero:
                 ch, cw = card.shape[:2]
-                vstrip = card[int(ch * 0.02) : int(ch * 0.78), 0 : max(8, int(cw * 0.24))]
-                crops[f"{side}_vhero_{idx}"] = cv2.rotate(vstrip, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                portrait_top = card[: int(ch * 0.78), :]
+                hsv_top = cv2.cvtColor(portrait_top, cv2.COLOR_BGR2HSV) if portrait_top.size > 0 else None
+                wf = (
+                    float(((hsv_top[:, :, 1] < 30) & (hsv_top[:, :, 2] > 215)).mean())
+                    if hsv_top is not None
+                    else 0.0
+                )
+                is_blank_card = wf >= 0.30
+                card_unpicked[f"{side}_card_{idx}"] = is_blank_card
+                if not is_blank_card:
+                    vstrip = card[int(ch * 0.02) : int(ch * 0.78), 0 : max(8, int(cw * 0.24))]
+                    crops[f"{side}_vhero_{idx}"] = cv2.rotate(vstrip, cv2.ROTATE_90_COUNTERCLOCKWISE)
                 crops[f"{side}_footer_{idx}"] = card[int(ch * 0.80) :, :]
             elif is_bottom_dock:
                 footer_y = int(card.shape[0] * 0.78)
@@ -1015,7 +1026,7 @@ def parse_draft_frame(
                         hero_conf = round(hb.confidence * h_mult, 4)
                         match_kind = h_kind
                         break
-                if hero is None:
+                if hero is None and not card_unpicked.get(f"{side}_card_{idx}", False):
                     # Active-pick card expansion can shift vertical labels slightly right past 24% width (T-0177).
                     card_v = card_crops[f"{side}_card_{idx}"]
                     ch_v, cw_v = card_v.shape[:2]

@@ -237,10 +237,17 @@ def test_t0213_empty_vision_when_other_reader_sees_text_retries_and_marks_incomp
 
 
 def test_t0213_empty_vision_on_hud_cards_marks_incomplete(tmp_path, monkeypatch, caplog):
-    """When Vision succeeds on draft then returns nothing on HUD cards while RapidOCR sees text,
-    retries fail and the run is flagged incomplete instead of storing 0/10 HUD slots silently."""
+    """T-0213 / T-0247: When Vision succeeds on draft then returns nothing on HUD cards while
+    RapidOCR sees text, retries and worker restarts fire, an error is logged, hud_cards stays NULL
+    (0/10 slots), and the rest of the game (draft + gameplay) is kept in the DB per ADR-0007."""
 
     class _DraftOkHudEmptyVision:
+        def __init__(self) -> None:
+            self.restarts = 0
+
+        def restart(self) -> None:
+            self.restarts += 1
+
         def read_boxes(self, crop_bgr, *, upscale: float = 1.0):
             return []
 
@@ -274,6 +281,7 @@ def test_t0213_empty_vision_on_hud_cards_marks_incomplete(tmp_path, monkeypatch,
     monkeypatch.setattr(pipeline, "stream_frames", lambda *a, **kw: iter(frames))
     monkeypatch.setattr(pipeline, "observe_frame", _obs)
 
+    eng = _DraftOkHudEmptyVision()
     db_path = tmp_path / "hud_fail.db"
     summary = pipeline.analyze_match(
         "fake.mp4",
@@ -288,14 +296,22 @@ def test_t0213_empty_vision_on_hud_cards_marks_incomplete(tmp_path, monkeypatch,
         enable_minimap=False,
         enable_draft=True,
         enable_postgame=False,
-        vision_engine=_DraftOkHudEmptyVision(),
+        vision_engine=eng,
         rapid_engine=_FakeRapid(hits_per_table=0, see_lines=True),
     )
-    assert summary.incomplete is True
-    assert summary.error is not None and "hud_cards" in summary.error
+    assert summary.incomplete is False
+    assert summary.error is None
     assert summary.vision_retries == 2
+    assert eng.restarts >= 2
     assert summary.vision_empty_reads >= 30
-    assert not db_path.exists()
+    assert summary.hud_slot_map_resolved == 0
+    assert db_path.exists()
+    conn = sqlite3.connect(db_path)
+    igns = [r[0] for r in conn.execute("SELECT ign FROM vod_players WHERE ign IS NOT NULL").fetchall()]
+    hud_slots = [r[0] for r in conn.execute("SELECT hud_slot FROM vod_players WHERE hud_slot IS NOT NULL").fetchall()]
+    conn.close()
+    assert igns == ["V1PER"]
+    assert hud_slots == []
     assert "hud_cards" in caplog.text
 
 
@@ -335,3 +351,255 @@ def test_t0213_genuinely_blank_frame_does_not_retry_or_flag_incomplete(tmp_path,
     assert summary.error is None
     assert summary.vision_retries == 0
     assert summary.vision_empty_reads > 0
+
+
+def test_t0247_apple_vision_engine_auto_restarts_after_consecutive_empty_reads(monkeypatch):
+    """T-0247: AppleVisionEngine restarts its worker after `empty_restart_threshold` consecutive
+    empty reads, and resets the streak whenever any read returns text."""
+    import sys
+    import types
+
+    calls = {"n": 0}
+
+    class _FakeOCR:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def recognize(self, px=False):
+            calls["n"] += 1
+            # Calls 1..3 empty -> triggers restart at 3; call 4 returns text -> resets streak.
+            if calls["n"] <= 3:
+                return []
+            if calls["n"] == 4:
+                return [("Kaelen", 0.96, (1.0, 2.0, 40.0, 14.0))]
+            return []
+
+    fake_mod = types.SimpleNamespace(ocrmac=types.SimpleNamespace(OCR=_FakeOCR))
+    monkeypatch.setitem(sys.modules, "ocrmac", fake_mod)
+
+    eng = AppleVisionEngine(use_worker=False, empty_restart_threshold=3)
+    img = np.full((24, 60, 3), 120, dtype=np.uint8)
+    assert eng.read_boxes(img) == []
+    assert eng.read_boxes(img) == []
+    assert eng.restarts == 0
+    assert eng.read_boxes(img) == []
+    assert eng.restarts == 1
+    assert eng.consecutive_empty_reads == 0
+    assert len(eng.read_boxes(img)) == 1
+    assert eng.consecutive_empty_reads == 0
+    assert eng.read_boxes(img) == []
+    assert eng.read_boxes(img) == []
+    assert eng.restarts == 1
+
+
+def test_t0247_silent_after_n_calls_recovers_on_restart_and_stores_postgame(tmp_path, monkeypatch):
+    """T-0247: a fake Vision engine that goes silent after N calls recovers when restarted
+    and stores postgame rows without discarding the game."""
+
+    class _SilentAfterNVision:
+        def __init__(self, silent_after: int) -> None:
+            self.silent_after = silent_after
+            self.calls_since_restart = 0
+            self.restarts = 0
+
+        def restart(self) -> None:
+            self.restarts += 1
+            self.calls_since_restart = 0
+
+        def read_boxes(self, crop_bgr, *, upscale: float = 1.0) -> List[OCRBox]:
+            self.calls_since_restart += 1
+            if self.calls_since_restart > self.silent_after:
+                return []
+            return [
+                OCRBox(text="V1PER", confidence=0.96, bbox=(120.0, 75.0, 60.0, 18.0)),
+                OCRBox(text="6/1/5", confidence=0.95, bbox=(360.0, 75.0, 50.0, 16.0)),
+                OCRBox(text="14.2K", confidence=0.94, bbox=(460.0, 75.0, 50.0, 16.0)),
+            ]
+
+        def read_crops_parallel(self, crops: Dict[str, np.ndarray], *, max_workers: int = 4, upscale: float = 1.0):
+            self.calls_since_restart += 1
+            if self.calls_since_restart > self.silent_after:
+                return {k: [] for k in sorted(crops)}
+            out: Dict[str, List[OCRBox]] = {}
+            for k in sorted(crops):
+                if k == "blue_footer_0":
+                    out[k] = [OCRBox(text="V1PER", confidence=0.97, bbox=(2.0, 2.0, 30.0, 10.0))]
+                elif k == "red_footer_0":
+                    out[k] = [OCRBox(text="Talen", confidence=0.99, bbox=(2.0, 2.0, 30.0, 10.0))]
+                elif k == "blue_team_name":
+                    out[k] = [OCRBox(text="SOL", confidence=0.98, bbox=(2.0, 2.0, 30.0, 10.0))]
+                elif k == "red_team_name":
+                    out[k] = [OCRBox(text="LUN", confidence=0.98, bbox=(2.0, 2.0, 30.0, 10.0))]
+                else:
+                    out[k] = []
+            return out
+
+    cat = tmp_path / "catalog.json"
+    cat.write_text(json.dumps({"heroes": []}))
+    blank = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+    frames = [
+        Frame(0, 0.0, blank),
+        Frame(1, 10.0, blank),
+        Frame(2, 20.0, blank),
+        Frame(3, 30.0, blank),
+        Frame(4, 40.0, blank),
+    ]
+
+    def _obs(img, profile, clock_reader, *, frame_idx, vod_time_s, text_reader=None, replay_reader=None):
+        if frame_idx == 0:
+            return SceneObservation(frame_idx=0, vod_time_s=vod_time_s, has_draft_ui=True)
+        if frame_idx == 4:
+            return SceneObservation(frame_idx=4, vod_time_s=vod_time_s, has_postgame_ui=True)
+        return SceneObservation(
+            frame_idx=frame_idx,
+            vod_time_s=vod_time_s,
+            has_minimap=True,
+            clock_s=60.0 + frame_idx * 10.0,
+            clock_confidence=0.95,
+        )
+
+    from draftvision.ocr.postgame import PostGamePlayerRow, PostGameResult
+
+    def _fake_parse_postgame(img, profile, *, vision_engine=None, **kw):
+        boxes = vision_engine.read_boxes(img[:60, :60]) if vision_engine is not None else []
+        if not boxes:
+            return PostGameResult([], None, None, None, None, None, None)
+        return PostGameResult(
+            rows=[
+                PostGamePlayerRow(
+                    side="blue",
+                    slot=0,
+                    ign="V1PER",
+                    hero=None,
+                    kills=6,
+                    deaths=1,
+                    assists=5,
+                    gold=14200,
+                    confidence=0.95,
+                    field_confidences={"ign": 0.96, "kills": 0.95, "deaths": 0.95, "assists": 0.95, "gold": 0.94},
+                )
+            ],
+            winner_side="blue",
+            blue_kills=6,
+            red_kills=1,
+            blue_gold=14200,
+            red_gold=9100,
+            reconciled_with_hud=None,
+        )
+
+    monkeypatch.setattr(pipeline, "stream_frames", lambda *a, **kw: iter(frames))
+    monkeypatch.setattr(pipeline, "observe_frame", _obs)
+    monkeypatch.setattr(pipeline, "parse_postgame_frame", _fake_parse_postgame)
+
+    # Goes silent after 1 call (draft succeeds, then hud_cards/postgame go silent until restart() resets it).
+    eng = _SilentAfterNVision(silent_after=1)
+    db_path = tmp_path / "t0247_recover.db"
+    summary = pipeline.analyze_match(
+        "fake.mp4",
+        profile_path=str(REPO_ROOT / "profiles" / "m6_world.yaml"),
+        db_path=db_path,
+        match_id="m247_ok",
+        fps=0.1,
+        catalog_path=cat,
+        heroes_dir=tmp_path / "no_heroes",
+        enable_spells=False,
+        enable_items=False,
+        enable_minimap=False,
+        enable_draft=True,
+        enable_postgame=True,
+        vision_engine=eng,
+        rapid_engine=_FakeRapid(hits_per_table=5, see_lines=True),
+    )
+    assert summary.incomplete is False
+    assert summary.error is None
+    assert eng.restarts >= 1
+    assert summary.postgame_frames_parsed == 1
+    assert db_path.exists()
+    conn = sqlite3.connect(db_path)
+    pg_rows = conn.execute("SELECT kills, deaths, assists, gold FROM vod_player_postgame").fetchall()
+    conn.close()
+    assert pg_rows == [(6, 1, 5, 14200)]
+
+
+def test_t0247_permanently_silent_postgame_stores_screen_null_and_keeps_rest_of_game(tmp_path, monkeypatch, caplog):
+    """T-0247: if Vision stays silent on postgame even after restarting the worker and retrying,
+    store postgame as NULL (0 postgame rows) and keep the rest of the game (draft + gameplay)."""
+
+    class _PostgameDeadVision:
+        def __init__(self) -> None:
+            self.restarts = 0
+
+        def restart(self) -> None:
+            self.restarts += 1
+
+        def read_boxes(self, crop_bgr, *, upscale: float = 1.0) -> List[OCRBox]:
+            return []
+
+        def read_crops_parallel(self, crops: Dict[str, np.ndarray], *, max_workers: int = 4, upscale: float = 1.0):
+            if "blue_footer_0" in crops:
+                return {
+                    k: ([OCRBox(text="V1PER", confidence=0.97, bbox=(2.0, 2.0, 30.0, 10.0))] if k == "blue_footer_0" else [])
+                    for k in sorted(crops)
+                }
+            return {k: [] for k in sorted(crops)}
+
+    caplog.set_level(logging.ERROR, logger="draftvision.pipeline")
+    cat = tmp_path / "catalog.json"
+    cat.write_text(json.dumps({"heroes": []}))
+    blank = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+    frames = [
+        Frame(0, 0.0, blank),
+        Frame(1, 10.0, blank),
+        Frame(2, 20.0, blank),
+        Frame(3, 30.0, blank),
+        Frame(4, 40.0, blank),
+    ]
+
+    def _obs(img, profile, clock_reader, *, frame_idx, vod_time_s, text_reader=None, replay_reader=None):
+        if frame_idx == 0:
+            return SceneObservation(frame_idx=0, vod_time_s=vod_time_s, has_draft_ui=True)
+        if frame_idx == 4:
+            return SceneObservation(frame_idx=4, vod_time_s=vod_time_s, has_postgame_ui=True)
+        return SceneObservation(
+            frame_idx=frame_idx,
+            vod_time_s=vod_time_s,
+            has_minimap=True,
+            clock_s=60.0 + frame_idx * 10.0,
+            clock_confidence=0.95,
+        )
+
+    monkeypatch.setattr(pipeline, "stream_frames", lambda *a, **kw: iter(frames))
+    monkeypatch.setattr(pipeline, "observe_frame", _obs)
+
+    eng = _PostgameDeadVision()
+    db_path = tmp_path / "t0247_null_pg.db"
+    summary = pipeline.analyze_match(
+        "fake.mp4",
+        profile_path=str(REPO_ROOT / "profiles" / "m6_world.yaml"),
+        db_path=db_path,
+        match_id="m247_pg_null",
+        fps=0.1,
+        catalog_path=cat,
+        heroes_dir=tmp_path / "no_heroes",
+        enable_spells=False,
+        enable_items=False,
+        enable_minimap=False,
+        enable_draft=True,
+        enable_postgame=True,
+        vision_engine=eng,
+        rapid_engine=_FakeRapid(hits_per_table=5, see_lines=True),
+    )
+    assert summary.incomplete is False
+    assert summary.error is None
+    assert eng.restarts >= 2
+    assert summary.postgame_frames_parsed == 0
+    assert db_path.exists()
+    conn = sqlite3.connect(db_path)
+    pg_count = conn.execute("SELECT COUNT(*) FROM vod_player_postgame").fetchone()[0]
+    draft_igns = [r[0] for r in conn.execute("SELECT ign FROM vod_players WHERE ign IS NOT NULL").fetchall()]
+    hud_count = conn.execute("SELECT COUNT(*) FROM vod_hud_frames WHERE is_valid = 1").fetchone()[0]
+    conn.close()
+    assert pg_count == 0
+    assert draft_igns == ["V1PER"]
+    assert hud_count >= 1
+    assert "postgame" in caplog.text

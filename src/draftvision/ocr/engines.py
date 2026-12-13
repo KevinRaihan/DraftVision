@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
+import pickle
 import re
+import struct
+import subprocess
+import sys
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -401,7 +406,12 @@ class RapidOCREngine:
 
 
 class AppleVisionEngine:
-    """Tier 3 Apple Vision (`ocrmac`, `.accurate`) for Draft IGNs and Post-Game tables."""
+    """Tier 3 Apple Vision (`ocrmac`, `.accurate`) for Draft IGNs and Post-Game tables.
+
+    Uses a dedicated restartable worker subprocess on macOS (`use_worker=True`) so ObjC
+    autorelease pools stay bounded and a silent Vision session can be restarted cleanly
+    into a fresh OS process without restarting DraftVision (T-0247).
+    """
 
     def __init__(
         self,
@@ -409,19 +419,122 @@ class AppleVisionEngine:
         recognition_level: str = "accurate",
         unit: str = "line",
         confidence_threshold: float = 0.0,
+        use_worker: bool = True,
+        empty_restart_threshold: int = 12,
     ) -> None:
         self.recognition_level = recognition_level
         self.unit = unit
         self.confidence_threshold = confidence_threshold
+        self.use_worker = use_worker
+        self.empty_restart_threshold = max(1, int(empty_restart_threshold))
         self.total_reads: int = 0
         self.empty_reads: int = 0
+        self.consecutive_empty_reads: int = 0
+        self.restarts: int = 0
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        atexit.register(self.close)
 
-    def read_boxes(self, crop_bgr: np.ndarray, *, upscale: float = 1.0) -> List[OCRBox]:
-        if crop_bgr is None or crop_bgr.size == 0:
-            return []
+    def _should_use_worker(self) -> bool:
+        if not self.use_worker or sys.platform != "darwin":
+            return False
+        # Allow unit tests that monkeypatch sys.modules["ocrmac"] to run in-process deterministically.
+        mod = sys.modules.get("ocrmac")
+        if mod is not None and getattr(mod, "__file__", None) is None:
+            return False
+        return True
+
+    def _start_worker(self) -> subprocess.Popen[bytes]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._proc = subprocess.Popen(
+            [sys.executable, "-m", "draftvision.ocr.vision_worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        return self._proc
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            if proc.stdout is not None and not proc.stdout.closed:
+                proc.stdout.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+
+    def restart(self) -> None:
+        """Terminate and reset the Vision worker process so the next read gets a fresh Vision session (T-0247)."""
+        self.close()
+        self.consecutive_empty_reads = 0
+        self.restarts += 1
+
+    @staticmethod
+    def _read_exact(stream: Any, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = stream.read(n - len(buf))
+            if not chunk:
+                return b""
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_boxes_in_worker(self, crop_bgr: np.ndarray, *, upscale: float) -> List[OCRBox]:
+        contig = np.ascontiguousarray(crop_bgr)
+        req = {
+            "shape": contig.shape,
+            "dtype": str(contig.dtype),
+            "bytes": contig.tobytes(),
+            "upscale": float(upscale),
+            "recognition_level": self.recognition_level,
+            "unit": self.unit,
+            "confidence_threshold": self.confidence_threshold,
+        }
+        payload = pickle.dumps(req, protocol=pickle.HIGHEST_PROTOCOL)
+        for attempt in range(2):
+            proc = self._start_worker()
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(struct.pack(">I", len(payload)))
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+                hdr = self._read_exact(proc.stdout, 4)
+                if not hdr:
+                    raise EOFError("vision worker closed stdout")
+                (resp_len,) = struct.unpack(">I", hdr)
+                resp_bytes = self._read_exact(proc.stdout, resp_len)
+                if not resp_bytes:
+                    raise EOFError("vision worker truncated response")
+                status, data = pickle.loads(resp_bytes)
+                if status != "ok":
+                    raise RuntimeError(f"vision worker error: {data}")
+                return [OCRBox(text=t, confidence=c, bbox=b) for t, c, b in data]
+            except Exception:
+                self.restart()
+                if attempt == 1:
+                    return []
+        return []
+
+    def _read_boxes_in_process(self, crop_bgr: np.ndarray, *, upscale: float) -> List[OCRBox]:
         from ocrmac import ocrmac
 
-        self.total_reads += 1
         img = crop_bgr
         if upscale != 1.0:
             img = cv2.resize(
@@ -452,8 +565,25 @@ class AppleVisionEngine:
             bh = max(0.0, y2 - y1)
             boxes.append(OCRBox(text=cleaned, confidence=float(conf), bbox=(max(0.0, x1), max(0.0, y1), bw, bh)))
         boxes.sort(key=lambda b: (round(b.bbox[1] / 12.0), b.bbox[0]))
+        return boxes
+
+    def read_boxes(self, crop_bgr: np.ndarray, *, upscale: float = 1.0) -> List[OCRBox]:
+        if crop_bgr is None or crop_bgr.size == 0:
+            return []
+
+        self.total_reads += 1
+        if self._should_use_worker():
+            boxes = self._read_boxes_in_worker(crop_bgr, upscale=upscale)
+        else:
+            boxes = self._read_boxes_in_process(crop_bgr, upscale=upscale)
+
         if not boxes:
             self.empty_reads += 1
+            self.consecutive_empty_reads += 1
+            if self.consecutive_empty_reads >= self.empty_restart_threshold:
+                self.restart()
+        else:
+            self.consecutive_empty_reads = 0
         return boxes
 
     def read_crops_parallel(
