@@ -908,3 +908,112 @@ def test_t0249_results_portrait_rejects_low_margin_and_portrait_teammate_collisi
     )
     assert pg_text.rows[0].hero == "Aerok"
     assert pg_text.rows[1].hero is None  # 0.665 < 0.75 on text-printed results screen -> NULL
+
+
+def test_t0251_reconcile_played_heroes_five_distinct_picks_and_results_wins():
+    """T-0251: each side's 5 played heroes must be 5 distinct heroes from its draft picks;
+    results beats HUD on disagreement, invalid/colliding heroes store NULL."""
+    from draftvision.ocr.postgame import reconcile_played_heroes
+
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m251', 'mpl_id_s16_gf')")
+
+    blue_picks = ["Aerok", "Bramel", "Cirav", "Dornix", "Elyna"]
+    red_picks = ["Faelor", "Gorin", "Halix", "Ivara", "Jorun"]
+
+    # Blue: HUD shifted slot 1 onto Aerok (duplicate of slot 0!), and slot 2 onto enemy Faelor.
+    # Results has the true distinct heroes for slots 0..3, and slot 4 has an invalid non-pick "Outsider".
+    blue_hud = ["Aerok", "Aerok", "Faelor", "Dornix", "Elyna"]
+    blue_pg = ["Aerok", "Bramel", "Cirav", "Dornix", "Outsider"]
+    for i in range(5):
+        conn.execute(
+            "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence, draft_hero, draft_hero_confidence, hero, hero_confidence) "
+            "VALUES ('m251', 'blue', ?, ?, 0.99, ?, 0.95, ?, 0.85)",
+            (i, f"BlueP{i}", blue_picks[i], blue_hud[i]),
+        )
+        conn.execute(
+            "INSERT INTO vod_player_postgame (match_id, side, slot, hero, kills, deaths, assists, confidence) "
+            "VALUES ('m251', 'blue', ?, ?, 2, 1, 3, 0.95)",
+            (i, blue_pg[i]),
+        )
+
+    # Red: no results screen on slots 1..4; HUD collided slot 1 & slot 2 on Gorin; slot 3 collides with results slot 0 (Faelor).
+    red_hud = ["Faelor", "Gorin", "Gorin", "Faelor", "Jorun"]
+    for i in range(5):
+        conn.execute(
+            "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence, draft_hero, draft_hero_confidence, hero, hero_confidence) "
+            "VALUES ('m251', 'red', ?, ?, 0.99, ?, 0.95, ?, 0.85)",
+            (i, f"RedP{i}", red_picks[i], red_hud[i]),
+        )
+    conn.execute(
+        "INSERT INTO vod_player_postgame (match_id, side, slot, hero, kills, deaths, assists, confidence) "
+        "VALUES ('m251', 'red', 0, 'Faelor', 5, 1, 4, 0.98)"
+    )
+    conn.commit()
+
+    reconcile_played_heroes(conn, "m251")
+
+    b_out = [
+        r[0]
+        for r in conn.execute(
+            "SELECT hero FROM vod_players WHERE match_id='m251' AND side='blue' ORDER BY slot"
+        ).fetchall()
+    ]
+    r_out = [
+        r[0]
+        for r in conn.execute(
+            "SELECT hero FROM vod_players WHERE match_id='m251' AND side='red' ORDER BY slot"
+        ).fetchall()
+    ]
+    conn.close()
+
+    # Blue: results beat shifted HUD on slots 1-2; invalid non-pick "Outsider" on slot 4 -> NULL.
+    assert b_out == ["Aerok", "Bramel", "Cirav", "Dornix", None]
+    # Red: results slot 0 keeps Faelor while colliding HUD slot 3 -> NULL; HUD-vs-HUD collision on Gorin -> both NULL; Jorun kept.
+    assert r_out == ["Faelor", None, None, None, "Jorun"]
+    # Zero duplicates on either side!
+    for side_out in (b_out, r_out):
+        non_null = [h for h in side_out if h is not None]
+        assert len(non_null) == len(set(non_null))
+
+
+def test_t0251_backfill_uses_verified_slot_mapping_and_skips_ambiguous_rows():
+    """T-0251: backfill_players_from_postgame must never write an unmatched row onto raw row.slot."""
+    from draftvision.ocr.postgame import PostGamePlayerRow, PostGameResult
+
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m251_bf', 'mpl_id_s16_gf')")
+    picks = ["Aerok", "Bramel", "Cirav", "Dornix", "Elyna"]
+    igns = ["Vexlor", "Kestrel", "Solvik", "Tarox", "Nolir"]
+    for i in range(5):
+        conn.execute(
+            "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence, draft_hero, draft_hero_confidence, hero, hero_confidence) "
+            "VALUES ('m251_bf', 'blue', ?, ?, 0.99, ?, 0.95, ?, 0.90)",
+            (i, igns[i], picks[i], picks[i]),
+        )
+    conn.commit()
+
+    # Post-game rows 0 and 1 have garbled IGNs and no unique hero match; rows 2..4 match IGNs.
+    pg = PostGameResult(
+        rows=[
+            PostGamePlayerRow("blue", 0, ign="GARBLED_X", hero="Bramel", kills=1, deaths=1, assists=1, confidence=0.9),
+            PostGamePlayerRow("blue", 1, ign="GARBLED_Y", hero="Bramel", kills=1, deaths=1, assists=1, confidence=0.9),
+            PostGamePlayerRow("blue", 2, ign="Solvik", hero="Cirav", kills=2, deaths=1, assists=2, confidence=0.95),
+            PostGamePlayerRow("blue", 3, ign="Tarox", hero="Dornix", kills=3, deaths=1, assists=2, confidence=0.95),
+            PostGamePlayerRow("blue", 4, ign="Nolir", hero="Elyna", kills=4, deaths=1, assists=2, confidence=0.95),
+        ],
+        blue_kills=11, red_kills=None, blue_gold=None, red_gold=None,
+        winner_side=None, reconciled_with_hud=None,
+    )
+    save_postgame_to_db(conn, "m251_bf", pg)
+    b_out = [
+        r[0]
+        for r in conn.execute(
+            "SELECT hero FROM vod_players WHERE match_id='m251_bf' AND side='blue' ORDER BY slot"
+        ).fetchall()
+    ]
+    conn.close()
+    # Zero duplicate Bramels across slots 0 and 1!
+    non_null = [h for h in b_out if h is not None]
+    assert len(non_null) == len(set(non_null))
+    assert b_out[2:] == ["Cirav", "Dornix", "Elyna"]

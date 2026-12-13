@@ -711,6 +711,9 @@ def export_to_vod_db(
                                 [tuple(r[c] for c in t_cols) for r in src_rows],
                             )
                             rows_exported[table] += len(src_rows)
+                        from draftvision.ocr.postgame import reconcile_played_heroes
+
+                        reconcile_played_heroes(dst_conn, mid, commit=False)
                     matches_exported += 1
             finally:
                 src_conn.close()

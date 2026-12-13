@@ -1123,7 +1123,7 @@ def save_postgame_to_db(
             ),
         )
     if backfill_players:
-        backfill_players_from_postgame(conn, match_id, result, commit=False)
+        backfill_players_from_postgame(conn, match_id, result, slot_mapping=slot_mapping, commit=False)
     conn.commit()
     return slot_mapping
 
@@ -1181,35 +1181,26 @@ def backfill_players_from_postgame(
     match_id: str,
     result: PostGameResult,
     *,
+    slot_mapping: Optional[Dict[Tuple[str, int], Tuple[Optional[int], Optional[str]]]] = None,
     commit: bool = True,
 ) -> int:
-    """Backfill final post-swap heroes into `vod_players` (matched by IGN when present) and recompute fingerprints."""
-    existing = conn.execute(
-        "SELECT side, slot, ign FROM vod_players WHERE match_id = ?",
-        (match_id,),
-    ).fetchall()
-    existing_by_side: Dict[str, List[Tuple[int, Optional[str]]]] = {"blue": [], "red": []}
-    for side, slot, ign in existing:
-        existing_by_side[side].append((int(slot), ign))
-
+    """Backfill final post-swap heroes into `vod_players` aligned to verified slots and enforce 5 distinct team picks (T-0251)."""
+    mapping = (
+        slot_mapping
+        if slot_mapping is not None
+        else _resolve_postgame_row_slots(conn, match_id, result.rows)
+    )
     updated = 0
-    used_by_side: Dict[str, set[int]] = {"blue": set(), "red": set()}
     for row in result.rows:
         if row.hero is None and row.ign is None:
             continue
-        target_slot = row.slot
-        canonical_ign = row.ign
-        side_existing = existing_by_side.get(row.side, [])
-        if row.ign and side_existing:
-            m_slot, m_ign = _match_postgame_ign_to_known(
-                row.ign,
-                side_existing,
-                used_slots=used_by_side[row.side],
-            )
-            if m_slot is not None:
-                target_slot = m_slot
-                canonical_ign = m_ign or row.ign
-        used_by_side[row.side].add(target_slot)
+        mapped = mapping.get((row.side, row.slot))
+        if mapped is None:
+            continue
+        target_slot, canonical_ign = mapped
+        if target_slot is None:
+            continue
+        canonical_ign = canonical_ign or row.ign
 
         hero_conf = row.field_confidences.get("hero", row.confidence) if row.hero is not None else None
         ign_conf = row.field_confidences.get("ign", row.confidence) if canonical_ign is not None else None
@@ -1231,9 +1222,160 @@ def backfill_players_from_postgame(
         )
         updated += 1
 
-    # Recompute canonical fingerprints from final post-swap vod_players + bans.
+    reconcile_played_heroes(conn, match_id, commit=commit)
+    return updated
+
+
+def reconcile_played_heroes(
+    conn: sqlite3.Connection,
+    match_id: str,
+    *,
+    commit: bool = True,
+) -> None:
+    """Enforce that each side's played heroes in `vod_players.hero` are 5 distinct heroes from that side's picks (T-0251).
+
+    - When HUD/lineup `vod_players.hero` and results `vod_player_postgame.hero` disagree, prefer
+      results when valid (in that team's picks when 5 picks are known and not in the opponent's picks),
+      otherwise store NULL.
+    - Never store the same played hero twice on one side: if a results hero collides with a HUD-only
+      hero on another slot, keep results and NULL the HUD slot; if two slots from the same source
+      collide on a hero, NULL both.
+    """
+    p_rows = conn.execute(
+        "SELECT side, slot, draft_hero, hero, hero_confidence FROM vod_players WHERE match_id = ? ORDER BY side, slot",
+        (match_id,),
+    ).fetchall()
+    if not p_rows:
+        return
+
+    pg_rows = conn.execute(
+        "SELECT side, slot, hero, confidence, field_confidences_json FROM vod_player_postgame WHERE match_id = ?",
+        (match_id,),
+    ).fetchall()
+    pg_by_key: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float]]] = {}
+    for side, slot, pg_h, pg_c, fc_json in pg_rows:
+        h_conf: Optional[float] = float(pg_c) if pg_c is not None else None
+        if fc_json:
+            try:
+                fc = json.loads(fc_json)
+                if isinstance(fc, dict) and fc.get("hero") is not None:
+                    h_conf = float(fc["hero"])
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+        pg_by_key[(str(side), int(slot))] = (str(pg_h) if pg_h else None, h_conf)
+
+    # Collect each team's draft pick pool from vod_players.draft_hero and DRAFT_PICK events.
+    picks_by_side: Dict[str, set[str]] = {"blue": set(), "red": set()}
+    players_by_side: Dict[str, List[Tuple[int, Optional[str], Optional[str], Optional[float]]]] = {
+        "blue": [],
+        "red": [],
+    }
+    for side, slot, d_hero, h_hero, h_conf in p_rows:
+        s_str = str(side)
+        if s_str not in players_by_side:
+            continue
+        players_by_side[s_str].append(
+            (
+                int(slot),
+                str(d_hero) if d_hero else None,
+                str(h_hero) if h_hero else None,
+                float(h_conf) if h_conf is not None else None,
+            )
+        )
+        if d_hero:
+            picks_by_side[s_str].add(str(d_hero))
+
+    ev_picks = conn.execute(
+        "SELECT side, actor_hero FROM vod_events WHERE match_id = ? AND event_type = 'DRAFT_PICK' AND actor_hero IS NOT NULL",
+        (match_id,),
+    ).fetchall()
+    for side, ev_h in ev_picks:
+        s_str = str(side)
+        if s_str in picks_by_side and ev_h:
+            picks_by_side[s_str].add(str(ev_h))
+
+    # Map (side, slot) -> (hero, conf, source) where source is 'results' | 'hud' | None
+    resolved: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float], Optional[str]]] = {}
+    for side in ("blue", "red"):
+        opp = "red" if side == "blue" else "blue"
+        team_picks = picks_by_side[side]
+        opp_picks = picks_by_side[opp]
+        strict_pool = len(team_picks) == 5
+
+        def _is_valid_for_side(
+            hero_name: Optional[str],
+            _tp: set[str] = team_picks,
+            _op: set[str] = opp_picks,
+            _sp: bool = strict_pool,
+        ) -> bool:
+            if not hero_name:
+                return False
+            if _sp and hero_name not in _tp:
+                return False
+            if hero_name in _op and hero_name not in _tp:
+                return False
+            return True
+
+        side_chosen: Dict[int, Tuple[Optional[str], Optional[float], Optional[str]]] = {}
+        for slot, _d_hero, hud_h, hud_c in players_by_side[side]:
+            pg_h, pg_c = pg_by_key.get((side, slot), (None, None))
+            if pg_h is not None:
+                if _is_valid_for_side(pg_h):
+                    side_chosen[slot] = (pg_h, pg_c, "results")
+                else:
+                    # Results hero contradicts this team's picks -> NULL (never fall back to a contradictory HUD hero).
+                    side_chosen[slot] = (None, None, None)
+            elif _is_valid_for_side(hud_h):
+                side_chosen[slot] = (hud_h, hud_c, "hud")
+            else:
+                side_chosen[slot] = (None, None, None)
+
+        # Enforce 5 distinct played heroes on this side: zero duplicates allowed.
+        by_hero: Dict[str, List[Tuple[int, Optional[str]]]] = {}
+        for slot, (h_val, _c_val, src_val) in side_chosen.items():
+            if h_val is not None:
+                by_hero.setdefault(h_val, []).append((slot, src_val))
+        for _h_val, occ in by_hero.items():
+            if len(occ) <= 1:
+                continue
+            res_slots = [sl for sl, sr in occ if sr == "results"]
+            if len(res_slots) == 1:
+                keep_sl = res_slots[0]
+                for sl, _ in occ:
+                    if sl != keep_sl:
+                        side_chosen[sl] = (None, None, None)
+            else:
+                # Multiple slots from the same source claim the same hero -> ambiguous, NULL all colliding slots.
+                for sl, _ in occ:
+                    side_chosen[sl] = (None, None, None)
+
+        for slot, entry in side_chosen.items():
+            resolved[(side, slot)] = entry
+
+    # Cross-side uniqueness: a hero cannot be played on both teams in one draft game.
+    blue_heroes = {entry[0]: sl for (sd, sl), entry in resolved.items() if sd == "blue" and entry[0] is not None}
+    red_heroes = {entry[0]: sl for (sd, sl), entry in resolved.items() if sd == "red" and entry[0] is not None}
+    for dup_h in set(blue_heroes) & set(red_heroes):
+        b_in = dup_h in picks_by_side["blue"]
+        r_in = dup_h in picks_by_side["red"]
+        if b_in and not r_in:
+            resolved[("red", red_heroes[dup_h])] = (None, None, None)
+        elif r_in and not b_in:
+            resolved[("blue", blue_heroes[dup_h])] = (None, None, None)
+        else:
+            resolved[("blue", blue_heroes[dup_h])] = (None, None, None)
+            resolved[("red", red_heroes[dup_h])] = (None, None, None)
+
+    for (side, slot), (h_val, c_val, _src_val) in resolved.items():
+        conn.execute(
+            "UPDATE vod_players SET hero = ?, hero_confidence = ? WHERE match_id = ? AND side = ? AND slot = ?",
+            (h_val, c_val, match_id, side, slot),
+        )
+
+    # Recompute canonical fingerprints from COALESCE(hero, draft_hero) + bans so nulling an
+    # unconfirmed played hero never wipes a confirmed draft fingerprint.
     pick_rows = conn.execute(
-        "SELECT side, slot, hero FROM vod_players WHERE match_id = ? ORDER BY side, slot",
+        "SELECT side, slot, COALESCE(hero, draft_hero) FROM vod_players WHERE match_id = ? ORDER BY side, slot",
         (match_id,),
     ).fetchall()
     bp: List[Optional[str]] = [None] * 5
@@ -1257,19 +1399,19 @@ def backfill_players_from_postgame(
             elif side == "red":
                 rb[s_idx] = hero
     fps = draft_fingerprints(bp, rp, bb, rb)
-    conn.execute(
-        """
-        UPDATE vod_matches
-        SET fp_picks = COALESCE(?, fp_picks),
-            fp_full = COALESCE(?, fp_full),
-            fp_unordered = COALESCE(?, fp_unordered)
-        WHERE match_id = ?
-        """,
-        (fps.fp_picks, fps.fp_full, fps.fp_unordered, match_id),
-    )
+    if fps.fp_picks or fps.fp_unordered:
+        conn.execute(
+            """
+            UPDATE vod_matches
+            SET fp_picks = COALESCE(?, fp_picks),
+                fp_full = COALESCE(?, fp_full),
+                fp_unordered = COALESCE(?, fp_unordered)
+            WHERE match_id = ?
+            """,
+            (fps.fp_picks, fps.fp_full, fps.fp_unordered, match_id),
+        )
     if commit:
         conn.commit()
-    return updated
 
 
 _LOOKALIKE_TRANS = str.maketrans({"1": "i", "l": "i", "0": "o"})

@@ -72,6 +72,7 @@ from draftvision.ocr.postgame import (
     PostGameResult,
     count_postgame_core_values,
     parse_postgame_frame,
+    reconcile_played_heroes,
     reconcile_player_igns,
     reconcile_postgame_with_hud,
     save_postgame_to_db,
@@ -1761,6 +1762,7 @@ def analyze_match(
             pg_slots = None
             if postgame_result is not None:
                 pg_slots = save_postgame_to_db(conn, match_id, postgame_result)
+            reconcile_played_heroes(conn, match_id)
             reconcile_player_igns(
                 conn,
                 match_id,
