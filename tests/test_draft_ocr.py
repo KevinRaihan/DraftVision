@@ -835,4 +835,101 @@ def test_t0177_aggregate_draft_keeps_settled_final_frame_last_pick_on_empty_slot
     assert aggregate_draft_sequence(seq_weak).red_picks[4].hero is None
 
 
+def test_t0250_ban_matcher_margin_min_score_biased_templates_and_aspect_crop(tmp_path: Path):
+    """T-0250 + T-0177 ban guards: biased smooth templates never match other greyscale portraits,
+    near-identical twins fail the margin guard, weak noisy queries fail the min_score bar,
+    bottom-clipped wide ban strips match via aspect-preserving upper-head crops, and cache keys are lossless."""
+    import cv2
+    import numpy as np
+
+    heroes_dir = tmp_path / "heroes"
+    heroes_dir.mkdir()
+
+    rng = np.random.default_rng(2026)
+
+    def _draw_synthetic_hero(idx: int) -> np.ndarray:
+        img = np.full((100, 100, 3), 30, dtype=np.uint8)
+        # Distinct high-contrast geometric face-like features per made-up hero.
+        cx = 36 + (idx * 7) % 28
+        cy = 34 + (idx * 5) % 24
+        cv2.circle(img, (cx, cy), 18 + (idx % 9), (200 - idx * 6, 80 + idx * 8, 120 + idx * 5), -1)
+        angle = (idx * 29) % 180
+        cv2.ellipse(img, (50, 42), (34, 14), angle, 0, 360, (240, 240, 240), 4)
+        for _k in range(3):
+            x1 = int(rng.integers(10, 80))
+            y1 = int(rng.integers(10, 80))
+            x2 = int(rng.integers(10, 80))
+            y2 = int(rng.integers(10, 80))
+            cv2.line(img, (x1, y1), (x2, y2), (255, 255, 255), 3)
+        return img
+
+    # Create 14 distinct made-up heroes + 3 smooth bright-center biased templates + 2 near-identical twins.
+    names = [f"Synth{i:02d}" for i in range(14)] + ["BiasAlpha", "BiasBeta", "BiasGamma", "TwinOne", "TwinTwo"]
+    imgs: dict[str, np.ndarray] = {}
+    for i in range(14):
+        imgs[f"Synth{i:02d}"] = _draw_synthetic_hero(i)
+
+    yy, xx = np.ogrid[:100, :100]
+    rad = np.sqrt((xx - 50.0) ** 2 + (yy - 50.0) ** 2)
+    for b_idx, b_name in enumerate(("BiasAlpha", "BiasBeta", "BiasGamma")):
+        # Smooth bright-center radial gradient (typical face-oval bias pattern).
+        val = np.clip(225.0 - rad * (2.2 + 0.3 * b_idx), 20, 235).astype(np.uint8)
+        imgs[b_name] = cv2.cvtColor(val, cv2.COLOR_GRAY2BGR)
+
+    twin_base = _draw_synthetic_hero(99)
+    twin_two = twin_base.copy()
+    cv2.circle(twin_two, (14, 86), 4, (10, 10, 10), -1)  # tiny difference -> margin < 0.035
+    imgs["TwinOne"] = twin_base
+    imgs["TwinTwo"] = twin_two
+
+    for name, im in imgs.items():
+        cv2.imwrite(str(heroes_dir / f"{name}.png"), im)
+
+    resolver = HeroResolver(names)
+    matcher = PortraitTemplateMatcher(heroes_dir, resolver)
+
+    # 1. Biased templates must NEVER match any unrelated greyscale portrait (0 false matches).
+    biased_names = {"BiasAlpha", "BiasBeta", "BiasGamma"}
+    for i in range(14):
+        q_name = f"Synth{i:02d}"
+        # Build a greyscale wide ban crop of a brand-new unseen hero (not in matcher) to test bias resistance.
+        unseen = _draw_synthetic_hero(200 + i)
+        gray_wide = cv2.cvtColor(cv2.cvtColor(unseen, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+        gray_wide = cv2.resize(gray_wide[:74, :], (91, 74), interpolation=cv2.INTER_AREA)
+        pred, _ = matcher.match_ban(gray_wide)
+        assert pred not in biased_names, f"Biased template {pred} falsely matched unseen greyscale portrait {i}"
+        # Self query for Synth00..Synth13 in wide aspect-preserving bottom-clipped ban box (top 65% of portrait)
+        # matches its own hero cleanly!
+        if i < 4:
+            self_clip = imgs[q_name][2:68, 4:96]
+            self_gray = cv2.cvtColor(cv2.cvtColor(self_clip, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+            self_wide = cv2.resize(self_gray, (91, 74), interpolation=cv2.INTER_AREA)
+            m_hero, m_score = matcher.match_ban(self_wide)
+            assert m_hero == q_name and m_score >= 0.45
+
+    # 2. Margin guard: near-identical TwinOne vs TwinTwo must stay None (fails if margin check removed).
+    twin_gray = cv2.cvtColor(cv2.cvtColor(twin_base, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+    t_pred, t_score = matcher.match_ban(twin_gray)
+    assert t_pred is None and t_score >= 0.85
+
+    # 3. Score bar: pure structured noise scoring below min_score stays None (fails if min_score dropped to 0.10).
+    noise = rng.integers(0, 256, size=(74, 91), dtype=np.uint8)
+    noise_bgr = cv2.cvtColor(noise, cv2.COLOR_GRAY2BGR)
+    n_pred, _ = matcher.match_ban(noise_bgr)
+    assert n_pred is None
+
+    # 4. Lossless cache key: two crops identical under 16x16//8 quantization do NOT collide in cache.
+    base_crop = cv2.cvtColor(cv2.cvtColor(imgs["Synth00"], cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+    base_crop = cv2.resize(base_crop, (64, 64), interpolation=cv2.INTER_AREA)
+    alt_crop = base_crop.copy()
+    # Add fine 1-pixel checkerboard perturbation (+/-3) that vanishes under 16x16//8 box averaging.
+    alt_crop[::2, ::2] = np.clip(alt_crop[::2, ::2].astype(np.int16) + 3, 0, 255).astype(np.uint8)
+    alt_crop[1::2, 1::2] = np.clip(alt_crop[1::2, 1::2].astype(np.int16) - 3, 0, 255).astype(np.uint8)
+    matcher._ban_result_cache.clear()
+    matcher.match_ban(base_crop)
+    matcher.match_ban(alt_crop)
+    assert len(matcher._ban_result_cache) == 2
+
+
+
 

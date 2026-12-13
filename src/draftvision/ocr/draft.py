@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -151,7 +152,7 @@ class PortraitTemplateMatcher:
         self._color_64: Dict[str, np.ndarray] = {}
         self._ban_gray_sources: Dict[str, List[np.ndarray]] = {}
         self._ban_templates_cache: Optional[List[Tuple[str, List, List]]] = None
-        self._ban_result_cache: Dict[bytes, Tuple[Optional[str], float]] = {}
+        self._ban_result_cache: Dict[Tuple[bytes, Tuple[int, ...], float, float], Tuple[Optional[str], float]] = {}
         self._splash_scaled_cache: Dict[Tuple[str, int], List[np.ndarray]] = {}
         self._splash_result_cache: Dict[
             Tuple[bytes, Tuple[int, ...], float, float, float], Tuple[Optional[str], float]
@@ -222,9 +223,10 @@ class PortraitTemplateMatcher:
                     sub_bgr = c_img[b_mg : hh - b_mg, b_mg : ww - b_mg]
                 if sub_bgr.size == 0:
                     continue
-                self._ban_gray_sources.setdefault(canonical, []).append(
-                    cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2GRAY)
-                )
+                if not crop_bust:
+                    self._ban_gray_sources.setdefault(canonical, []).append(
+                        cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2GRAY)
+                    )
                 # Also register distinct color square variants for draft splash matching (skip near-duplicates).
                 sh, sw = sub_bgr.shape[:2]
                 if crop_bust:
@@ -318,16 +320,34 @@ class PortraitTemplateMatcher:
                 s32 = (s32 - float(s32.mean())) / (float(s32.std()) + 1e-6)
                 if all(float((s32 * u).mean()) < 0.94 for u in uniq):
                     uniq.append(s32)
+                    sh, sw = s.shape[:2]
+                    m_in = max(1, int(round(min(sh, sw) * 0.11)))
+                    s_inner = s[m_in : sh - m_in, m_in : sw - m_in] if (sh > 2 * m_in + 4 and sw > 2 * m_in + 4) else s
+                    s_top = s[0 : max(8, int(round(sh * 0.68))), max(0, int(round(sw * 0.04))) : max(8, int(round(sw * 0.96)))]
+                    for s_var in (s, s_inner):
+                        for t0 in (s_var, cv2.flip(s_var, 1)):
+                            for sz in (36, 44, 52, 60):
+                                tg = cv2.resize(t0, (sz, sz), interpolation=cv2.INTER_AREA)
+                                tx, ty, tmag = self._sobel_feats(tg)
+                                tvec = np.concatenate([tx.ravel(), ty.ravel()])
+                                tn = float(np.linalg.norm(tvec)) + 1e-6
+                                small_tmpls.append((sz, sz, tg, tmag, tvec / tn))
+                    # Upper-head rectangular crop for bottom-clipped horizontal ban strips (T-0250).
+                    if s_top.size > 0 and s_top.shape[0] >= 8 and s_top.shape[1] >= 8:
+                        top_aspect = s_top.shape[0] / float(s_top.shape[1])
+                        for t0 in (s_top, cv2.flip(s_top, 1)):
+                            for tw in (48, 58, 68):
+                                th = max(24, int(round(tw * top_aspect)))
+                                tg = cv2.resize(t0, (tw, th), interpolation=cv2.INTER_AREA)
+                                tx, ty, tmag = self._sobel_feats(tg)
+                                tvec = np.concatenate([tx.ravel(), ty.ravel()])
+                                tn = float(np.linalg.norm(tvec)) + 1e-6
+                                small_tmpls.append((tw, th, tg, tmag, tvec / tn))
                     for t0 in (s, cv2.flip(s, 1)):
-                        for sz in (38, 46, 54, 62):
-                            tg = cv2.resize(t0, (sz, sz), interpolation=cv2.INTER_AREA)
-                            tx, ty, tmag = self._sobel_feats(tg)
-                            tvec = np.concatenate([tx.ravel(), ty.ravel()])
-                            tn = float(np.linalg.norm(tvec)) + 1e-6
-                            small_tmpls.append((sz, tg, tmag, tvec / tn))
-                        tg72 = cv2.resize(t0, (72, 72), interpolation=cv2.INTER_AREA)
-                        tx72, ty72, tmag72 = self._sobel_feats(tg72)
-                        big_tmpls.append((tg72, tx72, ty72, tmag72))
+                        for bsz in (72, 86):
+                            tg_b = cv2.resize(t0, (bsz, bsz), interpolation=cv2.INTER_AREA)
+                            tx_b, ty_b, tmag_b = self._sobel_feats(tg_b)
+                            big_tmpls.append((tg_b, tx_b, ty_b, tmag_b))
             if small_tmpls or big_tmpls:
                 built.append((hero, small_tmpls, big_tmpls))
         self._ban_templates_cache = built
@@ -337,32 +357,40 @@ class PortraitTemplateMatcher:
         self,
         crop_bgr: np.ndarray,
         *,
-        min_score: float = 0.43,
-        min_margin: float = 0.025,
+        min_score: float = 0.47,
+        min_margin: float = 0.04,
     ) -> Tuple[Optional[str], float]:
-        """Flip-invariant, bidirectional multi-scale grayscale + Sobel edge matcher for draft ban icons (T-0177)."""
+        """Aspect-preserving, flip-invariant multi-scale grayscale + Sobel matcher with z-score calibration (T-0177, T-0250)."""
         if not self._ban_gray_sources or crop_bgr is None or crop_bgr.size == 0:
             return (None, 0.0)
-        g64 = cv2.cvtColor(cv2.resize(crop_bgr, (64, 64), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
-        if float(g64.std()) < 10.0:
+        ch, cw = crop_bgr.shape[:2]
+        scale = 64.0 / max(1, min(ch, cw))
+        nh = min(112, max(64, int(round(ch * scale))))
+        nw = min(112, max(64, int(round(cw * scale))))
+        g_query = cv2.cvtColor(cv2.resize(crop_bgr, (nw, nh), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        if float(g_query.std()) < 10.0:
             return (None, 0.0)
-        cache_key = (cv2.resize(g64, (16, 16), interpolation=cv2.INTER_AREA) // 8).tobytes()
+        digest = hashlib.blake2b(crop_bgr.tobytes(), digest_size=16).digest()
+        cache_key = (digest, crop_bgr.shape, float(min_score), float(min_margin))
         cached = self._ban_result_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        px64, py64, pmag64 = self._sobel_feats(g64)
-        g56 = cv2.resize(g64, (56, 56), interpolation=cv2.INTER_AREA)
-        px56, py56, pmag56 = self._sobel_feats(g56)
-        pvec56 = np.concatenate([px56.ravel(), py56.ravel()])
-        pvec56_u = pvec56 / (float(np.linalg.norm(pvec56)) + 1e-6)
+        px_q, py_q, pmag_q = self._sobel_feats(g_query)
+        cy, cx = nh // 2, nw // 2
+        g_in = g_query[cy - 26 : cy + 26, cx - 26 : cx + 26]
+        px_in, py_in, pmag_in = self._sobel_feats(g_in)
+        pvec_in = np.concatenate([px_in.ravel(), py_in.ravel()])
+        pvec_in_u = pvec_in / (float(np.linalg.norm(pvec_in)) + 1e-6)
 
         scored: List[Tuple[float, str]] = []
         for hero, small_tmpls, big_tmpls in self._ensure_ban_templates():
             best_comb = -1.0
-            for sz, tg, tmag, tvec_u in small_tmpls:
-                r_g = cv2.matchTemplate(g64, tg, cv2.TM_CCOEFF_NORMED)
-                r_m = cv2.matchTemplate(pmag64, tmag, cv2.TM_CCOEFF_NORMED)
+            for tw, th, tg, tmag, tvec_u in small_tmpls:
+                if th > nh or tw > nw:
+                    continue
+                r_g = cv2.matchTemplate(g_query, tg, cv2.TM_CCOEFF_NORMED)
+                r_m = cv2.matchTemplate(pmag_q, tmag, cv2.TM_CCOEFF_NORMED)
                 r_comb = 0.50 * r_g + 0.50 * r_m
                 _, mv, _, ml = cv2.minMaxLoc(r_comb)
                 if mv < 0.30:
@@ -370,14 +398,14 @@ class PortraitTemplateMatcher:
                 x, y = ml
                 ncc = float(r_g[y, x])
                 gm = float(r_m[y, x])
-                pvec = np.concatenate([px64[y : y + sz, x : x + sz].ravel(), py64[y : y + sz, x : x + sz].ravel()])
+                pvec = np.concatenate([px_q[y : y + th, x : x + tw].ravel(), py_q[y : y + th, x : x + tw].ravel()])
                 gv = float(np.dot(pvec, tvec_u) / (float(np.linalg.norm(pvec)) + 1e-6))
                 comb = 0.35 * ncc + 0.35 * gv + 0.30 * gm
                 if comb > best_comb:
                     best_comb = comb
             for tg, tx, ty, tmag in big_tmpls:
-                r_g = cv2.matchTemplate(tg, g56, cv2.TM_CCOEFF_NORMED)
-                r_m = cv2.matchTemplate(tmag, pmag56, cv2.TM_CCOEFF_NORMED)
+                r_g = cv2.matchTemplate(tg, g_in, cv2.TM_CCOEFF_NORMED)
+                r_m = cv2.matchTemplate(tmag, pmag_in, cv2.TM_CCOEFF_NORMED)
                 r_comb = 0.50 * r_g + 0.50 * r_m
                 _, mv, _, ml = cv2.minMaxLoc(r_comb)
                 if mv < 0.30:
@@ -385,12 +413,12 @@ class PortraitTemplateMatcher:
                 x, y = ml
                 ncc = float(r_g[y, x])
                 gm = float(r_m[y, x])
-                tvec = np.concatenate([tx[y : y + 56, x : x + 56].ravel(), ty[y : y + 56, x : x + 56].ravel()])
-                gv = float(np.dot(pvec56_u, tvec) / (float(np.linalg.norm(tvec)) + 1e-6))
+                tvec = np.concatenate([tx[y : y + 52, x : x + 52].ravel(), ty[y : y + 52, x : x + 52].ravel()])
+                gv = float(np.dot(pvec_in_u, tvec) / (float(np.linalg.norm(tvec)) + 1e-6))
                 comb = 0.35 * ncc + 0.35 * gv + 0.30 * gm
                 if comb > best_comb:
                     best_comb = comb
-            if best_comb > 0.28:
+            if best_comb > 0.24:
                 scored.append((best_comb, hero))
 
         scored.sort(key=lambda item: (-item[0], item[1]))
@@ -400,8 +428,14 @@ class PortraitTemplateMatcher:
         else:
             c1, h1 = scored[0]
             c2 = scored[1][0] if len(scored) > 1 else 0.0
-            if (c1 >= min_score and (c1 - c2) >= min_margin) or (
-                c1 >= (min_score - 0.06) and (c1 - c2) >= max(min_margin + 0.02, 0.045)
+            bg_scores = [s for s, _ in scored[1:] if s > 0.0]
+            z_score = (
+                (c1 - float(np.mean(bg_scores))) / (float(np.std(bg_scores)) + 1e-6)
+                if len(bg_scores) >= 10
+                else 10.0
+            )
+            if (c1 >= min_score and (c1 - c2) >= min_margin and z_score >= 3.8) or (
+                c1 >= (min_score - 0.04) and (c1 - c2) >= max(min_margin + 0.04, 0.08) and z_score >= 4.8
             ):
                 result = (h1, min(1.0, round(c1, 4)))
             else:
@@ -538,7 +572,7 @@ class PortraitTemplateMatcher:
     ) -> Tuple[Optional[str], float]:
         cache_key = None
         if candidate_heroes is None and crop_bgr is not None and crop_bgr.size > 0:
-            thumb = (cv2.resize(crop_bgr, (16, 16), interpolation=cv2.INTER_AREA) // 8).tobytes()
+            thumb = hashlib.blake2b(crop_bgr.tobytes(), digest_size=16).digest()
             cache_key = (thumb, tuple(scales), min_score, min_margin, max_raw_competitor_lead)
             cached = self._splash_result_cache.get(cache_key)
             if cached is not None:
