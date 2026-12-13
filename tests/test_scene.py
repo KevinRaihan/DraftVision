@@ -113,3 +113,27 @@ def test_t0177_draft_banner_heuristic_handles_busy_one_side_with_grayscale_bans(
         frame[y1:y2, x1:x2] = (20, 200, 240)
     assert detect_draft_banner_heuristic(frame, prof) is False
 
+
+def test_t0254_bottom_dock_draft_detect_requires_strong_side_edge_ratio():
+    """T-0254 / T-0177 guard: grayscale ban strip + dark footer alone must NOT trigger DRAFT when
+    neither side has strong 5-card divider edges (max(le, re) < 1.30)."""
+    from pathlib import Path
+    import numpy as np
+    from draftvision.profiles import load_profile
+    from draftvision.scene import detect_draft_banner_heuristic
+
+    prof = load_profile(Path(__file__).resolve().parent.parent / "profiles" / "m6_world.yaml")
+    frame = np.full((1080, 1920, 3), 25, dtype=np.uint8)
+    for key in ("blue_picks", "red_picks"):
+        x1, y1, x2, y2 = prof.get("draft", key).to_pixels(1920, 1080)
+        panel = frame[y1:y2, x1:x2]
+        top = panel[: int(panel.shape[0] * 0.78), :]
+        # Uniform repeating vertical stripes on BOTH sides: edge ratio ~ 1.0 (min >= 0.75, max < 1.30).
+        for x in range(0, top.shape[1], 4):
+            top[:, x : x + 2] = (190, 150, 110)
+    for bk in ("blue_bans", "red_bans"):
+        x1, y1, x2, y2 = prof.get("draft", bk).to_pixels(1920, 1080)
+        frame[y1:y2, x1:x2] = (140, 140, 140)
+    assert detect_draft_banner_heuristic(frame, prof) is False
+
+

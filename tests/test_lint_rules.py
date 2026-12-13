@@ -26,18 +26,20 @@ def test_rule1_no_measured_numeric_default(tmp_path: Path) -> None:
     bad_dir.mkdir()
     (bad_dir / "mod.py").write_text(
         "def record_stat(kills: int = 0, confidence: float = 0.9) -> int:\n"
+        "    return kills\n"
+        "def record_kw(*, kills: int = 0, confidence: float = 0.8) -> int:\n"
         "    return kills\n",
         encoding="utf-8",
     )
     bad_hits = lr.check_no_measured_numeric_default(bad_dir)
-    assert len(bad_hits) == 2
+    assert len(bad_hits) == 4
     assert all(v.rule == "no_measured_numeric_default" for v in bad_hits)
 
     good_dir = tmp_path / "good"
     good_dir.mkdir()
     (good_dir / "mod.py").write_text(
         "from typing import Optional\n"
-        "def record_stat(kills: Optional[int] = None, confidence: Optional[float] = None, min_score: float = 0.7) -> None:\n"
+        "def record_stat(kills: Optional[int] = None, confidence: Optional[float] = None, min_score: float = 0.7, *, deaths: Optional[int] = None) -> None:\n"
         "    return None\n",
         encoding="utf-8",
     )
@@ -229,6 +231,27 @@ def test_rule8_only_bridge_writes_mlbb_db(tmp_path: Path) -> None:
         "import sqlite3\n"
         "def safe_read(draftpicks_db: str):\n"
         "    return sqlite3.connect(f'file:{draftpicks_db}?mode=ro', uri=True)\n",
+        encoding="utf-8",
+    )
+    assert lr.check_only_bridge_writes_mlbb_db(src_dir) == []
+
+    # T-0254: Rule 8 also covers bridge.py itself (blocks read-write open of draftpicks_db or stray mlbb.db strings).
+    (src_dir / "bridge.py").write_text(
+        "import sqlite3\n"
+        "def bad_bridge(dp_path: str):\n"
+        "    return sqlite3.connect(str(dp_path))\n",
+        encoding="utf-8",
+    )
+    bridge_hits = lr.check_only_bridge_writes_mlbb_db(src_dir)
+    assert len(bridge_hits) == 1
+    assert bridge_hits[0].rule == "only_bridge_writes_mlbb_db"
+
+    (src_dir / "bridge.py").write_text(
+        "import sqlite3\n"
+        "def _is_protected_mlbb_target(p):\n"
+        "    return p.name.lower() == 'mlbb.db'\n"
+        "def good_bridge(dp_path: str):\n"
+        "    return sqlite3.connect(f'file:{dp_path}?mode=ro', uri=True)\n",
         encoding="utf-8",
     )
     assert lr.check_only_bridge_writes_mlbb_db(src_dir) == []

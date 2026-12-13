@@ -425,10 +425,12 @@ def run_batch(
         else:
             todo_entries.append(entry)
 
-    # Clean leftover downloads from any crashed previous run before starting.
+    known_match_ids = {e.match_id for e in entries}
+
+    # Clean leftover downloads from any crashed previous run of this batch (never unrelated files).
     if not keep_videos:
-        for leftover in _list_downloaded_videos(downloads_dir):
-            leftover.unlink(missing_ok=True)
+        for mid in known_match_ids:
+            _cleanup_download_files(downloads_dir, mid)
 
     prefetch_pool = ThreadPoolExecutor(max_workers=1) if (prefetch and not keep_videos and max_vids >= 2) else None
     prefetched: Dict[str, Future] = {}
@@ -491,8 +493,9 @@ def run_batch(
                             for old in existing_vids[: len(existing_vids) - max_vids + 1]:
                                 old.unlink(missing_ok=True)
                     else:
-                        for leftover in _list_downloaded_videos(downloads_dir):
-                            leftover.unlink(missing_ok=True)
+                        for mid in known_match_ids:
+                            if mid not in prefetched:
+                                _cleanup_download_files(downloads_dir, mid)
 
                     free_now = disk_free_fn(downloads_dir)
                     if free_now < min_free_bytes:
@@ -646,11 +649,12 @@ def run_batch(
             _persist_state()
     finally:
         if prefetch_pool is not None:
+            prefetched_ids = list(prefetched.keys())
             for _mid, fut in list(prefetched.items()):
                 fut.cancel()
             prefetch_pool.shutdown(wait=True)
             if not keep_videos:
-                for leftover in _list_downloaded_videos(downloads_dir):
-                    leftover.unlink(missing_ok=True)
+                for mid in prefetched_ids:
+                    _cleanup_download_files(downloads_dir, mid)
 
     return _persist_state()

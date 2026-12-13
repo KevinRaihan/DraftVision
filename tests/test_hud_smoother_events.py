@@ -414,3 +414,26 @@ def test_t0177_sparse_end_of_game_tail_confirms_final_push_and_rejects_1fps_glit
     )
     assert rejected_low[-2:] == [None, None]
 
+
+def test_t0254_tail_confirm_requires_history_and_rejects_tail_reverts():
+    """T-0254 / T-0177 guards: tail confirmation must require n >= 10 frames of history
+    and reject any tail sequence that reverts below the proposed jump value."""
+    from draftvision.ocr.smoother import _confirm_monotonic_column
+
+    # 1. Short clip (n = 6 < 10) with sparse 4s spacing and single high-conf jump at end -> rejected!
+    vals_short = [5, 5, 5, 5, 5, 6]
+    clocks_short = [100.0 + 4.0 * i for i in range(6)]
+    out_short = _confirm_monotonic_column(
+        vals_short, min_agree=3, confs=[0.95] * 6, clocks=clocks_short, col_kind="kills"
+    )
+    assert out_short[-1] is None
+
+    # 2. Established clip (n = 14 >= 10) where tail climbs 5 -> 7 then REVERTS 7 -> 6 -> 7 must be rejected!
+    vals_revert = [5] * 12 + [7, 6]
+    clocks_long = [100.0 + 4.0 * i for i in range(14)]
+    out_revert = _confirm_monotonic_column(
+        vals_revert, min_agree=3, confs=[0.95] * 14, clocks=clocks_long, col_kind="kills"
+    )
+    assert out_revert[-2] is None
+
+

@@ -577,11 +577,10 @@ def check_local_media_tests_fail_not_skip(tests_root: Path) -> List[Violation]:
 
 
 def check_only_bridge_writes_mlbb_db(src_root: Path) -> List[Violation]:
-    """Rule 8: Only bridge.py may reference mlbb.db for writing; all other src/ code must stay read-only."""
+    """Rule 8: No src/ module (including bridge.py) may open mlbb.db / draftpicks_db without mode=ro (T-0137, T-0254)."""
     out: List[Violation] = []
     for path in _iter_py_files(src_root):
-        if path.name == "bridge.py":
-            continue
+        is_bridge = path.name == "bridge.py"
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         doc_ids = _docstring_node_ids(tree)
         help_str_ids: Set[int] = set()
@@ -590,12 +589,22 @@ def check_only_bridge_writes_mlbb_db(src_root: Path) -> List[Violation]:
                 for kw in node.keywords:
                     if kw.arg in ("help", "description", "epilog") and isinstance(kw.value, ast.Constant):
                         help_str_ids.add(id(kw.value))
+        # In bridge.py, allow the literal "mlbb.db" only inside _is_protected_mlbb_target (refusal check).
+        bridge_refusal_ids: Set[int] = set()
+        if is_bridge:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name == "_is_protected_mlbb_target":
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            bridge_refusal_ids.add(id(sub))
+
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Constant)
                 and isinstance(node.value, str)
                 and id(node) not in doc_ids
                 and id(node) not in help_str_ids
+                and id(node) not in bridge_refusal_ids
                 and "mlbb.db" in node.value.lower()
             ):
                 out.append(
@@ -603,15 +612,19 @@ def check_only_bridge_writes_mlbb_db(src_root: Path) -> List[Violation]:
                         rule="only_bridge_writes_mlbb_db",
                         path=str(path),
                         line=node.lineno,
-                        message=f"non-bridge module references mlbb.db path/literal {node.value!r}",
+                        message=f"module references mlbb.db path/literal {node.value!r}",
                     )
                 )
             if isinstance(node, ast.Call):
                 fn = _call_name(node)
                 call_src = ast.unparse(node)
-                if fn in ("connect", "open_db") and (
-                    "draftpicks" in call_src.lower() or "mlbb" in call_src.lower()
-                ):
+                lower_src = call_src.lower()
+                targets_dp = (
+                    "draftpicks" in lower_src
+                    or "mlbb" in lower_src
+                    or (is_bridge and "dp_path" in lower_src)
+                )
+                if fn in ("connect", "open_db") and targets_dp:
                     if "mode=ro" not in call_src:
                         out.append(
                             Violation(

@@ -886,5 +886,90 @@ def test_t0252_sparse_end_of_game_tail_probe_captures_final_turret_and_kills(tmp
     assert b_kill_evs == 5
 
 
+def test_t0254_blank_draft_frames_do_not_evict_populated_tail_draft_frame(tmp_path: Path, monkeypatch):
+    """T-0177 / T-0254: empty/transition draft frames must not evict a populated draft frame from tail_draft_frames."""
+    import numpy as np
+    from draftvision import pipeline
+    from draftvision.ocr.draft import DraftResult, DraftSlot
+    from draftvision.scene import SceneObservation
+    from draftvision.video import Frame
+
+    fake_vod = tmp_path / "draft_tail_keep.mp4"
+    fake_vod.write_bytes(b"fake")
+
+    # Frame 0 (t=0s) is a real populated draft screen tagged with pixel [0,0,0] = 42.
+    # Frames 1..7 (t=10..70s) are blank transition frames tagged with 0 (more than tail_draft_max_frames=6).
+    # Frame 8 (t=80s) enters IN_GAME, flushing tail_draft_frames into fill_draft_portraits.
+    frames = []
+    for i in range(9):
+        img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        if i == 0:
+            img[0, 0, 0] = 42
+        frames.append(Frame(index=i, vod_time_s=float(i * 10), image_bgr=img))
+
+    def _fake_observe(_img, *_a, frame_idx, vod_time_s, **_kw):
+        is_draft = frame_idx < 8
+        return SceneObservation(
+            frame_idx=frame_idx,
+            vod_time_s=vod_time_s,
+            clock_s=None if is_draft else 15.0,
+            clock_confidence=0.0 if is_draft else 0.95,
+            has_draft_ui=is_draft,
+            has_minimap=not is_draft,
+        )
+
+    def _fake_parse_draft(img_bgr, *_a, **_kw):
+        if int(img_bgr[0, 0, 0]) == 42:
+            b = [DraftSlot("blue", i, f"Zel{i}", None, 0.95, None, None) for i in range(5)]
+            r = [DraftSlot("red", i, f"Kor{i}", None, 0.95, None, None) for i in range(5)]
+            return DraftResult("SOL", "LUN", b, r, [None] * 5, [None] * 5, None, None, None, 0.95, 0.95)
+        b = [DraftSlot("blue", i, None, None, None, None, None) for i in range(5)]
+        r = [DraftSlot("red", i, None, None, None, None, None) for i in range(5)]
+        return DraftResult(None, None, b, r, [None] * 5, [None] * 5, None, None, None, None, None)
+
+    flushed_tags: list[int] = []
+
+    def _fake_fill_portraits(img_bgr, _prof, _res, draft_res, _matcher):
+        flushed_tags.append(int(img_bgr[0, 0, 0]))
+        return draft_res
+
+    class _StubVision:
+        total_reads = 0
+        empty_reads = 0
+
+        def read_boxes(self, *_a, **_kw):
+            return []
+
+        def read_crops_parallel(self, crops, **_kw):
+            return {k: [] for k in crops}
+
+    class _StubMatcher:
+        pass
+
+    monkeypatch.setattr(pipeline, "stream_frames", lambda *a, **kw: iter(frames))
+    monkeypatch.setattr(pipeline, "observe_frame", _fake_observe)
+    monkeypatch.setattr(pipeline, "parse_draft_frame", _fake_parse_draft)
+    monkeypatch.setattr(pipeline, "fill_draft_portraits", _fake_fill_portraits)
+    monkeypatch.setattr(pipeline, "PortraitTemplateMatcher", lambda *_a, **_kw: _StubMatcher())
+
+    db = tmp_path / "draft_tail_keep.db"
+    summary = pipeline.analyze_match(
+        vod=str(fake_vod),
+        profile_path=str(REPO_ROOT / "profiles" / "m6_world.yaml"),
+        db_path=db,
+        match_id="m254_draft_tail",
+        fps=0.1,
+        enable_spells=False,
+        enable_items=False,
+        enable_minimap=False,
+        enable_draft=True,
+        enable_postgame=False,
+        vision_engine=_StubVision(),
+    )
+    assert summary.error is None
+    assert flushed_tags == [42]
+
+
+
 
 

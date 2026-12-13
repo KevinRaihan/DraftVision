@@ -931,5 +931,70 @@ def test_t0250_ban_matcher_margin_min_score_biased_templates_and_aspect_crop(tmp
     assert len(matcher._ban_result_cache) == 2
 
 
+def test_t0254_ban_matcher_min_score_bar_without_zscore_and_white_card_fill_guard(tmp_path: Path):
+    """T-0254 / T-0177 guards:
+    1) On a 2-hero catalog (no z-score gating), a weak query below min_score stays None.
+    2) fill_draft_portraits skips bright-white unpicked cards (white_frac >= 0.30) without calling match_splash."""
+    import cv2
+    import numpy as np
+    from draftvision.ocr.draft import DraftResult, DraftSlot, fill_draft_portraits
+    from draftvision.profiles import load_profile
+
+    # 1. Tiny 2-hero catalog: query has faint similarity (< min_score=0.47, > 0.15) to HeroA and low similarity to HeroB.
+    hdir = tmp_path / "tiny_heroes"
+    hdir.mkdir()
+    im_a = np.full((100, 100, 3), 40, dtype=np.uint8)
+    cv2.circle(im_a, (50, 50), 28, (220, 220, 220), -1)
+    cv2.rectangle(im_a, (30, 30), (70, 50), (30, 30, 30), -1)
+    im_b = np.full((100, 100, 3), 40, dtype=np.uint8)
+    for k in range(0, 100, 12):
+        cv2.line(im_b, (k, 0), (k, 99), (230, 230, 230), 3)
+    cv2.imwrite(str(hdir / "HeroA.png"), im_a)
+    cv2.imwrite(str(hdir / "HeroB.png"), im_b)
+    pm = PortraitTemplateMatcher(hdir, HeroResolver(["HeroA", "HeroB"]))
+    # Pure distractor with slight bottom rectangle gives weak correlation (< 0.47, > 0.15) to HeroA.
+    distractor = np.full((100, 100, 3), 40, dtype=np.uint8)
+    for k in range(0, 100, 14):
+        cv2.line(distractor, (0, k), (99, k), (230, 230, 230), 4)
+    cv2.rectangle(distractor, (10, 55), (90, 90), (220, 220, 220), -1)
+    pred, sc = pm.match_ban(distractor)
+    assert pred is None and 0.15 < sc < 0.47, f"got pred={pred} sc={sc:.3f}"
+    # Prove it is specifically the default min_score floor (not margin) that rejects it:
+    pm._ban_result_cache.clear()
+    pred_low, sc_low = pm.match_ban(distractor, min_score=0.05)
+    assert pred_low is not None and abs(sc_low - sc) < 1e-6
+
+    # 2. fill_draft_portraits must NOT call match_splash on bright-white unpicked cards.
+    prof = load_profile(Path(__file__).resolve().parents[1] / "profiles" / "m6_world.yaml")
+    white_frame = np.full((1080, 1920, 3), 245, dtype=np.uint8)
+
+    class _SpyPortraitMatcher:
+        def __init__(self):
+            self.splash_calls = 0
+
+        def match_splash(self, crop, **kw):
+            self.splash_calls += 1
+            return ("HeroA", 0.95)
+
+        def match_ban(self, crop, **kw):
+            return (None, 0.0)
+
+    spy = _SpyPortraitMatcher()
+    empty_dr = DraftResult(
+        blue_team="SOL",
+        red_team="LUN",
+        blue_picks=[DraftSlot("blue", i, f"B{i}", None, 0.95, None) for i in range(5)],
+        red_picks=[DraftSlot("red", i, f"R{i}", None, 0.95, None) for i in range(5)],
+        blue_bans=[None] * 5,
+        red_bans=[None] * 5,
+        fp_picks=None,
+        fp_full=None,
+    )
+    filled = fill_draft_portraits(white_frame, prof, HeroResolver(["HeroA", "HeroB"]), empty_dr, spy)  # type: ignore[arg-type]
+    assert spy.splash_calls == 0
+    assert all(s.hero is None for s in (*filled.blue_picks, *filled.red_picks))
+
+
+
 
 

@@ -473,3 +473,57 @@ def test_t0159_export_to_vod_db_refuses_mlbb_and_exports_directory_idempotently(
 
     sha_after = hashlib.sha256(dp_path.read_bytes()).hexdigest()
     assert sha_after == sha_before
+
+
+def test_t0254_export_refuses_nonexistent_mlbb_by_name_and_opens_draftpicks_readonly(tmp_path: Path, monkeypatch) -> None:
+    """T-0159 / T-0254: non-existent mlbb.db is refused by filename alone, and draftpicks_db is opened strictly mode=ro."""
+    from draftvision import bridge
+    from draftvision.bridge import export_to_vod_db
+
+    src_db = tmp_path / "fake_src.db"
+    c = open_db(src_db)
+    c.execute(
+        "INSERT INTO vod_matches (match_id, blue_team, red_team, winner_side) VALUES ('m_ro', 'Solar Wolves', 'Lunar Foxes', 'blue')"
+    )
+    c.commit()
+    c.close()
+
+    # 1. Non-existent target named mlbb.db (case-insensitive) must be refused by filename alone without creating it.
+    for fname in ("mlbb.db", "MLBB.DB"):
+        nonexistent_mlbb = tmp_path / fname
+        assert not nonexistent_mlbb.exists()
+        ref = export_to_vod_db(src_db, nonexistent_mlbb)
+        assert ref.refusal is not None and "mlbb.db" in ref.refusal.lower()
+        assert not nonexistent_mlbb.exists()
+
+    # 2. Verify draftpicks_db is explicitly opened with uri=True and mode=ro (not read-write).
+    dp_path = tmp_path / "readonly_dp.db"
+    dp = sqlite3.connect(str(dp_path))
+    dp.execute(
+        """
+        CREATE TABLE game (
+            game_key TEXT PRIMARY KEY, tournament TEXT, date TEXT,
+            team1 TEXT, team2 TEXT, side_known INTEGER NOT NULL, blue_team_index INTEGER,
+            team1_picks TEXT NOT NULL, team2_picks TEXT NOT NULL,
+            team1_bans TEXT NOT NULL, team2_bans TEXT NOT NULL
+        )
+        """
+    )
+    dp.commit()
+    dp.close()
+
+    real_connect = sqlite3.connect
+    connect_calls: list[tuple[str, bool]] = []
+
+    def _spy_connect(database, *args, **kwargs):
+        connect_calls.append((str(database), bool(kwargs.get("uri", False))))
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(bridge.sqlite3, "connect", _spy_connect)
+    vod_out = tmp_path / "standalone_vod.db"
+    res = export_to_vod_db(src_db, vod_out, draftpicks_db=dp_path)
+    assert res.refusal is None
+    dp_calls = [(db, uri) for db, uri in connect_calls if dp_path.name in db]
+    assert dp_calls, "Expected export_to_vod_db to connect to draftpicks_db"
+    assert all(uri and "mode=ro" in db for db, uri in dp_calls)
+

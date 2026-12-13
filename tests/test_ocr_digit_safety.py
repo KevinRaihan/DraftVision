@@ -303,6 +303,11 @@ class TestFixedFontGates:
         # Add a bright icon sliver touching the right edge (x = 27..32).
         crop_with_edge[6:26, 27:32] = (255, 255, 255)
         assert m.verify("roi", crop_with_edge, "3") is True
+        # T-0254: sliver touching the LEFT edge (x = 0..4) puts the sliver at glyph_boxes[0];
+        # taking glyph_boxes[:1] instead of filtering interior boxes fails here.
+        crop_with_left_edge = _digit_crop("3")
+        crop_with_left_edge[6:26, 0:4] = (255, 255, 255)
+        assert m.verify("roi", crop_with_left_edge, "3") is True
         # A different interior digit with the same edge sliver must still be rejected.
         wrong_with_edge = _digit_crop("1")
         wrong_with_edge[6:26, 27:32] = (255, 255, 255)
@@ -333,3 +338,34 @@ def test_t0177_light_counter_falls_back_to_raw_on_non_digit_cleaned_read():
     txt, conf = reader._read_text(frame, "red_turret")
     assert txt == "8"
     assert conf == pytest.approx(0.98)
+
+
+def test_t0254_light_counter_fallback_rejects_multidigit_and_low_conf_raw_reads():
+    """T-0254 / T-0177 guard: raw light-counter fallback accepts ONLY single-digit >= 0.85 reads."""
+
+    class _SeqRapid:
+        def __init__(self, second_ret):
+            self.calls = 0
+            self.second_ret = second_ret
+
+        def read_line(self, img):
+            self.calls += 1
+            if self.calls == 1:
+                return ("B", 0.40)
+            return self.second_ret
+
+    profile = LayoutProfile(
+        name="t_light_guard",
+        description="",
+        reference_resolution=(200, 100),
+        groups={"top_bar": {"red_turret": ROI(0.1, 0.1, 0.15, 0.35)}},
+    )
+    frame = np.full((100, 200, 3), 240, dtype=np.uint8)
+
+    # Multi-digit '12' from raw fallback must NOT override the failed cleaned read.
+    txt_multi, _ = HUDReader(profile, rapid_engine=_SeqRapid(("12", 0.99)))._read_text(frame, "red_turret")
+    assert txt_multi != "12"
+
+    # Low-confidence single-digit '5' (0.70 < 0.85) must NOT override the failed cleaned read.
+    txt_low, _ = HUDReader(profile, rapid_engine=_SeqRapid(("5", 0.70)))._read_text(frame, "red_turret")
+    assert txt_low != "5"

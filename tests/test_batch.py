@@ -323,3 +323,63 @@ def test_t0154_batch_prefetch_caps_videos_at_two_and_cleans_up(tmp_path: Path) -
     assert peak <= 2
     assert list((out_dir / "downloads").iterdir()) == []
 
+
+def test_t0254_prefetch_respects_two_video_cap_and_preserves_unrelated_files(tmp_path: Path) -> None:
+    """T-0154 / T-0254: prefetch refuses a 3rd video when 2 are already on disk, and unrelated files are never deleted."""
+    import threading
+
+    list_file = tmp_path / "matches.csv"
+    list_file.write_text(
+        "match_id,source,profile\n"
+        "q1,https://example.invalid/1,auto\n"
+        "q2,https://example.invalid/2,auto\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_cap"
+    downloads_dir = out_dir / "downloads"
+    downloads_dir.mkdir(parents=True)
+    # Pre-existing unrelated video file owned by the user: must not be deleted AND counts toward the 2-video cap.
+    unrelated = downloads_dir / "unrelated_user_clip.mp4"
+    unrelated.write_bytes(b"keep-me")
+
+    peak = 0
+    q2_started = threading.Event()
+    q2_prefetched_during_q1 = False
+
+    def _downloader(url: str, ddir: Path, mid: str) -> Path:
+        nonlocal peak
+        if mid == "q2":
+            q2_started.set()
+        p = ddir / f"{mid}.mp4"
+        p.write_bytes(b"v")
+        cur = len([x for x in ddir.iterdir() if x.is_file()])
+        peak = max(peak, cur)
+        return p
+
+    def _runner(vod, *, db_path, match_id, **_kw):
+        nonlocal q2_prefetched_during_q1
+        assert Path(vod).exists()
+        if match_id == "q1":
+            # If prefetch ignored the 2-video cap (unrelated + q1 == 2), q2 would start downloading right now.
+            if q2_started.wait(timeout=0.08):
+                q2_prefetched_during_q1 = True
+        _write_fake_match_db(Path(db_path), match_id)
+        return _ok_summary(match_id)
+
+    summary = run_batch(
+        list_file,
+        out_dir,
+        prefetch=True,
+        keep_videos=False,
+        max_videos_on_disk=2,
+        runner_fn=_runner,
+        downloader_fn=_downloader,
+        free_bytes_fn=lambda _p: 50 * (1024**3),
+    )
+    assert summary.ok == 2
+    assert q2_prefetched_during_q1 is False
+    assert peak <= 2
+    assert unrelated.exists()
+    assert [p.name for p in downloads_dir.iterdir() if p.is_file()] == ["unrelated_user_clip.mp4"]
+
+
