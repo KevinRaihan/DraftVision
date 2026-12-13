@@ -1220,6 +1220,7 @@ def analyze_match(
         ):
             if "postgame" in profile.groups and "stats_table" in profile.groups["postgame"]:
                 last_postgame_try_s = v_time_s
+                b_pool_pg, r_pool_pg = _collect_draft_pools()
                 cand_pg = _run_vision_checked(
                     "postgame",
                     img_bgr,
@@ -1231,6 +1232,8 @@ def analyze_match(
                         rapid_engine=rapid,
                         resolver=resolver,
                         portrait_matcher=portrait_matcher,
+                        blue_draft_pool=b_pool_pg or None,
+                        red_draft_pool=r_pool_pg or None,
                     ),
                 )
                 if cand_pg is not None:

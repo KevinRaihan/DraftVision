@@ -720,3 +720,191 @@ def test_t0177_postgame_portrait_matcher_fills_hero_when_text_absent_and_stays_n
     assert pg.rows[0].hero_match_kind == "portrait_ncc"
     assert pg.rows[0].field_confidences["hero"] == 0.88
     assert pg.rows[1].hero is None
+
+
+def test_t0249_results_portrait_requires_margin_team_pick_and_teammate_uniqueness(tmp_path):
+    """T-0249: results-screen portrait matches must clear margin, belong to the team's draft picks,
+    and never duplicate a hero already given to a teammate — tested with made-up synthetic portraits."""
+    from pathlib import Path
+    import cv2
+    import numpy as np
+    from draftvision.ocr.draft import HeroResolver, PortraitTemplateMatcher
+    from draftvision.ocr.postgame import parse_postgame_frame
+    from draftvision.profiles import load_profile
+
+    # Build 6 distinct high-contrast made-up portraits on disk.
+    heroes_dir = tmp_path / "heroes"
+    heroes_dir.mkdir()
+    made_up_heroes = ["Aerok", "Bramel", "Cirav", "Dornix", "Elyna", "Faelor"]
+
+    def _draw_portrait(idx: int) -> np.ndarray:
+        img = np.zeros((96, 96, 3), dtype=np.uint8)
+        palettes = [
+            ((220, 40, 40), (40, 230, 230)),
+            ((40, 210, 50), (220, 50, 220)),
+            ((40, 60, 230), (240, 220, 40)),
+            ((230, 180, 30), (30, 60, 210)),
+            ((210, 40, 190), (40, 220, 140)),
+            ((30, 200, 210), (210, 90, 30)),
+        ]
+        c1, c2 = palettes[idx]
+        img[:, :] = (25, 25, 25)
+        if idx == 0:
+            cv2.circle(img, (48, 48), 32, c1, -1)
+            cv2.rectangle(img, (26, 26), (70, 44), c2, -1)
+        elif idx == 1:
+            cv2.rectangle(img, (16, 16), (80, 80), c1, -1)
+            cv2.line(img, (16, 80), (80, 16), c2, 12)
+        elif idx == 2:
+            pts = np.array([[48, 12], [84, 80], [12, 80]], np.int32)
+            cv2.fillPoly(img, [pts], c1)
+            cv2.circle(img, (48, 56), 14, c2, -1)
+        elif idx == 3:
+            cv2.ellipse(img, (48, 48), (36, 18), 35, 0, 360, c1, -1)
+            cv2.rectangle(img, (38, 16), (58, 80), c2, -1)
+        elif idx == 4:
+            for k in range(4):
+                cv2.rectangle(img, (12 + k * 20, 12), (24 + k * 20, 84), c1 if k % 2 == 0 else c2, -1)
+        else:
+            cv2.circle(img, (34, 34), 22, c1, -1)
+            cv2.circle(img, (64, 64), 22, c2, -1)
+        return img
+
+    portraits = {name: _draw_portrait(i) for i, name in enumerate(made_up_heroes)}
+    for name, img in portraits.items():
+        cv2.imwrite(str(heroes_dir / f"{name}.png"), img)
+
+    resolver = HeroResolver(made_up_heroes)
+    matcher = PortraitTemplateMatcher(heroes_dir, resolver)
+    prof = load_profile(Path(__file__).resolve().parents[1] / "profiles" / "m6_world.yaml")
+
+    # Paint a synthetic 1080p results frame placing made-up portraits in blue slots 0..3.
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    tx1, ty1, tx2, ty2 = prof.get("postgame", "stats_table").to_pixels(1920, 1080)
+    th, tw = ty2 - ty1, tx2 - tx1
+    mid = tw // 2
+
+    def _place_blue_portrait(slot: int, p_img: np.ndarray) -> None:
+        ry1 = ty1 + int(round(slot * th / 5.0))
+        ry2 = ty1 + int(round((slot + 1) * th / 5.0))
+        rh = ry2 - ry1
+        px1, px2 = tx1, tx1 + int(mid * 0.13)
+        py1, py2 = ry1 + int(rh * 0.04), ry1 + int(rh * 0.72)
+        frame[py1:py2, px1:px2] = cv2.resize(p_img, (px2 - px1, py2 - py1), interpolation=cv2.INTER_AREA)
+
+    _place_blue_portrait(0, portraits["Aerok"])   # in blue picks -> accepted
+    _place_blue_portrait(1, portraits["Faelor"])  # NOT in blue picks -> must stay NULL
+    _place_blue_portrait(2, portraits["Bramel"])  # same hero as teammate blue_3 -> must stay NULL
+    _place_blue_portrait(3, portraits["Bramel"])  # blue_3 also has text OCR "Bramel" -> keeps Bramel
+
+    class _FakeVision:
+        def read_boxes(self, crop, upscale=1.5):
+            return []
+
+        def read_crops_parallel(self, crops, max_workers=4, upscale=2.0):
+            return {
+                "blue_0": [OCRBox("VELOR", 0.98, (260, 100, 120, 24)), OCRBox("3/1/5", 0.99, (260, 55, 90, 24))],
+                "blue_1": [OCRBox("KESTREL", 0.98, (260, 100, 120, 24)), OCRBox("2/1/4", 0.99, (260, 55, 90, 24))],
+                "blue_2": [OCRBox("SOLVIK", 0.98, (260, 100, 120, 24)), OCRBox("1/2/6", 0.99, (260, 55, 90, 24))],
+                "blue_3": [
+                    OCRBox("BRAMEL", 0.99, (260, 100, 120, 24)),
+                    OCRBox("4/0/3", 0.99, (260, 55, 90, 24)),
+                ],
+                "blue_4": [OCRBox("TAROX", 0.98, (260, 100, 120, 24)), OCRBox("0/2/8", 0.99, (260, 55, 90, 24))],
+            }
+
+    blue_pool = ["Aerok", "Bramel", "Cirav", "Dornix", "Elyna"]
+    pg = parse_postgame_frame(
+        frame,
+        prof,
+        vision_engine=_FakeVision(),
+        resolver=resolver,
+        portrait_matcher=matcher,
+        blue_draft_pool=blue_pool,
+        red_draft_pool=["Faelor"],
+    )
+    assert pg.rows[0].hero == "Aerok"
+    assert pg.rows[1].hero is None  # Faelor not in blue picks -> NULL
+    assert pg.rows[2].hero is None  # Bramel already given to teammate blue_3 -> NULL
+    assert pg.rows[3].hero == "Bramel"
+
+
+def test_t0249_results_portrait_rejects_low_margin_and_portrait_teammate_collision():
+    """T-0249: low-margin matches (< 0.06), text-layout 0.665 hits, and portrait-vs-portrait teammate collisions stay NULL."""
+    from pathlib import Path
+    import numpy as np
+    from draftvision.ocr.draft import HeroResolver
+    from draftvision.ocr.postgame import parse_postgame_frame
+    from draftvision.profiles import load_profile
+
+    prof = load_profile(Path(__file__).resolve().parents[1] / "profiles" / "m6_world.yaml")
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    resolver = HeroResolver(["Aerok", "Bramel", "Cirav", "Dornix", "Elyna"])
+
+    class _FakeVision:
+        def read_boxes(self, crop, upscale=1.5):
+            return []
+
+        def read_crops_parallel(self, crops, max_workers=4, upscale=2.0):
+            return {
+                f"blue_{i}": [
+                    OCRBox(f"PLR{i}", 0.98, (260, 100, 120, 24)),
+                    OCRBox("1/1/1", 0.99, (260, 55, 90, 24)),
+                ]
+                for i in range(5)
+            }
+
+    class _FakeMatcher:
+        def __init__(self):
+            self.calls = 0
+
+        def score_hud_portrait(self, crop, scales=(36, 46, 56, 64)):
+            self.calls += 1
+            if self.calls == 1:
+                # High score but low margin (0.04 < 0.06) -> must stay NULL.
+                return {"Aerok": 0.84, "Bramel": 0.80}
+            if self.calls == 2:
+                # Collides with slot 3 on Cirav within 0.02 -> both stay NULL.
+                return {"Cirav": 0.85, "Dornix": 0.60}
+            if self.calls == 3:
+                return {"Cirav": 0.83, "Dornix": 0.60}
+            if self.calls == 4:
+                # Clear winner in pool with margin 0.20 -> accepted.
+                return {"Dornix": 0.88, "Elyna": 0.68}
+            return {}
+
+    pg = parse_postgame_frame(
+        frame,
+        prof,
+        vision_engine=_FakeVision(),
+        resolver=resolver,
+        portrait_matcher=_FakeMatcher(),
+        blue_draft_pool=["Aerok", "Bramel", "Cirav", "Dornix", "Elyna"],
+    )
+    assert pg.rows[0].hero is None  # margin 0.04 < 0.06
+    assert pg.rows[1].hero is None  # ambiguous teammate collision on Cirav
+    assert pg.rows[2].hero is None  # ambiguous teammate collision on Cirav
+    assert pg.rows[3].hero == "Dornix"
+
+    # Opposite case: when a broadcast prints hero names (text OCR read >=1 teammate hero),
+    # a weak 0.665 portrait match on another slot is rejected -> NULL.
+    class _TextVision(_FakeVision):
+        def read_crops_parallel(self, crops, max_workers=4, upscale=2.0):
+            m = super().read_crops_parallel(crops, max_workers=max_workers, upscale=upscale)
+            m["blue_0"] = [OCRBox("AEROK", 0.99, (260, 100, 120, 24)), OCRBox("1/1/1", 0.99, (260, 55, 90, 24))]
+            return m
+
+    class _WeakHitMatcher:
+        def score_hud_portrait(self, crop, scales=(36, 46, 56, 64)):
+            return {"Bramel": 0.665}
+
+    pg_text = parse_postgame_frame(
+        frame,
+        prof,
+        vision_engine=_TextVision(),
+        resolver=resolver,
+        portrait_matcher=_WeakHitMatcher(),
+        blue_draft_pool=["Aerok", "Bramel", "Cirav", "Dornix", "Elyna"],
+    )
+    assert pg_text.rows[0].hero == "Aerok"
+    assert pg_text.rows[1].hero is None  # 0.665 < 0.75 on text-printed results screen -> NULL
