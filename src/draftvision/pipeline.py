@@ -580,7 +580,7 @@ def _probe_profile_from_video(
 
     unique_minimap_profs: Dict[Tuple, LayoutProfile] = {}
     for prof in registry.values():
-        sig = tuple(sorted((prof.groups.get("minimap") or {}).items()))
+        sig = tuple(sorted((prof.groups.get("spatial") or {}).items()))
         unique_minimap_profs.setdefault(sig, prof)
 
     live_frames = []
@@ -834,8 +834,6 @@ def analyze_match(
     last_alt_check_vod_s = -999.0
     auto_live_sample: List[bytes] = []
     last_live_sample_vod_s = -999.0
-    auto_any_sample: List[bytes] = []
-    last_any_sample_vod_s = -999.0
     early_fallback_candidates: Optional[List[LayoutProfile]] = None
     early_fallback_checked = False
     top_bar_blue_tags: List[Tuple[str, float]] = []
@@ -1423,14 +1421,13 @@ def analyze_match(
             break
 
         if auto_mode:
-            if is_live_minimap and len(auto_live_sample) < 12:
-                if len(auto_live_sample) < 5 or (frame.vod_time_s - last_live_sample_vod_s) >= 10.0:
+            if is_live_minimap:
+                if len(auto_live_sample) < 5 or (frame.vod_time_s - last_live_sample_vod_s) >= 20.0:
                     last_live_sample_vod_s = frame.vod_time_s
                     auto_live_sample.append(_encode_pre_profile_frame(frame.image_bgr))
-            elif not auto_live_sample and len(auto_any_sample) < 12:
-                if len(auto_any_sample) < 5 or (frame.vod_time_s - last_any_sample_vod_s) >= 2.0:
-                    last_any_sample_vod_s = frame.vod_time_s
-                    auto_any_sample.append(_encode_pre_profile_frame(frame.image_bgr))
+                    # Keep a bounded representative sample spread across the full game, not just early frames (T-0253).
+                    if len(auto_live_sample) > 16:
+                        del auto_live_sample[1::2]
 
             if (
                 not early_fallback_checked
@@ -1682,11 +1679,8 @@ def analyze_match(
         if early_fallback_candidates is not None:
             candidates = [p for p in early_fallback_candidates if p.name not in next_tried]
         else:
-            sample_bytes = auto_live_sample if auto_live_sample else auto_any_sample
-            if not sample_bytes and pre_profile_buffer:
-                step = max(1, len(pre_profile_buffer) // 12)
-                sample_bytes = [b for _, _, b in pre_profile_buffer[::step][:12]]
-            sample_imgs = [_decode_pre_profile_frame(b) for b in sample_bytes]
+            # T-0253: Score fallback candidates on live gameplay frames ONLY (never interview/draft/desk frames).
+            sample_imgs = [_decode_pre_profile_frame(b) for b in auto_live_sample]
             candidates = rank_profiles_on_frames(
                 sample_imgs,
                 registry,

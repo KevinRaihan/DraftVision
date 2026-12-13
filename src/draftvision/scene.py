@@ -522,16 +522,24 @@ class SceneStateMachine:
 
 
 def detect_minimap_present(frame_bgr: np.ndarray, profile: LayoutProfile) -> bool:
-    """Detect whether the Land of Dawn minimap occupies the top-left minimap ROI."""
+    """Detect whether the Land of Dawn minimap occupies the top-left minimap ROI (T-0253).
+
+    Checks green-teal terrain (H in [55..103], excluding pure blue studio walls H>104),
+    detail edge density, red enemy structures in the top-right quadrant, and blue allied
+    structures in the bottom-left quadrant.
+    """
     h, w = frame_bgr.shape[:2]
     x1, y1, x2, y2 = profile.get("spatial", "minimap").to_pixels(w, h)
     crop = frame_bgr[y1:y2, x1:x2]
     if crop.size == 0:
         return False
+    ch, cw = crop.shape[:2]
+    if ch < 8 or cw < 8:
+        return False
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     terrain_mask = (
         (hsv[:, :, 0] >= 55)
-        & (hsv[:, :, 0] <= 115)
+        & (hsv[:, :, 0] <= 103)
         & (hsv[:, :, 1] >= 25)
         & (hsv[:, :, 1] <= 220)
         & (hsv[:, :, 2] >= 25)
@@ -541,7 +549,14 @@ def detect_minimap_present(frame_bgr: np.ndarray, profile: LayoutProfile) -> boo
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(gray, 60, 150)
     edge_frac = float((edges > 0).mean())
-    return terrain_frac >= 0.22 and edge_frac >= 0.04
+    if terrain_frac < 0.22 or edge_frac < 0.04:
+        return False
+
+    tr = hsv[: max(1, int(ch * 0.45)), int(cw * 0.55) :]
+    tr_red = float((((tr[:, :, 0] <= 12) | (tr[:, :, 0] >= 165)) & (tr[:, :, 1] >= 90) & (tr[:, :, 2] >= 80)).mean())
+    bl = hsv[int(ch * 0.55) :, : max(1, int(cw * 0.45))]
+    bl_blue = float(((bl[:, :, 0] >= 90) & (bl[:, :, 0] <= 125) & (bl[:, :, 1] >= 90) & (bl[:, :, 2] >= 100)).mean())
+    return tr_red >= 0.015 and bl_blue >= 0.02
 
 
 def _vertical_five_card_edge_score(panel: np.ndarray) -> float:

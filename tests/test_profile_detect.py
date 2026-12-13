@@ -660,3 +660,207 @@ def test_t0177_pre_probed_auto_mode_never_wipes_draft_on_pre_overlay_frames(tmp_
     conn.close()
     assert teams == ("ALP", "BET")
     assert picks == 2
+
+
+def test_t0253_minimap_rejects_studio_blue_interview_and_accepts_land_of_dawn():
+    """T-0253: detect_minimap_present rejects pure-blue studio/interview backdrops (no red top-right base)
+    and accepts synthetic Land of Dawn minimaps with green-teal terrain, edges, red top-right, and blue bottom-left."""
+    import numpy as np
+    from draftvision.scene import detect_minimap_present
+
+    prof = load_profile_registry(REPO_ROOT / "profiles")["mpl_id_s16_gf"]
+    x1, y1, x2, y2 = prof.get("spatial", "minimap").to_pixels(1920, 1080)
+
+    # 1. Pure blue studio LED wall with textured lines (previously fooled H <= 115) -> False!
+    interview = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    # BGR (180, 90, 20) -> HSV H ≈ 108 (pure blue), S ≈ 226, V ≈ 180
+    interview[y1:y2, x1:x2] = (180, 90, 20)
+    for k in range(y1, y2, 12):
+        cv2.line(interview, (x1, k), (x2, k + 15), (220, 140, 60), 2)
+    assert detect_minimap_present(interview, prof) is False
+
+    # 2. Synthetic Land of Dawn minimap: dark green-teal terrain (BGR 100, 110, 40 -> HSV H ≈ 86),
+    # diagonal lanes/edges, crimson red base in top-right quadrant, cyan-blue base in bottom-left quadrant -> True!
+    live = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    live[y1:y2, x1:x2] = (100, 110, 40)
+    mh, mw = y2 - y1, x2 - x1
+    for step in range(0, mw, 16):
+        cv2.line(live, (x1 + step, y1), (x1, y1 + step), (55, 75, 30), 2)
+        cv2.line(live, (x1 + step, y2 - 1), (x2 - 1, y1 + step), (55, 75, 30), 2)
+    # Red top-right base + turrets
+    cv2.rectangle(live, (x1 + int(mw * 0.70), y1 + int(mh * 0.05)), (x1 + int(mw * 0.94), y1 + int(mh * 0.30)), (30, 30, 220), -1)
+    # Blue bottom-left base + turrets
+    cv2.rectangle(live, (x1 + int(mw * 0.06), y1 + int(mh * 0.70)), (x1 + int(mw * 0.30), y1 + int(mh * 0.94)), (230, 150, 20), -1)
+    assert detect_minimap_present(live, prof) is True
+
+
+def test_t0253_rank_profiles_single_pass_median_and_exclude_guards(monkeypatch):
+    """T-0253 / T-0212 mutation guards:
+    1) 1 passing frame out of 2 is rejected (fails if required_passes drops to 1);
+    2) 2 passing of 4 with median < min_score is rejected (fails if median bar is dropped);
+    3) prof.name in exclude_names is excluded even when registry key differs (fails if excluded check removed)."""
+    import numpy as np
+    from draftvision.profiles import ProfileMatchScore, rank_profiles_on_frames
+
+    reg = load_profile_registry(REPO_ROOT / "profiles")
+    prof_gf = reg["mpl_id_s16_gf"]
+    prof_m6 = reg["m6_world"]
+    small_reg = {"mpl_id_s16_gf": prof_gf, "m6_world": prof_m6}
+
+    def _mk_frame(tag: int) -> np.ndarray:
+        im = np.zeros((16, 16, 3), dtype=np.uint8)
+        im[0, 0, 0] = tag
+        return im
+
+    class _DummyRapid:
+        pass
+
+    # Guard 1: 2 frames [0.95, 0.10] -> passing=1 < required_passes=2 -> must NOT rank.
+    scores_g1 = {0: 0.95, 1: 0.10}
+    monkeypatch.setattr(
+        "draftvision.profiles.score_profile_on_frame",
+        lambda frame, prof, rapid_engine=None: ProfileMatchScore(
+            prof.name, prof.competition, prof.region, prof.season,
+            scores_g1[int(frame[0, 0, 0])] if prof.name == "mpl_id_s16_gf" else 0.10,
+            True, 100.0, 5000, 5000, 1, 1,
+        ),
+    )
+    assert rank_profiles_on_frames([_mk_frame(0), _mk_frame(1)], small_reg, rapid_engine=_DummyRapid()) == []
+
+    # Guard 2: 4 frames [0.70, 0.70, 0.10, 0.10] -> passing=2 >= required_passes=2,
+    # BUT true median = (0.10 + 0.70)/2 = 0.40 < 0.65 -> must NOT rank!
+    scores_g2 = {0: 0.70, 1: 0.70, 2: 0.10, 3: 0.10}
+    monkeypatch.setattr(
+        "draftvision.profiles.score_profile_on_frame",
+        lambda frame, prof, rapid_engine=None: ProfileMatchScore(
+            prof.name, prof.competition, prof.region, prof.season,
+            scores_g2[int(frame[0, 0, 0])] if prof.name == "mpl_id_s16_gf" else 0.10,
+            True, 100.0, 5000, 5000, 1, 1,
+        ),
+    )
+    assert (
+        rank_profiles_on_frames(
+            [_mk_frame(0), _mk_frame(1), _mk_frame(2), _mk_frame(3)],
+            small_reg,
+            rapid_engine=_DummyRapid(),
+        )
+        == []
+    )
+    # Control: when median >= 0.65 ([0.75, 0.75, 0.60, 0.60], median=0.675), it ranks!
+    scores_g2_ok = {0: 0.75, 1: 0.75, 2: 0.60, 3: 0.60}
+    monkeypatch.setattr(
+        "draftvision.profiles.score_profile_on_frame",
+        lambda frame, prof, rapid_engine=None: ProfileMatchScore(
+            prof.name, prof.competition, prof.region, prof.season,
+            scores_g2_ok[int(frame[0, 0, 0])] if prof.name == "mpl_id_s16_gf" else 0.10,
+            True, 100.0, 5000, 5000, 1, 1,
+        ),
+    )
+    ranked_ok = rank_profiles_on_frames(
+        [_mk_frame(0), _mk_frame(1), _mk_frame(2), _mk_frame(3)],
+        small_reg,
+        rapid_engine=_DummyRapid(),
+    )
+    assert [p.name for p in ranked_ok] == ["mpl_id_s16_gf"]
+
+    # Guard 3: prof.name in exclude_names is skipped even when stored under an alias key in registry.
+    alias_reg = {"alias_gf": prof_gf, "m6_world": prof_m6}
+    monkeypatch.setattr(
+        "draftvision.profiles.score_profile_on_frame",
+        lambda frame, prof, rapid_engine=None: ProfileMatchScore(
+            prof.name, prof.competition, prof.region, prof.season,
+            0.95 if prof.name == "mpl_id_s16_gf" else 0.10,
+            True, 100.0, 5000, 5000, 1, 1,
+        ),
+    )
+    assert (
+        rank_profiles_on_frames(
+            [_mk_frame(0), _mk_frame(1)],
+            alias_reg,
+            rapid_engine=_DummyRapid(),
+            exclude_names=["mpl_id_s16_gf"],
+        )
+        == []
+    )
+
+
+def test_t0253_early_fallback_does_not_fire_when_hud_already_fits(tmp_path, monkeypatch):
+    """T-0253 / T-0212 mutation guard: when pick 1 already fits live HUD frames (hud_fit_frames > 0),
+    early fallback must NOT abort and re-run the stream even if another untried profile scores high."""
+    summary, db, stream_counts = _run_synthetic_auto_pipeline(
+        tmp_path,
+        monkeypatch,
+        num_frames=40,
+        initial_pick_name="mpl_id_s16_gf",
+        fitting_profile_name="mpl_id_s16_gf",
+        visual_scores_by_name={"mpl_id_s16_gf": 0.90, "m6_world": 0.95},
+    )
+    assert summary.error is None
+    assert summary.profile == "mpl_id_s16_gf"
+    assert len(stream_counts) == 1
+    assert stream_counts[0] == 40
+    assert db.exists()
+
+
+def test_t0253_fallback_never_scores_non_live_frames(tmp_path, monkeypatch):
+    """T-0253: when a run fails with 0 live minimap frames, fallback passes 0 non-live frames to rank_profiles_on_frames."""
+    import types
+    import numpy as np
+    from draftvision.ocr.hud import HUDFrameReading
+    from draftvision.pipeline import analyze_match
+    from draftvision.scene import SceneObservation
+
+    reg = load_profile_registry(REPO_ROOT / "profiles")
+    seen_frame_counts: list[int] = []
+
+    def fake_rank(frames, registry, **kw):
+        seen_frame_counts.append(len(frames))
+        return []
+
+    class _FakeRapid:
+        def read_line(self, crop):
+            return (None, 0.0)
+
+        def detect_and_read(self, crop):
+            return []
+
+    def fake_stream(vod, fps=1.0, start_s=0.0, duration_s=None):
+        for i in range(6):
+            yield types.SimpleNamespace(
+                index=i,
+                vod_time_s=float(i * 10),
+                image_bgr=np.zeros((1080, 1920, 3), dtype=np.uint8),
+            )
+
+    monkeypatch.setattr("draftvision.pipeline._probe_profile_from_video", lambda *a, **k: reg["m6_world"])
+    monkeypatch.setattr("draftvision.pipeline.rank_profiles_on_frames", fake_rank)
+    monkeypatch.setattr("draftvision.pipeline.stream_frames", fake_stream)
+    monkeypatch.setattr(
+        "draftvision.pipeline.observe_frame",
+        lambda img, prof, read_clock, frame_idx=0, vod_time_s=0.0, text_reader=None: SceneObservation(
+            frame_idx=frame_idx, vod_time_s=vod_time_s,
+            clock_s=None, clock_confidence=0.0, has_minimap=False,
+        ),
+    )
+    monkeypatch.setattr(
+        "draftvision.ocr.hud.HUDReader.read_frame",
+        lambda self, img, dec: HUDFrameReading(
+            frame_idx=dec.frame_idx, vod_time_s=dec.vod_time_s, scene=dec.scene,
+            is_valid=False, game_index=dec.game_index, game_clock_s=None, clock_confidence=None,
+        ),
+    )
+    summary = analyze_match(
+        "non_live.mp4",
+        profile_path="auto",
+        profiles_dir=REPO_ROOT / "profiles",
+        fps=0.1,
+        enable_spells=False,
+        enable_items=False,
+        enable_minimap=False,
+        enable_draft=False,
+        enable_postgame=False,
+        rapid_engine=_FakeRapid(),
+    )
+    assert summary.error is not None
+    assert seen_frame_counts == [0]
+

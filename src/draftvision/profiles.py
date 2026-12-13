@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from statistics import median
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -538,7 +539,7 @@ def rank_profiles_on_frames(
             ]
             passing = sum(1 for sc in frame_scores if sc >= min_score)
             mean_score = sum(frame_scores) / n_frames
-            median_score = sorted(frame_scores)[n_frames // 2]
+            median_score = float(median(frame_scores))
             if passing >= required_passes and median_score >= min_score:
                 visual_ranked.append((passing, mean_score, rep.name, rep))
 
