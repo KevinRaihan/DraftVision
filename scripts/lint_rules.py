@@ -22,13 +22,20 @@ Rules enforced:
 from __future__ import annotations
 
 import ast
+import hashlib
+import io
 import json
 import re
 import sqlite3
 import sys
+import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+DEFAULT_PATTERNS_PATH: Path = Path(__file__).resolve().parent / "lint_data" / "banned_patterns.txt"
+DEFAULT_HASHES_PATH: Path = Path(__file__).resolve().parent / "lint_data" / "entity_hashes.txt"
+_AMBIGUOUS_TOKEN_HEROES: frozenset[str] = frozenset({"alpha", "atlas"})
 
 MEASURED_ARG_NAMES: frozenset[str] = frozenset(
     {
@@ -245,6 +252,22 @@ def check_no_confidence_floor(src_root: Path) -> List[Violation]:
     return out
 
 
+def _entity_hash(text: str) -> str:
+    norm = re.sub(r"\s+", " ", text.strip().lower())
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_line_list(path: Optional[Path]) -> Set[str]:
+    if path is None or not path.exists():
+        return set()
+    items: Set[str] = set()
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip().lower()
+        if line and not line.startswith("#"):
+            items.add(line)
+    return items
+
+
 def _load_catalog_hero_names(catalog_path: Optional[Path]) -> Set[str]:
     if catalog_path is None or not catalog_path.exists():
         return set()
@@ -260,27 +283,112 @@ def _load_catalog_hero_names(catalog_path: Optional[Path]) -> Set[str]:
     return names
 
 
+def _looks_like_entity_lookup_dict(node: ast.Dict) -> bool:
+    """Detect hardcoded team-tag / player-alias / hero-alias lookup dicts regardless of variable name."""
+    if len(node.keys) < 2:
+        return False
+    keys: List[str] = []
+    for k in node.keys:
+        if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
+            return False
+        ks = k.value.strip()
+        if not (2 <= len(ks) <= 12) or "_" in ks or "/" in ks or "." in ks:
+            return False
+        keys.append(ks)
+
+    has_seq_vals = True
+    has_name_str_vals = True
+    for v in node.values:
+        if isinstance(v, (ast.Tuple, ast.List, ast.Set)) and v.elts:
+            if not all(
+                isinstance(e, ast.Constant)
+                and isinstance(e.value, str)
+                and len(e.value.strip()) >= 2
+                and "_" not in e.value
+                for e in v.elts
+            ):
+                has_seq_vals = False
+            has_name_str_vals = False
+        elif isinstance(v, ast.Constant) and isinstance(v.value, str):
+            has_seq_vals = False
+            vs = v.value.strip()
+            if len(vs) < 3 or "_" in vs or "/" in vs:
+                has_name_str_vals = False
+            # Require either uppercase/capitalized name values or uppercase tag keys to avoid plain lowercase code maps.
+            if not (any(ch.isupper() for ch in vs) or all(k.isupper() for k in keys)):
+                has_name_str_vals = False
+        else:
+            has_seq_vals = False
+            has_name_str_vals = False
+    return has_seq_vals or has_name_str_vals
+
+
+def _text_matches_banned(
+    text: str,
+    *,
+    banned_names: Set[str],
+    banned_hashes: Set[str],
+    check_exact: bool,
+) -> Optional[str]:
+    norm = re.sub(r"\s+", " ", text.strip().lower())
+    if not norm:
+        return None
+    if check_exact:
+        if norm in banned_names:
+            return text.strip()
+        if banned_hashes and _entity_hash(norm) in banned_hashes:
+            return text.strip()
+    words = re.findall(r"[a-z0-9_]+", norm)
+    for w in words:
+        if "_" in w:
+            continue
+        if len(w) >= 4:
+            if w in banned_names and w not in _AMBIGUOUS_TOKEN_HEROES:
+                return w
+            if banned_hashes and _entity_hash(w) in banned_hashes:
+                return w
+    if banned_hashes and len(words) >= 2:
+        for span in (2, 3):
+            for i in range(len(words) - span + 1):
+                chunk = words[i : i + span]
+                if any("_" in w for w in chunk):
+                    continue
+                phrase = " ".join(chunk)
+                if len(phrase) >= 6 and _entity_hash(phrase) in banned_hashes:
+                    return phrase
+    return None
+
+
 def check_no_hardcoded_names_in_src(
     src_root: Path,
     *,
     catalog_path: Optional[Path] = None,
+    patterns_path: Optional[Path] = DEFAULT_PATTERNS_PATH,
+    hashes_path: Optional[Path] = DEFAULT_HASHES_PATH,
     extra_banned_names: Iterable[str] = (),
 ) -> List[Violation]:
-    """Rule 3: No clip/frame names, hero names, or hardcoded team/player/hero lookup tables in src/."""
-    banned_names = _load_catalog_hero_names(catalog_path) | {
-        n.strip().lower() for n in extra_banned_names if len(n.strip()) >= 3
-    }
+    """Rule 3: No clip/frame names, hero/player/team names, or hardcoded entity lookup tables in src/ (also in CI without data/)."""
+    banned_names = (
+        _load_line_list(patterns_path)
+        | _load_catalog_hero_names(catalog_path)
+        | {n.strip().lower() for n in extra_banned_names if len(n.strip()) >= 3}
+    )
+    banned_hashes = _load_line_list(hashes_path)
     out: List[Violation] = []
     for path in _iter_py_files(src_root):
         if "catalog" in path.parts or "profiles" in path.parts:
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
         doc_ids = _docstring_node_ids(tree)
+        flagged_dict_ids: Set[int] = set()
         for node in ast.walk(tree):
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for t in targets:
                     if isinstance(t, ast.Name) and _HARDCODED_NAME_TABLE_RE.search(t.id):
+                        if node.value is not None:
+                            flagged_dict_ids.add(id(node.value))
                         out.append(
                             Violation(
                                 rule="no_hardcoded_names_in_src",
@@ -289,6 +397,16 @@ def check_no_hardcoded_names_in_src(
                                 message=f"hardcoded team/player/hero/clip lookup table `{t.id}` in src/",
                             )
                         )
+            elif isinstance(node, ast.Dict) and id(node) not in flagged_dict_ids:
+                if _looks_like_entity_lookup_dict(node):
+                    out.append(
+                        Violation(
+                            rule="no_hardcoded_names_in_src",
+                            path=str(path),
+                            line=node.lineno,
+                            message="hardcoded team-tag/player/hero lookup dict literal in src/",
+                        )
+                    )
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
                 val = node.value
                 if _CLIP_OR_FRAME_RE.search(val):
@@ -300,8 +418,13 @@ def check_no_hardcoded_names_in_src(
                             message=f"clip/frame name literal {val!r} in src/",
                         )
                     )
-                norm = val.strip().lower()
-                if norm and norm in banned_names:
+                hit = _text_matches_banned(
+                    val,
+                    banned_names=banned_names,
+                    banned_hashes=banned_hashes,
+                    check_exact=True,
+                )
+                if hit is not None:
                     out.append(
                         Violation(
                             rule="no_hardcoded_names_in_src",
@@ -310,6 +433,35 @@ def check_no_hardcoded_names_in_src(
                             message=f"hardcoded hero/entity name literal {val!r} in src/",
                         )
                     )
+        # Scan # comments for hardcoded hero/player/team/clip names as well.
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type != tokenize.COMMENT:
+                continue
+            comment_text = tok.string.lstrip("#").strip()
+            if _CLIP_OR_FRAME_RE.search(comment_text):
+                out.append(
+                    Violation(
+                        rule="no_hardcoded_names_in_src",
+                        path=str(path),
+                        line=tok.start[0],
+                        message=f"clip/frame name in comment {tok.string!r} in src/",
+                    )
+                )
+            hit = _text_matches_banned(
+                comment_text,
+                banned_names=banned_names,
+                banned_hashes=banned_hashes,
+                check_exact=False,
+            )
+            if hit is not None:
+                out.append(
+                    Violation(
+                        rule="no_hardcoded_names_in_src",
+                        path=str(path),
+                        line=tok.start[0],
+                        message=f"hardcoded hero/entity name in comment ({hit!r}) in src/",
+                    )
+                )
     return out
 
 

@@ -691,7 +691,7 @@ class PortraitTemplateMatcher:
                         if k != best_idx:
                             out[k] = (None, None)
             # Final pass: if 4 of 5 cards matched cleanly against the catalog AND a partial draft pool
-            # contains 1 unassigned hero that wasn't matched yet (e.g. revamped art like Irithel),
+            # contains 1 unassigned hero that wasn't matched yet (e.g. revamped skin/splash art),
             # assign that unique remaining pool hero when its visual score is plausible (>= 0.50).
             still_unmatched = [idx for idx, (h, _) in enumerate(out) if h is None]
             matched_now = {h for h, _ in out if h is not None}

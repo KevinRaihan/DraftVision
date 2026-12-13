@@ -194,7 +194,7 @@ def _resolve_hero_cleaned(
         res, kind, mult = resolver.resolve_with_kind(cand, allow_fuzzy=allow_fuzzy, allow_prefix=False)
         if res is not None:
             return (res, kind, mult)
-    # Handle 1-char leading role-icon glued to hero name (e.g. 'ẠLANCELOT' -> 'LANCELOT', 'VUZHONG' -> 'YU ZHONG').
+    # Handle 1-char leading role-icon glued to hero name (e.g. 'ẠSTARBLADE' -> 'STARBLADE', 'VOSOLAR' -> 'VO SOLAR').
     stripped_alpha = re.sub(r"[^A-Za-z]", "", cleaned)
     if len(stripped_alpha) >= 5:
         res, kind, mult = resolver.resolve_with_kind(stripped_alpha[1:], allow_fuzzy=False, allow_prefix=False)

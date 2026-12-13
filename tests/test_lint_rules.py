@@ -80,7 +80,7 @@ def test_rule3_no_hardcoded_names_in_src(tmp_path: Path) -> None:
     bad_dir = tmp_path / "bad"
     bad_dir.mkdir()
     (bad_dir / "mod.py").write_text(
-        "TEAM_TAGS = {'aa': ('alpha', 'aces')}\n"
+        "TEAM_TAGS = {'aa': ('solaris', 'lunari')}\n"
         "def helper(path: str) -> str:\n"
         "    if path == 'frame_305s':\n"
         "        return 'Starblade'\n"
@@ -100,6 +100,89 @@ def test_rule3_no_hardcoded_names_in_src(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert lr.check_no_hardcoded_names_in_src(good_dir, extra_banned_names=("Starblade",)) == []
+
+
+def test_t0255_ci_pattern_list_entity_hashes_and_structural_team_tag_dict(tmp_path: Path) -> None:
+    """T-0255: Rule 3 catches committed patterns (even with no data/ catalog), hashed entities in strings/comments,
+    and arbitrary-named team-tag dicts in CI."""
+    import hashlib
+    import shutil
+    import subprocess
+
+    lr = _load_lint_module()
+    assert lr.DEFAULT_PATTERNS_PATH.exists()
+    assert lr.DEFAULT_HASHES_PATH.exists()
+    assert "zephyruslintsentinel" in lr._load_line_list(lr.DEFAULT_PATTERNS_PATH)
+
+    # 1. Planted made-up-but-listed sentinel name fails CI even when data/catalog/catalog.json does NOT exist.
+    ci_repo = tmp_path / "ci_no_data"
+    src_pkg = ci_repo / "src" / "draftvision"
+    tests_dir = ci_repo / "tests"
+    src_pkg.mkdir(parents=True)
+    tests_dir.mkdir(parents=True)
+    (src_pkg / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copytree(REPO_ROOT / "src" / "draftvision" / "catalog", src_pkg / "catalog")
+    (src_pkg / "schema.py").write_text(
+        (REPO_ROOT / "src" / "draftvision" / "schema.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (src_pkg / "planted.py").write_text(
+        "def tag() -> str:\n    return 'ZephyrusLintSentinel'\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, str(LINT_SCRIPT), str(ci_repo)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert "no_hardcoded_names_in_src" in proc.stderr
+    assert "ZephyrusLintSentinel" in proc.stderr
+
+    # 2. Structural team-tag lookup dict with arbitrary variable name fails without data/.
+    dict_dir = tmp_path / "dict_bad"
+    dict_dir.mkdir()
+    (dict_dir / "mod.py").write_text(
+        "ORG_LOOKUP = {'SOL': 'Solar Wolves', 'LUN': 'Lunar Foxes'}\n",
+        encoding="utf-8",
+    )
+    dict_hits = lr.check_no_hardcoded_names_in_src(dict_dir, catalog_path=None)
+    assert len(dict_hits) == 1
+    assert dict_hits[0].rule == "no_hardcoded_names_in_src"
+
+    # 3. Hashed entity list catches made-up listed names in BOTH string literals AND comments (no plaintext in hash file).
+    custom_hashes = tmp_path / "custom_hashes.txt"
+    h_player = hashlib.sha256(b"zelmar99").hexdigest()[:16]
+    h_team = hashlib.sha256(b"solar wolves").hexdigest()[:16]
+    custom_hashes.write_text(f"{h_player}\n{h_team}\n", encoding="utf-8")
+
+    hash_dir = tmp_path / "hash_bad"
+    hash_dir.mkdir()
+    (hash_dir / "mod.py").write_text(
+        "def check(ign: str) -> bool:\n"
+        "    # workaround for Solar Wolves roster\n"
+        "    return ign == 'Zelmar99'\n",
+        encoding="utf-8",
+    )
+    hash_hits = lr.check_no_hardcoded_names_in_src(
+        hash_dir,
+        catalog_path=None,
+        patterns_path=None,
+        hashes_path=custom_hashes,
+    )
+    assert len(hash_hits) == 2
+    assert all(v.rule == "no_hardcoded_names_in_src" for v in hash_hits)
+
+    # Opposite case: clean code with normal code dicts and non-listed made-up names passes.
+    clean_dir = tmp_path / "clean_ok"
+    clean_dir.mkdir()
+    (clean_dir / "mod.py").write_text(
+        "EVENT_MAP = {'bought': 'ITEM_BOUGHT', 'sold': 'ITEM_SOLD'}\n"
+        "def helper(name: str) -> str:\n"
+        "    return name.strip()\n",
+        encoding="utf-8",
+    )
+    assert lr.check_no_hardcoded_names_in_src(clean_dir, catalog_path=None, hashes_path=custom_hashes) == []
 
 
 def test_rule4_no_insert_or_ignore_and_check_not_null(tmp_path: Path) -> None:
