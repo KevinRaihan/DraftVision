@@ -353,29 +353,9 @@ class PortraitTemplateMatcher:
         self._ban_templates_cache = built
         return built
 
-    def match_ban(
-        self,
-        crop_bgr: np.ndarray,
-        *,
-        min_score: float = 0.47,
-        min_margin: float = 0.04,
-    ) -> Tuple[Optional[str], float]:
-        """Aspect-preserving, flip-invariant multi-scale grayscale + Sobel matcher with z-score calibration (T-0177, T-0250)."""
-        if not self._ban_gray_sources or crop_bgr is None or crop_bgr.size == 0:
-            return (None, 0.0)
-        ch, cw = crop_bgr.shape[:2]
-        scale = 64.0 / max(1, min(ch, cw))
-        nh = min(112, max(64, int(round(ch * scale))))
-        nw = min(112, max(64, int(round(cw * scale))))
-        g_query = cv2.cvtColor(cv2.resize(crop_bgr, (nw, nh), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
-        if float(g_query.std()) < 10.0:
-            return (None, 0.0)
-        digest = hashlib.blake2b(crop_bgr.tobytes(), digest_size=16).digest()
-        cache_key = (digest, crop_bgr.shape, float(min_score), float(min_margin))
-        cached = self._ban_result_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
+    def _score_ban_gray(self, g_query: np.ndarray) -> List[Tuple[float, str]]:
+        """Score a resized grayscale ban crop against all hero ban templates (descending score)."""
+        nh, nw = g_query.shape[:2]
         px_q, py_q, pmag_q = self._sobel_feats(g_query)
         cy, cx = nh // 2, nw // 2
         g_in = g_query[cy - 26 : cy + 26, cx - 26 : cx + 26]
@@ -420,26 +400,77 @@ class PortraitTemplateMatcher:
                     best_comb = comb
             if best_comb > 0.24:
                 scored.append((best_comb, hero))
-
         scored.sort(key=lambda item: (-item[0], item[1]))
+        return scored
+
+    @staticmethod
+    def _ban_z_score(scored: List[Tuple[float, str]]) -> float:
+        c1 = scored[0][0]
+        bg_scores = [s for s, _ in scored[1:] if s > 0.0]
+        return (
+            (c1 - float(np.mean(bg_scores))) / (float(np.std(bg_scores)) + 1e-6)
+            if len(bg_scores) >= 10
+            else 10.0
+        )
+
+    def match_ban(
+        self,
+        crop_bgr: np.ndarray,
+        *,
+        min_score: float = 0.485,
+        min_margin: float = 0.04,
+    ) -> Tuple[Optional[str], float]:
+        """Aspect-preserving, flip- and mild-rotation-invariant grayscale + Sobel matcher with z-score calibration (T-0177, T-0250)."""
+        if not self._ban_gray_sources or crop_bgr is None or crop_bgr.size == 0:
+            return (None, 0.0)
+        ch, cw = crop_bgr.shape[:2]
+        scale = 64.0 / max(1, min(ch, cw))
+        nh = min(112, max(64, int(round(ch * scale))))
+        nw = min(112, max(64, int(round(cw * scale))))
+        g_query = cv2.cvtColor(cv2.resize(crop_bgr, (nw, nh), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        if float(g_query.std()) < 10.0:
+            return (None, 0.0)
+        digest = hashlib.blake2b(crop_bgr.tobytes(), digest_size=16).digest()
+        cache_key = (digest, crop_bgr.shape, float(min_score), float(min_margin))
+        cached = self._ban_result_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        scored = self._score_ban_gray(g_query)
         result: Tuple[Optional[str], float]
         if not scored:
             result = (None, 0.0)
         else:
             c1, h1 = scored[0]
             c2 = scored[1][0] if len(scored) > 1 else 0.0
-            bg_scores = [s for s, _ in scored[1:] if s > 0.0]
-            z_score = (
-                (c1 - float(np.mean(bg_scores))) / (float(np.std(bg_scores)) + 1e-6)
-                if len(bg_scores) >= 10
-                else 10.0
-            )
+            z_score = self._ban_z_score(scored)
             if (c1 >= min_score and (c1 - c2) >= min_margin and z_score >= 3.8) or (
                 c1 >= (min_score - 0.04) and (c1 - c2) >= max(min_margin + 0.04, 0.08) and z_score >= 4.8
             ):
                 result = (h1, min(1.0, round(c1, 4)))
             else:
                 result = (None, max(0.0, round(c1, 4)))
+
+        # Fallback for mildly tilted broadcast ban portraits (e.g. ~18 deg head tilt):
+        # only runs when the 0-deg pass found no match and enforces a stricter score/margin/z bar.
+        if result[0] is None:
+            rot_min_score = max(min_score + 0.065, 0.55)
+            rot_min_margin = max(min_margin + 0.02, 0.06)
+            best_rot: Optional[Tuple[str, float]] = None
+            for ang in (18.0, -18.0):
+                mat = cv2.getRotationMatrix2D((nw / 2.0, nh / 2.0), ang, 1.0)
+                g_rot = cv2.warpAffine(g_query, mat, (nw, nh), borderMode=cv2.BORDER_REPLICATE)
+                r_scored = self._score_ban_gray(g_rot)
+                if not r_scored:
+                    continue
+                rc1, rh1 = r_scored[0]
+                rc2 = r_scored[1][0] if len(r_scored) > 1 else 0.0
+                rz = self._ban_z_score(r_scored)
+                if rc1 >= rot_min_score and (rc1 - rc2) >= rot_min_margin and rz >= 4.5:
+                    if best_rot is None or rc1 > best_rot[1]:
+                        best_rot = (rh1, min(1.0, round(rc1, 4)))
+            if best_rot is not None:
+                result = best_rot
 
         if len(self._ban_result_cache) >= 256:
             self._ban_result_cache.clear()

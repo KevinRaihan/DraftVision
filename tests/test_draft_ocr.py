@@ -995,6 +995,37 @@ def test_t0254_ban_matcher_min_score_bar_without_zscore_and_white_card_fill_guar
     assert all(s.hero is None for s in (*filled.blue_picks, *filled.red_picks))
 
 
+def test_t0250_ban_matcher_recovers_tilted_portrait_via_rotation_fallback(tmp_path: Path):
+    """T-0250: a ban portrait tilted ~18 degrees fails 0-deg matching but is recovered by the strict +/-18 deg fallback."""
+    import cv2
+    import numpy as np
+
+    hdir = tmp_path / "rot_heroes"
+    hdir.mkdir()
+    im_a = np.full((100, 100, 3), 30, dtype=np.uint8)
+    # Asymmetric high-contrast synthetic face/emblem that decorrelates at 18 deg rotation.
+    cv2.line(im_a, (20, 22), (80, 22), (240, 240, 240), 4)
+    cv2.line(im_a, (24, 34), (76, 34), (210, 210, 210), 3)
+    cv2.rectangle(im_a, (26, 46), (44, 62), (235, 235, 235), -1)
+    cv2.rectangle(im_a, (58, 46), (74, 72), (235, 235, 235), 2)
+    cv2.line(im_a, (30, 80), (70, 80), (225, 225, 225), 3)
+
+    im_b = np.full((100, 100, 3), 30, dtype=np.uint8)
+    for k in range(10, 95, 14):
+        cv2.line(im_b, (k, 10), (k, 90), (220, 220, 220), 3)
+
+    cv2.imwrite(str(hdir / "HeroA.png"), im_a)
+    cv2.imwrite(str(hdir / "HeroB.png"), im_b)
+    pm = PortraitTemplateMatcher(hdir, HeroResolver(["HeroA", "HeroB"]))
+
+    # Tilt HeroA by -18 degrees (so +18 degree un-rotation in match_ban aligns it cleanly).
+    mat = cv2.getRotationMatrix2D((50.0, 50.0), -18.0, 1.0)
+    tilted = cv2.warpAffine(im_a, mat, (100, 100), borderMode=cv2.BORDER_REPLICATE)
+    pred, sc = pm.match_ban(tilted)
+    assert pred == "HeroA" and sc >= 0.70
+
+
+
 
 
 
