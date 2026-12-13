@@ -533,3 +533,139 @@ def rebuild_derived_events(
                 merged_events.append(ev)
         save_events_to_db(conn, match_id, merged_events, commit=False)
     return merged_events
+
+
+def reconcile_final_kills_from_postgame(
+    conn: sqlite3.Connection,
+    match_id: str,
+    *,
+    max_tail_delta: int = 5,
+    commit: bool = True,
+) -> List[VodEvent]:
+    """Reconcile end-of-game HUD kill count and KILL events with verified results-screen kills (T-0252).
+
+    Only applies when all 5 player kill counts on `side` and all 5 player death counts on the
+    opponent side are non-null in `vod_player_postgame`, `0 <= opp_deaths - pg_kills <= 2`, and
+    the final live HUD count lags `pg_kills` by a plausible final-fight delta (`1 <= delta <= max_tail_delta`).
+    Never invents game clock timestamps (`game_clock_s=None`, `uncertain_window=True`).
+    """
+    pg_rows = conn.execute(
+        "SELECT side, kills, deaths, confidence, field_confidences_json "
+        "FROM vod_player_postgame WHERE match_id = ?",
+        (match_id,),
+    ).fetchall()
+    if not pg_rows:
+        return []
+
+    kills_by_side: Dict[str, List[int]] = {"blue": [], "red": []}
+    deaths_by_side: Dict[str, List[int]] = {"blue": [], "red": []}
+    confs_by_side: Dict[str, List[float]] = {"blue": [], "red": []}
+    for side, k_val, d_val, conf_val, fc_json in pg_rows:
+        s_str = str(side)
+        if s_str not in kills_by_side:
+            continue
+        if k_val is not None:
+            kills_by_side[s_str].append(int(k_val))
+        if d_val is not None:
+            deaths_by_side[s_str].append(int(d_val))
+        kda_c: Optional[float] = float(conf_val) if conf_val is not None else None
+        if fc_json:
+            try:
+                fc = json.loads(fc_json)
+                if isinstance(fc, dict) and fc.get("kda") is not None:
+                    kda_c = float(fc["kda"])
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+        if kda_c is not None:
+            confs_by_side[s_str].append(kda_c)
+
+    last_live = conn.execute(
+        """
+        SELECT frame_idx, vod_time_s, game_clock_s, game_index,
+               blue_kills, red_kills, kills_confidence
+        FROM vod_hud_frames
+        WHERE match_id = ? AND is_valid = 1
+        ORDER BY frame_idx DESC
+        LIMIT 1
+        """,
+        (match_id,),
+    ).fetchone()
+    if last_live is None:
+        return []
+
+    last_fidx = int(last_live[0])
+    last_vod_s = float(last_live[1])
+    last_clk_s = float(last_live[2]) if last_live[2] is not None else None
+    last_gidx = int(last_live[3] or 0)
+    prefix = _key_prefix(last_gidx)
+
+    added_events: List[VodEvent] = []
+    hud_updates: Dict[str, int] = {}
+    update_confs: List[float] = []
+    if last_live[6] is not None:
+        update_confs.append(float(last_live[6]))
+
+    for side, col in (("blue", "blue_kills"), ("red", "red_kills")):
+        opp = "red" if side == "blue" else "blue"
+        if len(kills_by_side[side]) != 5 or len(deaths_by_side[opp]) != 5:
+            continue
+        pg_kills = sum(kills_by_side[side])
+        opp_deaths = sum(deaths_by_side[opp])
+        if not (0 <= (opp_deaths - pg_kills) <= 2):
+            continue
+
+        row_max = conn.execute(
+            f"SELECT MAX({col}) FROM vod_hud_frames WHERE match_id = ? AND is_valid = 1 AND game_index = ?",
+            (match_id, last_gidx),
+        ).fetchone()
+        hud_k = int(row_max[0]) if (row_max and row_max[0] is not None) else None
+        if hud_k is None:
+            continue
+        delta = pg_kills - hud_k
+        if not (1 <= delta <= max_tail_delta):
+            continue
+
+        pg_conf = round(min(confs_by_side[side]), 4) if confs_by_side[side] else None
+        if pg_conf is not None:
+            update_confs.append(pg_conf)
+        hud_updates[col] = pg_kills
+        for k_num in range(hud_k + 1, pg_kills + 1):
+            payload: Dict = {
+                "team_kills": k_num,
+                "batch_delta": delta,
+                "uncertain_window": True,
+                "source": "postgame_reconcile",
+            }
+            if last_clk_s is not None:
+                payload["clock_min_s"] = last_clk_s
+            added_events.append(
+                VodEvent(
+                    event_type="KILL",
+                    game_clock_s=None,
+                    vod_time_s=last_vod_s,
+                    side=side,
+                    confidence=pg_conf,
+                    dedup_key=f"{prefix}kill:{side}:{k_num}",
+                    payload=payload,
+                )
+            )
+
+    if not hud_updates:
+        return []
+
+    new_k_conf = round(min(update_confs), 4) if update_confs else None
+    set_clauses = [f"{c} = ?" for c in hud_updates]
+    params: List[object] = list(hud_updates.values())
+    if new_k_conf is not None:
+        set_clauses.append("kills_confidence = ?")
+        params.append(new_k_conf)
+    params.extend([match_id, last_fidx])
+    conn.execute(
+        f"UPDATE vod_hud_frames SET {', '.join(set_clauses)} WHERE match_id = ? AND frame_idx = ?",
+        tuple(params),
+    )
+    if added_events:
+        save_events_to_db(conn, match_id, added_events, commit=False)
+    if commit:
+        conn.commit()
+    return added_events

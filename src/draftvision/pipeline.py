@@ -38,6 +38,7 @@ from draftvision.events import (
     VodEvent,
     extract_core_events,
     rebuild_derived_events,
+    reconcile_final_kills_from_postgame,
     save_events_to_db,
 )
 from draftvision.hud_slots import (
@@ -86,7 +87,12 @@ from draftvision.profiles import (
     rank_profiles_on_frames,
 )
 from draftvision.qa import render_qa_video
-from draftvision.scene import SceneStateMachine, detect_minimap_present, observe_frame
+from draftvision.scene import (
+    SceneDecision,
+    SceneStateMachine,
+    detect_minimap_present,
+    observe_frame,
+)
 from draftvision.schema import open_db
 from draftvision.video import stream_frames
 
@@ -1523,6 +1529,97 @@ def analyze_match(
     if tail_draft_frames and vision_incomplete_error is None:
         _flush_pending_draft_frames()
 
+    # T-0252: On sparse runs (< 0.5 fps) over a local video file, probe the final seconds after the
+    # last valid live gameplay frame at 0.5 s spacing so late base-push kills and turrets that fall
+    # between 10 s frames are captured with real decoded timestamps and confirmed by smoothing.
+    if (
+        fps < 0.5
+        and vision_incomplete_error is None
+        and profile is not None
+        and hud_reader is not None
+        and valid_gameplay_frames > 0
+        and Path(vod).is_file()
+    ):
+        last_live_candidates = [f for f in raw_hud_frames if f.is_valid]
+        if last_live_candidates:
+            last_live_f = max(last_live_candidates, key=lambda f: f.vod_time_s)
+            later_pg_s = [
+                f.vod_time_s
+                for f in raw_hud_frames
+                if f.scene == "POST_GAME" and f.vod_time_s > last_live_f.vod_time_s
+            ]
+            max_span_s = min(20.0, max(12.0, (1.5 / max(fps, 0.05))))
+            probe_end_s = min(min(later_pg_s), last_live_f.vod_time_s + max_span_s) if later_pg_s else (last_live_f.vod_time_s + max_span_s)
+            if duration_s is not None:
+                probe_end_s = min(probe_end_s, start_s + duration_s)
+
+            import cv2 as _cv2
+
+            cap_tail = _cv2.VideoCapture(str(vod))
+            tail_readings: List[HUDFrameReading] = []
+            try:
+                if cap_tail.isOpened():
+                    non_live_streak = 0
+                    step_s = 0.5
+                    t_seek = last_live_f.vod_time_s + step_s
+                    last_probed_ts = last_live_f.vod_time_s
+                    while t_seek <= probe_end_s + 0.01:
+                        cap_tail.set(_cv2.CAP_PROP_POS_MSEC, t_seek * 1000.0)
+                        ok_t, img_t = cap_tail.read()
+                        if not ok_t or img_t is None:
+                            break
+                        get_prop = getattr(cap_tail, "get", None)
+                        pos_ms = get_prop(_cv2.CAP_PROP_POS_MSEC) if callable(get_prop) else 0.0
+                        actual_ts = round(pos_ms / 1000.0, 3) if pos_ms and pos_ms > 0.0 else round(t_seek, 3)
+                        t_seek += step_s
+                        if actual_ts <= last_probed_ts + 0.2:
+                            continue
+                        last_probed_ts = actual_ts
+                        obs_t = observe_frame(
+                            img_t,
+                            profile,
+                            hud_reader.read_clock,
+                            frame_idx=-1,
+                            vod_time_s=actual_ts,
+                            text_reader=rapid.read_line,
+                        )
+                        if obs_t.has_postgame_ui or obs_t.has_draft_ui:
+                            break
+                        is_live_tail = (
+                            obs_t.has_minimap
+                            and obs_t.clock_s is not None
+                            and not obs_t.has_pause_ui
+                            and not obs_t.has_replay_badge
+                        )
+                        if not is_live_tail:
+                            non_live_streak += 1
+                            if non_live_streak >= 3:
+                                break
+                            continue
+                        non_live_streak = 0
+                        dec_t = SceneDecision(
+                            frame_idx=-1,
+                            vod_time_s=actual_ts,
+                            scene="SCOREBOARD" if obs_t.has_scoreboard else "IN_GAME",
+                            is_valid=True,
+                            game_index=last_live_f.game_index,
+                            game_clock_s=obs_t.clock_s,
+                            clock_confidence=obs_t.clock_confidence,
+                            high_water_clock_s=obs_t.clock_s,
+                            reason="tail_probe",
+                        )
+                        tail_readings.append(hud_reader.read_frame(img_t, dec_t))
+            finally:
+                cap_tail.release()
+
+            if tail_readings:
+                existing_ts = {round(f.vod_time_s, 2) for f in raw_hud_frames}
+                new_tail = [f for f in tail_readings if round(f.vod_time_s, 2) not in existing_ts]
+                if new_tail:
+                    raw_hud_frames.extend(new_tail)
+                    raw_hud_frames.sort(key=lambda f: f.vod_time_s)
+                    valid_gameplay_frames += len(new_tail)
+
     vision_empty_reads = vision_proxy.empty_reads if vision_proxy is not None else 0
     if vision_proxy is not None:
         vision_proxy.close()
@@ -1762,6 +1859,9 @@ def analyze_match(
             pg_slots = None
             if postgame_result is not None:
                 pg_slots = save_postgame_to_db(conn, match_id, postgame_result)
+                added_tail_kills = reconcile_final_kills_from_postgame(conn, match_id)
+                if added_tail_kills:
+                    core_events = [*core_events, *added_tail_kills]
             reconcile_played_heroes(conn, match_id)
             reconcile_player_igns(
                 conn,

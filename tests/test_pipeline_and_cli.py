@@ -705,4 +705,186 @@ def test_t0177_sparse_draft_end_gap_probe_recovers_last_pick_between_frames(tmp_
     assert picks == sorted(heroes)
 
 
+def test_t0252_reconcile_final_kills_from_postgame_updates_hud_and_events():
+    """T-0252: verified results-screen kills (matching opponent deaths) update final HUD kills and
+    emit uncertain-window KILL events without inventing clock timestamps; inconsistent/huge deltas stay untouched."""
+    from draftvision.events import reconcile_final_kills_from_postgame
+
+    conn = open_db(":memory:")
+    conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES ('m252', 'mpl_id_s16_gf')")
+    for t_s, bk, rk in [(10.0, 0, 0), (20.0, 2, 1), (30.0, 4, 2)]:
+        conn.execute(
+            """
+            INSERT INTO vod_hud_frames (
+                match_id, frame_idx, vod_time_s, scene, is_valid, game_index,
+                game_clock_s, clock_confidence, blue_kills, red_kills, kills_confidence
+            ) VALUES ('m252', ?, ?, 'IN_GAME', 1, 0, ?, 0.95, ?, ?, 0.95)
+            """,
+            (int(t_s * 1000), t_s, t_s, bk, rk),
+        )
+    # Post-game: blue has 6 kills (2 more than final HUD 4), red has 6 deaths -> verified!
+    # Red has 3 kills (1 more than final HUD 2), blue has 3 deaths -> verified!
+    b_k = [2, 1, 1, 1, 1]
+    b_d = [1, 1, 1, 0, 0]
+    r_k = [1, 1, 1, 0, 0]
+    r_d = [2, 1, 1, 1, 1]
+    for sl in range(5):
+        conn.execute(
+            "INSERT INTO vod_player_postgame (match_id, side, slot, kills, deaths, assists, confidence) "
+            "VALUES ('m252', 'blue', ?, ?, ?, 2, 0.96)",
+            (sl, b_k[sl], b_d[sl]),
+        )
+        conn.execute(
+            "INSERT INTO vod_player_postgame (match_id, side, slot, kills, deaths, assists, confidence) "
+            "VALUES ('m252', 'red', ?, ?, ?, 1, 0.94)",
+            (sl, r_k[sl], r_d[sl]),
+        )
+    conn.commit()
+
+    added = reconcile_final_kills_from_postgame(conn, "m252")
+    assert len(added) == 3  # +2 blue, +1 red
+    assert all(ev.game_clock_s is None and (ev.payload or {}).get("uncertain_window") is True for ev in added)
+
+    last_hud = conn.execute(
+        "SELECT blue_kills, red_kills FROM vod_hud_frames WHERE match_id='m252' ORDER BY frame_idx DESC LIMIT 1"
+    ).fetchone()
+    assert tuple(last_hud) == (6, 3)
+
+    # Opposite case: if postgame kills contradict opponent deaths (OCR misread), do nothing.
+    conn.execute("UPDATE vod_player_postgame SET kills = 10 WHERE match_id='m252' AND side='blue' AND slot=0")
+    conn.commit()
+    assert reconcile_final_kills_from_postgame(conn, "m252") == []
+    conn.close()
+
+
+def test_t0252_sparse_end_of_game_tail_probe_captures_final_turret_and_kills(tmp_path: Path, monkeypatch):
+    """T-0252: at 0.1 fps, a final turret and kill occurring in the last seconds before POST_GAME
+    are captured by the dense 0.5 s tail probe and confirmed into final HUD counts and KILL events."""
+    import cv2
+    import numpy as np
+    from draftvision import pipeline
+    from draftvision.ocr.hud import HUDFrameReading
+    from draftvision.scene import SceneObservation
+    from draftvision.video import Frame
+
+    fake_vod = tmp_path / "sparse_end.mp4"
+    fake_vod.write_bytes(b"fake")
+
+    # Sparse 0.1 fps frames: live play t=0..80s (kills 0->4, turrets 0->5), then POST_GAME at t=90s.
+    # The final push at t=82..85s adds +1 kill (4->5) and +1 turret (5->6) before nexus falls at t=86s!
+    sparse_ts = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0]
+    frames = [Frame(index=i, vod_time_s=t, image_bgr=np.zeros((1080, 1920, 3), dtype=np.uint8)) for i, t in enumerate(sparse_ts)]
+
+    class _FakeCap:
+        def __init__(self, _path):
+            self._pos_ms = 0.0
+
+        def isOpened(self):
+            return True
+
+        def set(self, _prop, val):
+            self._pos_ms = float(val)
+
+        def get(self, _prop):
+            return self._pos_ms
+
+        def read(self):
+            return True, np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        def release(self):
+            pass
+
+    def _fake_observe(_img, *_a, frame_idx, vod_time_s, **_kw):
+        is_pg = vod_time_s >= 86.0
+        return SceneObservation(
+            frame_idx=frame_idx,
+            vod_time_s=vod_time_s,
+            clock_s=None if is_pg else (vod_time_s + 10.0),
+            clock_confidence=0.0 if is_pg else 0.95,
+            has_minimap=not is_pg,
+            has_postgame_ui=is_pg,
+        )
+
+    def _fake_read_hud(self, _img, dec):
+        if not dec.is_valid:
+            return HUDFrameReading(
+                frame_idx=dec.frame_idx,
+                vod_time_s=dec.vod_time_s,
+                scene=dec.scene,
+                is_valid=False,
+                game_index=dec.game_index,
+                game_clock_s=None,
+                clock_confidence=None,
+            )
+        t = dec.vod_time_s
+        bk = 0 if t < 35.0 else (4 if t < 82.0 else 5)
+        bt = 0 if t < 35.0 else (2 if t < 55.0 else (4 if t < 82.0 else 5))
+        return HUDFrameReading(
+            frame_idx=dec.frame_idx,
+            vod_time_s=dec.vod_time_s,
+            scene=dec.scene,
+            is_valid=True,
+            game_index=dec.game_index,
+            game_clock_s=dec.game_clock_s,
+            clock_confidence=0.95,
+            blue_kills=bk,
+            red_kills=0,
+            kills_confidence=0.95,
+            blue_gold=10000 + int(t * 100),
+            red_gold=9000 + int(t * 80),
+            gold_confidence=0.95,
+            blue_turrets=bt,
+            red_turrets=0,
+            turrets_confidence=0.95,
+            blue_lords=0,
+            red_lords=0,
+            lords_confidence=0.95,
+            blue_turtles=0,
+            red_turtles=0,
+            turtles_confidence=0.95,
+        )
+
+    class _StubVision:
+        total_reads = 0
+        empty_reads = 0
+
+        def read_boxes(self, *_a, **_kw):
+            return []
+
+        def read_crops_parallel(self, crops, **_kw):
+            return {k: [] for k in crops}
+
+    monkeypatch.setattr(cv2, "VideoCapture", _FakeCap)
+    monkeypatch.setattr(pipeline, "stream_frames", lambda *a, **kw: iter(frames))
+    monkeypatch.setattr(pipeline, "observe_frame", _fake_observe)
+    monkeypatch.setattr("draftvision.ocr.hud.HUDReader.read_frame", _fake_read_hud)
+
+    db = tmp_path / "tail_probe.db"
+    summary = pipeline.analyze_match(
+        vod=str(fake_vod),
+        profile_path=str(REPO_ROOT / "profiles" / "m6_world.yaml"),
+        db_path=db,
+        match_id="m252_tail",
+        fps=0.1,
+        enable_spells=False,
+        enable_items=False,
+        enable_minimap=False,
+        enable_draft=False,
+        enable_postgame=False,
+        vision_engine=_StubVision(),
+    )
+    assert summary.error is None
+    conn = open_db(db)
+    last_hud = conn.execute(
+        "SELECT blue_kills, blue_turrets FROM vod_hud_frames WHERE match_id='m252_tail' AND is_valid=1 ORDER BY frame_idx DESC LIMIT 1"
+    ).fetchone()
+    b_kill_evs = conn.execute(
+        "SELECT COUNT(*) FROM vod_events WHERE match_id='m252_tail' AND event_type='KILL' AND side='blue'"
+    ).fetchone()[0]
+    conn.close()
+    assert tuple(last_hud) == (5, 5)
+    assert b_kill_evs == 5
+
+
+
 
