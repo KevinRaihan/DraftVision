@@ -1255,7 +1255,8 @@ def analyze_match(
             # T-0248: Sample in-game top-bar team tags for cross-screen team confirmation.
             tb_group = profile.groups.get("top_bar") or {}
             if (
-                "blue_team_tag" in tb_group
+                (enable_draft or enable_postgame)
+                and "blue_team_tag" in tb_group
                 and "red_team_tag" in tb_group
                 and top_bar_tag_samples < 5
                 and (top_bar_tag_samples == 0 or (v_time_s - last_top_bar_tag_try_s) >= 20.0)

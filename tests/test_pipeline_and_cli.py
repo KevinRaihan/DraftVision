@@ -953,12 +953,18 @@ def test_t0254_blank_draft_frames_do_not_evict_populated_tail_draft_frame(tmp_pa
     monkeypatch.setattr(pipeline, "PortraitTemplateMatcher", lambda *_a, **_kw: _StubMatcher())
 
     db = tmp_path / "draft_tail_keep.db"
+    fake_catalog = tmp_path / "catalog.json"
+    fake_catalog.write_text('{"heroes": [{"name": "Starblade"}, {"name": "Ironveil"}]}', encoding="utf-8")
+    fake_heroes_dir = tmp_path / "heroes"
+    fake_heroes_dir.mkdir()
     summary = pipeline.analyze_match(
         vod=str(fake_vod),
         profile_path=str(REPO_ROOT / "profiles" / "m6_world.yaml"),
         db_path=db,
         match_id="m254_draft_tail",
         fps=0.1,
+        catalog_path=fake_catalog,
+        heroes_dir=fake_heroes_dir,
         enable_spells=False,
         enable_items=False,
         enable_minimap=False,
