@@ -137,6 +137,8 @@ CREATE TABLE IF NOT EXISTS vod_matches (
     profile_name TEXT,
     blue_team TEXT,
     red_team TEXT,
+    blue_team_name TEXT,
+    red_team_name TEXT,
     blue_team_confidence REAL CHECK (blue_team_confidence BETWEEN 0.0 AND 1.0 OR blue_team_confidence IS NULL),
     red_team_confidence REAL CHECK (red_team_confidence BETWEEN 0.0 AND 1.0 OR red_team_confidence IS NULL),
     winner_side TEXT CHECK (winner_side IN ('blue', 'red') OR winner_side IS NULL),
@@ -478,6 +480,17 @@ def _migrate_v8_to_v9(conn: sqlite3.Connection) -> None:
         conn.isolation_level = prev_iso
 
 
+def _ensure_vod_matches_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add newer nullable columns to `vod_matches` on existing v9 DBs (T-0275)."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(vod_matches)")}
+    for col_name, col_ddl in (
+        ("blue_team_name", "TEXT"),
+        ("red_team_name", "TEXT"),
+    ):
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE vod_matches ADD COLUMN {col_name} {col_ddl}")
+
+
 def open_db(path: Path | str) -> sqlite3.Connection:
     """Open an ADR-0007 DraftVision SQLite database and enforce schema version compatibility."""
     db_path = Path(path)
@@ -520,6 +533,7 @@ def open_db(path: Path | str) -> sqlite3.Connection:
         _migrate_v8_to_v9(conn)
 
     conn.executescript(DDL)
+    _ensure_vod_matches_columns(conn)
     conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
     return conn
 

@@ -2129,20 +2129,31 @@ def read_top_bar_team_tags(
     return (_clean(res.get("blue_team_tag", ())), _clean(res.get("red_team_tag", ())))
 
 
-def reconcile_team_tag(
+def is_concise_team_tag(text: Optional[str]) -> bool:
+    """Return True iff `text` is a concise single-token broadcast team tag (2..6 alnum chars, no spaces)."""
+    if not text:
+        return False
+    s = text.strip()
+    return " " not in s and 2 <= len(s) <= 6 and s.isalnum()
+
+
+def reconcile_team_identity(
     draft_tag: Optional[str],
     draft_conf: Optional[float],
     other_screen_tags: Sequence[Tuple[str, str, Optional[float]]],
     *,
     known_teams: Optional[Iterable[str]] = None,
-) -> Tuple[Optional[str], Optional[float]]:
-    """Confirm a team tag across independent screens or a data-built competition list; else NULL (T-0248).
+    known_tags_by_team: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[float]]:
+    """Confirm team identity across screens or a data-built competition list, separating tag from full printed name (T-0248, T-0275).
 
-    - When `known_teams` (built from DraftPicks DB data) is provided, only tags matching a known team
-      via `strict_tag_matches_team` are eligible; a contradiction between screens returns `(None, None)`.
-    - Otherwise, a tag is accepted only when at least 2 distinct screens (`draft`, `top_bar`, `lineup`,
-      `postgame`) agree on it. When a concise tag matches a longer variant (e.g. a full team name or a
-      tag with a glued sponsor word), the concise agreed tag is kept.
+    Returns `(team_tag, printed_team_name, confidence)`:
+    - `team_tag` ONLY ever holds a concise broadcast tag (2..6 alnum chars, no spaces) read from a screen
+      or explicitly provided by the data-built competition list (`known_tags_by_team` / concise `known_teams`
+      entry) — never a multi-word full org name and never a guessed acronym.
+    - `printed_team_name` holds a confirmed longer/multi-word printed team name (e.g. from the results screen
+      when no draft screen exists), kept in its own column so `blue_team`/`red_team` store one consistent form.
+    - Contradictions or unconfirmed readings return `(None, None, None)`.
     """
     from draftvision.bridge import strict_tag_matches_team
 
@@ -2153,15 +2164,23 @@ def reconcile_team_tag(
         if tag and tag.strip():
             all_reads.append((src, tag.strip(), conf))
     if not all_reads:
-        return (None, None)
+        return (None, None, None)
 
     src_rank = {"draft": 4, "top_bar": 3, "lineup": 2, "postgame": 1}
+    known_list = [k.strip() for k in (known_teams or ()) if k and k.strip()]
+    norm_tag_map: Dict[str, str] = {}
+    if known_tags_by_team:
+        for k_name, k_tag in known_tags_by_team.items():
+            if k_name and k_name.strip() and is_concise_team_tag(k_tag):
+                norm_tag_map[k_name.strip().upper()] = k_tag.strip()
 
     def _agree(a: str, b: str) -> bool:
         return strict_tag_matches_team(a, b) or strict_tag_matches_team(b, a)
 
-    def _pick_cleanest(group: List[Tuple[str, str, Optional[float]]]) -> Tuple[str, Optional[float]]:
-        # Deduplicate per (source, upper-tag) keeping highest confidence per screen.
+    def _resolve_from_group(
+        group: List[Tuple[str, str, Optional[float]]],
+        matched_known: Optional[Iterable[str]] = None,
+    ) -> Tuple[Optional[str], Optional[str], Optional[float]]:
         best_per_src_tag: Dict[Tuple[str, str], Tuple[str, str, Optional[float]]] = {}
         for src, tag, conf in group:
             k = (src, tag.upper())
@@ -2170,13 +2189,13 @@ def reconcile_team_tag(
                 best_per_src_tag[k] = (src, tag, conf)
         dedup = list(best_per_src_tag.values())
 
-        def _cand_key(item: Tuple[str, str, Optional[float]]) -> Tuple[int, int, int, float, int]:
+        def _cand_key(item: Tuple[str, str, Optional[float]]) -> Tuple[int, int, int, int, float, int]:
             src, tag, conf = item
-            # Prefer a tag that strictly matches EVERY other reading in the agreeing group
-            # (strips sponsor words glued onto draft and keeps concise tags over full names).
+            is_tag = 1 if is_concise_team_tag(tag) else 0
             strict_covers = sum(1 for _, other_t, _ in dedup if strict_tag_matches_team(tag, other_t))
             exact_sources = len({s for s, t, _ in dedup if t.upper() == tag.upper()})
             return (
+                is_tag,
                 strict_covers,
                 exact_sources,
                 src_rank.get(src, 0),
@@ -2184,10 +2203,50 @@ def reconcile_team_tag(
                 -len(tag),
             )
 
-        _, best_tag, best_conf = max(dedup, key=_cand_key)
-        return (best_tag, round(float(best_conf), 4) if best_conf is not None else None)
+        concise_reads = [it for it in dedup if is_concise_team_tag(it[1])]
+        full_reads = [it for it in dedup if not is_concise_team_tag(it[1])]
 
-    known_list = [k.strip() for k in (known_teams or ()) if k and k.strip()]
+        chosen_name: Optional[str] = None
+        chosen_name_conf: Optional[float] = None
+        if full_reads:
+            _, fn, fc = max(
+                full_reads,
+                key=lambda it: (
+                    len({s for s, t, _ in full_reads if t.upper() == it[1].upper()}),
+                    float(it[2] or 0.0),
+                    src_rank.get(it[0], 0),
+                ),
+            )
+            chosen_name = fn
+            chosen_name_conf = round(float(fc), 4) if fc is not None else None
+
+        if concise_reads:
+            _, best_tag, best_conf = max(concise_reads, key=_cand_key)
+            return (
+                best_tag,
+                chosen_name,
+                round(float(best_conf), 4) if best_conf is not None else chosen_name_conf,
+            )
+
+        # No screen read a concise tag (only full printed team name). Check if the data-built
+        # competition team list explicitly provides a unique concise tag for this team; NEVER guess.
+        data_tags: set[str] = set()
+        candidates_known = list(matched_known) if matched_known is not None else known_list
+        if chosen_name is not None:
+            mapped_direct = norm_tag_map.get(chosen_name.strip().upper())
+            if mapped_direct:
+                data_tags.add(mapped_direct)
+            for kt in candidates_known:
+                if strict_tag_matches_team(chosen_name, kt):
+                    mapped_kt = norm_tag_map.get(kt.strip().upper())
+                    if mapped_kt:
+                        data_tags.add(mapped_kt)
+                    elif is_concise_team_tag(kt):
+                        data_tags.add(kt.strip())
+        if len(data_tags) == 1:
+            return (next(iter(data_tags)), chosen_name, chosen_name_conf)
+        return (None, chosen_name, chosen_name_conf)
+
     if known_list:
         valid_with_teams: List[Tuple[Tuple[str, str, Optional[float]], frozenset[str]]] = []
         for item in all_reads:
@@ -2195,7 +2254,7 @@ def reconcile_team_tag(
             if matched:
                 valid_with_teams.append((item, matched))
         if not valid_with_teams:
-            return (None, None)
+            return (None, None, None)
 
         clusters: List[Tuple[List[Tuple[str, str, Optional[float]]], set[str]]] = []
         for item, matched in valid_with_teams:
@@ -2210,14 +2269,14 @@ def reconcile_team_tag(
                 clusters.append(([item], set(matched)))
 
         scored_k = [
-            (len({r[0] for r in grp}), max(float(r[2] or 0.0) for r in grp), grp)
-            for grp, _ in clusters
+            (len({r[0] for r in grp}), max(float(r[2] or 0.0) for r in grp), grp, team_set)
+            for grp, team_set in clusters
         ]
         max_src = max(s[0] for s in scored_k)
         top_k = [s for s in scored_k if s[0] == max_src]
         if len(top_k) > 1:
-            return (None, None)
-        return _pick_cleanest(top_k[0][2])
+            return (None, None, None)
+        return _resolve_from_group(top_k[0][2], matched_known=top_k[0][3])
 
     # Standalone mode (no external team list): require >= 2 distinct agreeing screens.
     groups_by_idx: List[Tuple[int, List[Tuple[str, str, Optional[float]]]]] = []
@@ -2237,9 +2296,8 @@ def reconcile_team_tag(
             groups_by_idx.append((n_src, grp))
 
     if not groups_by_idx:
-        return (None, None)
+        return (None, None, None)
 
-    # Collapse equivalent agreeing groups (those sharing an agreed reading).
     merged_groups: List[List[Tuple[str, str, Optional[float]]]] = []
     for _, grp in groups_by_idx:
         g_tags = {r[1].upper() for r in grp}
@@ -2264,9 +2322,27 @@ def reconcile_team_tag(
     max_src = max(s[0] for s in scored)
     top = [s for s in scored if s[0] == max_src]
     if len(top) > 1:
-        # Prefer the group that includes the draft screen if uniquely one does; otherwise ambiguous -> NULL.
         with_draft = [s for s in top if s[1]]
         if len(with_draft) == 1:
-            return _pick_cleanest(with_draft[0][2])
+            return _resolve_from_group(with_draft[0][2])
+        return (None, None, None)
+    return _resolve_from_group(top[0][2])
+
+
+def reconcile_team_tag(
+    draft_tag: Optional[str],
+    draft_conf: Optional[float],
+    other_screen_tags: Sequence[Tuple[str, str, Optional[float]]],
+    *,
+    known_teams: Optional[Iterable[str]] = None,
+) -> Tuple[Optional[str], Optional[float]]:
+    """Confirm a concise broadcast team tag across independent screens or a competition list; else NULL (T-0248, T-0275)."""
+    tag, _printed_name, conf = reconcile_team_identity(
+        draft_tag,
+        draft_conf,
+        other_screen_tags,
+        known_teams=known_teams,
+    )
+    if tag is None:
         return (None, None)
-    return _pick_cleanest(top[0][2])
+    return (tag, conf)

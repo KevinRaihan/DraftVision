@@ -58,7 +58,7 @@ from draftvision.ocr.draft import (
     parse_draft_frame,
     parse_lineup_frame,
     read_top_bar_team_tags,
-    reconcile_team_tag,
+    reconcile_team_identity,
     save_draft_to_db,
     save_lineup_to_db,
 )
@@ -1897,13 +1897,13 @@ def analyze_match(
                 if postgame_result.red_team:
                     other_red.append(("postgame", postgame_result.red_team, postgame_result.red_team_confidence))
 
-            rec_blue, rec_blue_c = reconcile_team_tag(
+            rec_blue, rec_blue_name, rec_blue_c = reconcile_team_identity(
                 agg_draft.blue_team if agg_draft is not None else None,
                 agg_draft.blue_team_confidence if agg_draft is not None else None,
                 other_blue,
                 known_teams=known_comp_teams,
             )
-            rec_red, rec_red_c = reconcile_team_tag(
+            rec_red, rec_red_name, rec_red_c = reconcile_team_identity(
                 agg_draft.red_team if agg_draft is not None else None,
                 agg_draft.red_team_confidence if agg_draft is not None else None,
                 other_red,
@@ -1912,11 +1912,11 @@ def analyze_match(
             conn.execute(
                 """
                 UPDATE vod_matches
-                SET blue_team = ?, blue_team_confidence = ?,
-                    red_team = ?, red_team_confidence = ?
+                SET blue_team = ?, blue_team_name = ?, blue_team_confidence = ?,
+                    red_team = ?, red_team_name = ?, red_team_confidence = ?
                 WHERE match_id = ?
                 """,
-                (rec_blue, rec_blue_c, rec_red, rec_red_c, match_id),
+                (rec_blue, rec_blue_name, rec_blue_c, rec_red, rec_red_name, rec_red_c, match_id),
             )
             conn.commit()
 
@@ -1941,7 +1941,8 @@ def analyze_match(
             # Always recompute and update (including clearing stale keys to NULL when draft no longer matches, T-0144).
             if draftpicks_db and Path(draftpicks_db).exists():
                 m_row = conn.execute(
-                    "SELECT fp_picks, fp_full, fp_unordered, blue_team, red_team FROM vod_matches WHERE match_id = ?",
+                    "SELECT fp_picks, fp_full, fp_unordered, blue_team, red_team, blue_team_name, red_team_name "
+                    "FROM vod_matches WHERE match_id = ?",
                     (match_id,),
                 ).fetchone()
                 if m_row and any((m_row[0], m_row[1], m_row[2])):
@@ -1953,7 +1954,7 @@ def analyze_match(
                             fp_full=m_row[1],
                             fp_unordered=m_row[2],
                             tournament_hint=tournament_hint,
-                            team_hints=(m_row[3], m_row[4]),
+                            team_hints=(m_row[3] or m_row[5], m_row[4] or m_row[6]),
                         )
                         dp_game_key = bm.game_key
                     finally:

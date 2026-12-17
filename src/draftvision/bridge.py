@@ -631,19 +631,33 @@ def export_to_vod_db(
                 for m_row in match_rows:
                     mid = str(m_row["match_id"])
                     m_dict = dict(m_row)
+                    from draftvision.ocr.draft import is_concise_team_tag
+
+                    # T-0275: Keep `blue_team`/`red_team` strictly as concise tags; move any longer
+                    # printed full team name into `blue_team_name`/`red_team_name` (never guess a tag).
+                    for col_t, col_n in (("blue_team", "blue_team_name"), ("red_team", "red_team_name")):
+                        raw_t = m_dict.get(col_t)
+                        if raw_t and not is_concise_team_tag(str(raw_t)):
+                            if not m_dict.get(col_n):
+                                m_dict[col_n] = str(raw_t).strip()
+                            m_dict[col_t] = None
+
                     if ro_dp is not None:
-                        # T-0248: Reject stored team tags that do not match any known team in the competition
-                        # (store NULL rather than a misread or sponsor-glued tag).
+                        # T-0248 / T-0275: Reject stored team tags/names that do not match any known team
+                        # in the competition (store NULL rather than a misread or sponsor-glued value).
                         if comp_teams:
-                            for col_t, col_c in (
-                                ("blue_team", "blue_team_confidence"),
-                                ("red_team", "red_team_confidence"),
+                            for col_t, col_n, col_c in (
+                                ("blue_team", "blue_team_name", "blue_team_confidence"),
+                                ("red_team", "red_team_name", "red_team_confidence"),
                             ):
                                 raw_t = m_dict.get(col_t)
                                 if raw_t and not any(strict_tag_matches_team(str(raw_t), kt) for kt in comp_teams):
                                     m_dict[col_t] = None
-                                    if col_c in m_dict:
-                                        m_dict[col_c] = None
+                                raw_n = m_dict.get(col_n)
+                                if raw_n and not any(strict_tag_matches_team(str(raw_n), kt) for kt in comp_teams):
+                                    m_dict[col_n] = None
+                                if not m_dict.get(col_t) and not m_dict.get(col_n) and col_c in m_dict:
+                                    m_dict[col_c] = None
 
                         bm = find_draftpicks_game_key(
                             ro_dp,
@@ -651,7 +665,10 @@ def export_to_vod_db(
                             fp_full=m_row["fp_full"],
                             fp_unordered=m_row["fp_unordered"],
                             tournament_hint=tournament_hint,
-                            team_hints=(m_dict.get("blue_team"), m_dict.get("red_team")),
+                            team_hints=(
+                                m_dict.get("blue_team") or m_dict.get("blue_team_name"),
+                                m_dict.get("red_team") or m_dict.get("red_team_name"),
+                            ),
                         )
                         m_dict["draftpicks_game_key"] = bm.game_key
                         if bm.game_key is not None:
@@ -660,25 +677,26 @@ def export_to_vod_db(
                                 m_dict["tournament"] = bm.tournament
                             if not m_dict.get("match_date") and bm.date:
                                 m_dict["match_date"] = bm.date
-                            # Verify stored team tags also agree with the joined game's actual teams (T-0248).
+                            # Verify stored team tags/names also agree with the joined game's actual teams (T-0248, T-0275).
                             game_pair = [t for t in (bm.blue_team_name, bm.red_team_name) if t]
                             if game_pair:
-                                for col_t, col_c, expected_side_team in (
-                                    ("blue_team", "blue_team_confidence", bm.blue_team_name),
-                                    ("red_team", "red_team_confidence", bm.red_team_name),
+                                for col_t, col_n, col_c, expected_side_team in (
+                                    ("blue_team", "blue_team_name", "blue_team_confidence", bm.blue_team_name),
+                                    ("red_team", "red_team_name", "red_team_confidence", bm.red_team_name),
                                 ):
-                                    cur_t = m_dict.get(col_t)
-                                    if not cur_t:
-                                        continue
                                     allowed = (
                                         [expected_side_team]
                                         if (bm.side_known == 1 and expected_side_team)
                                         else game_pair
                                     )
-                                    if not any(strict_tag_matches_team(str(cur_t), kt) for kt in allowed):
+                                    cur_t = m_dict.get(col_t)
+                                    if cur_t and not any(strict_tag_matches_team(str(cur_t), kt) for kt in allowed):
                                         m_dict[col_t] = None
-                                        if col_c in m_dict:
-                                            m_dict[col_c] = None
+                                    cur_n = m_dict.get(col_n)
+                                    if cur_n and not any(strict_tag_matches_team(str(cur_n), kt) for kt in allowed):
+                                        m_dict[col_n] = None
+                                    if not m_dict.get(col_t) and not m_dict.get(col_n) and col_c in m_dict:
+                                        m_dict[col_c] = None
 
                     with dst_conn:
                         for table in TABLE_NAMES:

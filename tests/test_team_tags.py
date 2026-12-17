@@ -158,3 +158,106 @@ def test_t0248_export_to_vod_db_nulls_unmatched_tags_and_joins(tmp_path: Path):
     ).fetchone()
     vc.close()
     assert row == (None, None, None, None, "gk_1")
+
+
+def test_t0275_team_identity_stores_concise_tag_separately_from_printed_full_name(tmp_path: Path):
+    """T-0275: blue_team/red_team hold only one consistent form (concise tag when any screen or
+    competition list provides one, else NULL with the printed full name in blue_team_name/red_team_name)."""
+    from draftvision.ocr.draft import is_concise_team_tag, reconcile_team_identity
+
+    assert is_concise_team_tag("SOL")
+    assert is_concise_team_tag("TLID")
+    assert not is_concise_team_tag("SOLAR WOLVES ESPORTS")
+    assert not is_concise_team_tag("SUPERNOVA")
+
+    # 1. No-draft game where top_bar prints tag 'SOL' and postgame prints full name 'SOLAR WOLVES ESPORTS'
+    #    -> tag='SOL', printed_name='SOLAR WOLVES ESPORTS'.
+    tag1, name1, conf1 = reconcile_team_identity(
+        None,
+        None,
+        [("top_bar", "SOL", 0.94), ("postgame", "SOLAR WOLVES ESPORTS", 0.99)],
+    )
+    assert tag1 == "SOL" and name1 == "SOLAR WOLVES ESPORTS" and conf1 == 0.94
+
+    # 2. No-draft game where ONLY full printed names exist (no screen or competition list gives a tag)
+    #    -> tag is NULL (never guessed!), full printed name goes into separate column.
+    tag2, name2, conf2 = reconcile_team_identity(
+        None,
+        None,
+        [("lineup", "SOLAR WOLVES ESPORTS", 0.91), ("postgame", "SOLAR WOLVES ESPORTS", 0.98)],
+    )
+    assert tag2 is None and name2 == "SOLAR WOLVES ESPORTS" and conf2 == 0.98
+
+    # 3. Same with known_teams containing only the full org name -> still NULL tag (never invents an acronym).
+    tag3, name3, conf3 = reconcile_team_identity(
+        None,
+        None,
+        [("postgame", "SOLAR WOLVES ESPORTS", 0.97)],
+        known_teams={"Solar Wolves"},
+    )
+    assert tag3 is None and name3 == "SOLAR WOLVES ESPORTS" and conf3 == 0.97
+
+    # 4. Competition team list explicitly provides a concise tag (e.g. 'KORA' or explicit data map) -> tag used!
+    tag4, name4, _ = reconcile_team_identity(
+        None,
+        None,
+        [("postgame", "KORA ESPORTS", 0.96)],
+        known_teams={"KORA", "Solar Wolves"},
+    )
+    assert tag4 == "KORA" and name4 == "KORA ESPORTS"
+
+    tag5, name5, _ = reconcile_team_identity(
+        None,
+        None,
+        [("postgame", "SOLAR WOLVES ESPORTS", 0.96)],
+        known_teams={"Solar Wolves"},
+        known_tags_by_team={"Solar Wolves": "SOL"},
+    )
+    assert tag5 == "SOL" and name5 == "SOLAR WOLVES ESPORTS"
+
+    # 5. Export normalizes a full printed name in blue_team into blue_team_name so vod.db never mixes forms.
+    dp_db = tmp_path / "league_t0275.db"
+    conn_dp = sqlite3.connect(str(dp_db))
+    conn_dp.execute(
+        """
+        CREATE TABLE game (
+            game_key TEXT PRIMARY KEY, tournament TEXT, date TEXT,
+            team1 TEXT, team2 TEXT, side_known INTEGER NOT NULL, blue_team_index INTEGER,
+            team1_picks TEXT, team2_picks TEXT, team1_bans TEXT, team2_bans TEXT
+        )
+        """
+    )
+    bp = ["HeroA", "HeroB", "HeroC", "HeroD", "HeroE"]
+    rp = ["HeroF", "HeroG", "HeroH", "HeroI", "HeroJ"]
+    fps = draft_fingerprints(bp, rp, [], [])
+    conn_dp.execute(
+        "INSERT INTO game VALUES ('gk_275', 'Cup/S1', '2026-01-01', 'Solar Wolves', 'Lunar Foxes', 1, 1, ?, ?, '[]', '[]')",
+        (json.dumps(bp), json.dumps(rp)),
+    )
+    conn_dp.commit()
+    conn_dp.close()
+
+    src_db = tmp_path / "src_275.db"
+    sc = open_db(src_db)
+    sc.execute(
+        """
+        INSERT INTO vod_matches (
+            match_id, blue_team, blue_team_confidence,
+            red_team, red_team_confidence, fp_picks, fp_unordered
+        ) VALUES ('m275', 'SOLAR WOLVES ESPORTS', 0.98, 'LF', 0.95, ?, ?)
+        """,
+        (fps.fp_picks, fps.fp_unordered),
+    )
+    sc.commit()
+    sc.close()
+
+    vod_db = tmp_path / "vod_275.db"
+    res = export_to_vod_db(src_db, vod_db, draftpicks_db=dp_db, tournament_hint="Cup/S1")
+    assert res.refusal is None and res.matches_joined == 1
+    vc = sqlite3.connect(str(vod_db))
+    row = vc.execute(
+        "SELECT blue_team, blue_team_name, red_team, red_team_name FROM vod_matches WHERE match_id='m275'"
+    ).fetchone()
+    vc.close()
+    assert row == (None, "SOLAR WOLVES ESPORTS", "LF", None)
+
