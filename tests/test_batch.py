@@ -607,4 +607,71 @@ def test_t0272_yt_dlp_resumes_and_never_uses_cookies_unless_opted_in(tmp_path: P
     assert "--cookies-from-browser" in seen_cmds[2] and "chrome" in seen_cmds[2]
 
 
+def test_t0273_batch_summary_lists_commits_and_backfills_from_existing_dbs(tmp_path: Path) -> None:
+    """T-0273: batch summary counts every commit (with -dirty suffix) across ok games and backfills existing DBs."""
+    list_file = tmp_path / "prov.csv"
+    list_file.write_text(
+        "match_id,source,profile\n"
+        "p_old,https://example.invalid/1,auto\n"
+        "p_clean,https://example.invalid/2,auto\n"
+        "p_dirty,https://example.invalid/3,auto\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_prov"
+    dbs_dir = out_dir / "dbs"
+    dbs_dir.mkdir(parents=True)
+
+    # Pre-existing ok match whose manifest entry predates git_commit: batch must backfill from its DB.
+    old_db = dbs_dir / "p_old.db"
+    _write_fake_match_db(old_db, "p_old")
+    conn = open_db(old_db)
+    conn.execute("UPDATE vod_matches SET git_commit = '111aaaa', git_dirty = 0 WHERE match_id = 'p_old'")
+    conn.commit()
+    conn.close()
+    (out_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "games": {
+                    "p_old": {
+                        "match_id": "p_old",
+                        "source": "https://example.invalid/1",
+                        "profile": "auto",
+                        "status": "ok",
+                        "db_path": str(old_db),
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _downloader(url: str, ddir: Path, mid: str) -> Path:
+        p = ddir / f"{mid}.mp4"
+        p.write_bytes(b"v")
+        return p
+
+    def _runner(vod, *, db_path, match_id, **_kw):
+        _write_fake_match_db(Path(db_path), match_id)
+        gc, gd = ("222bbbb", 0) if match_id == "p_clean" else ("333cccc", 1)
+        c = open_db(Path(db_path))
+        c.execute("UPDATE vod_matches SET git_commit = ?, git_dirty = ? WHERE match_id = ?", (gc, gd, match_id))
+        c.commit()
+        c.close()
+        s = _ok_summary(match_id)
+        return MatchAnalysisSummary(**{**s.as_dict(), "git_commit": gc, "git_dirty": gd})
+
+    summary = run_batch(
+        list_file,
+        out_dir,
+        runner_fn=_runner,
+        downloader_fn=_downloader,
+        free_bytes_fn=lambda _p: 50 * (1024**3),
+    )
+    assert summary.ok == 3
+    assert summary.commits == {"111aaaa": 1, "222bbbb": 1, "333cccc-dirty": 1}
+    disk_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert disk_summary["commits"] == {"111aaaa": 1, "222bbbb": 1, "333cccc-dirty": 1}
+
+
+
 

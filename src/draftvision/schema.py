@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Sequence, Set, Tuple
@@ -151,6 +152,8 @@ CREATE TABLE IF NOT EXISTS vod_matches (
     fp_unordered TEXT,
     draftpicks_game_key TEXT,
     side_inferred_from_vod INTEGER CHECK (side_inferred_from_vod IN (0, 1) OR side_inferred_from_vod IS NULL),
+    git_commit TEXT,
+    git_dirty INTEGER CHECK (git_dirty IN (0, 1) OR git_dirty IS NULL),
     schema_version TEXT NOT NULL DEFAULT '{SCHEMA_VERSION}',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
@@ -480,12 +483,47 @@ def _migrate_v8_to_v9(conn: sqlite3.Connection) -> None:
         conn.isolation_level = prev_iso
 
 
+def get_code_provenance(repo_root: Optional[Path] = None) -> Tuple[Optional[str], Optional[int]]:
+    """Return `(short_git_commit, is_dirty)` for the DraftVision checkout, or `(None, None)` outside git (T-0273)."""
+    cwd = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    if not cwd.exists():
+        return (None, None)
+    try:
+        sha_proc = subprocess.run(
+            ["git", "rev-parse", "--short=7", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if sha_proc.returncode != 0:
+            return (None, None)
+        sha = sha_proc.stdout.strip()
+        if not sha:
+            return (None, None)
+        st_proc = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        dirty: Optional[int] = (1 if st_proc.stdout.strip() else 0) if st_proc.returncode == 0 else None
+        return (sha, dirty)
+    except (OSError, subprocess.SubprocessError):
+        return (None, None)
+
+
 def _ensure_vod_matches_columns(conn: sqlite3.Connection) -> None:
-    """Idempotently add newer nullable columns to `vod_matches` on existing v9 DBs (T-0275)."""
+    """Idempotently add newer nullable columns to `vod_matches` on existing v9 DBs (T-0275, T-0273)."""
     cols = {row[1] for row in conn.execute("PRAGMA table_info(vod_matches)")}
     for col_name, col_ddl in (
         ("blue_team_name", "TEXT"),
         ("red_team_name", "TEXT"),
+        ("git_commit", "TEXT"),
+        ("git_dirty", "INTEGER CHECK (git_dirty IN (0, 1) OR git_dirty IS NULL)"),
     ):
         if col_name not in cols:
             conn.execute(f"ALTER TABLE vod_matches ADD COLUMN {col_name} {col_ddl}")

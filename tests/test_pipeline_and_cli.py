@@ -976,6 +976,139 @@ def test_t0254_blank_draft_frames_do_not_evict_populated_tail_draft_frame(tmp_pa
     assert flushed_tags == [42]
 
 
+def test_t0273_code_provenance_detects_clean_dirty_and_non_git(tmp_path: Path) -> None:
+    """T-0273: get_code_provenance reports clean (sha, 0), dirty (sha, 1), and (None, None) outside git."""
+    import subprocess
+    from draftvision.schema import get_code_provenance
+
+    non_git = tmp_path / "no_git"
+    non_git.mkdir()
+    assert get_code_provenance(non_git) == (None, None)
+
+    repo = tmp_path / "mini_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+    tracked = repo / "sample.txt"
+    tracked.write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "sample.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    expected_sha = subprocess.run(
+        ["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert get_code_provenance(repo) == (expected_sha, 0)
+
+    tracked.write_text("v2\n", encoding="utf-8")
+    assert get_code_provenance(repo) == (expected_sha, 1)
+
+
+def test_t0273_analyze_match_stores_provenance_and_exports_to_vod_db(tmp_path: Path, monkeypatch) -> None:
+    """T-0273: analyze_match records git_commit, git_dirty, and profile_name on vod_matches and exports them to vod.db."""
+    import numpy as np
+    from draftvision import pipeline
+    from draftvision.bridge import export_to_vod_db
+    from draftvision.ocr.draft import DraftResult, DraftSlot
+    from draftvision.scene import SceneObservation
+    from draftvision.video import Frame
+
+    fake_vod = tmp_path / "fake.mp4"
+    fake_vod.write_bytes(b"")
+    frames = [
+        Frame(index=0, vod_time_s=0.0, image_bgr=np.zeros((1080, 1920, 3), dtype=np.uint8)),
+        Frame(index=1, vod_time_s=10.0, image_bgr=np.zeros((1080, 1920, 3), dtype=np.uint8)),
+    ]
+
+    def _fake_observe(_img, *_a, frame_idx, vod_time_s, **_kw):
+        is_draft = frame_idx == 0
+        return SceneObservation(
+            frame_idx=frame_idx,
+            vod_time_s=vod_time_s,
+            clock_s=None if is_draft else 15.0,
+            clock_confidence=0.0 if is_draft else 0.95,
+            has_draft_ui=is_draft,
+            has_minimap=not is_draft,
+        )
+
+    def _fake_parse_draft(*_a, **_kw):
+        b = [DraftSlot("blue", i, f"Zel{i}", None, 0.95, None, None) for i in range(5)]
+        r = [DraftSlot("red", i, f"Kor{i}", None, 0.95, None, None) for i in range(5)]
+        return DraftResult(
+            blue_team="SOL",
+            red_team="LUN",
+            blue_picks=b,
+            red_picks=r,
+            blue_bans=[None] * 5,
+            red_bans=[None] * 5,
+            fp_picks=None,
+            fp_full=None,
+            fp_unordered=None,
+            blue_team_confidence=0.95,
+            red_team_confidence=0.95,
+        )
+
+    class _StubVision:
+        total_reads = 0
+        empty_reads = 0
+
+        def read_boxes(self, *_a, **_kw):
+            return []
+
+        def read_crops_parallel(self, crops, **_kw):
+            return {k: [] for k in crops}
+
+    monkeypatch.setattr(pipeline, "get_code_provenance", lambda *_a, **_kw: ("abc1234", 0))
+    monkeypatch.setattr(pipeline, "stream_frames", lambda *a, **kw: iter(frames))
+    monkeypatch.setattr(pipeline, "observe_frame", _fake_observe)
+    monkeypatch.setattr(pipeline, "parse_draft_frame", _fake_parse_draft)
+
+    match_db = tmp_path / "match_prov.db"
+    fake_catalog = tmp_path / "catalog.json"
+    fake_catalog.write_text('{"heroes": [{"name": "Starblade"}]}', encoding="utf-8")
+    summary = pipeline.analyze_match(
+        vod=str(fake_vod),
+        profile_path=str(REPO_ROOT / "profiles" / "m6_world.yaml"),
+        db_path=match_db,
+        match_id="m273_prov",
+        fps=0.1,
+        catalog_path=fake_catalog,
+        heroes_dir=tmp_path / "no_heroes",
+        enable_spells=False,
+        enable_items=False,
+        enable_minimap=False,
+        enable_draft=True,
+        enable_postgame=False,
+        vision_engine=_StubVision(),
+    )
+    assert summary.error is None
+    assert summary.git_commit == "abc1234"
+    assert summary.git_dirty == 0
+
+    conn = open_db(match_db)
+    row = conn.execute(
+        "SELECT profile_name, git_commit, git_dirty FROM vod_matches WHERE match_id = ?",
+        ("m273_prov",),
+    ).fetchone()
+    conn.close()
+    assert row is not None
+    assert (row["profile_name"], row["git_commit"], row["git_dirty"]) == ("m6_world", "abc1234", 0)
+
+    vod_db = tmp_path / "vod.db"
+    exp = export_to_vod_db(match_db, vod_db)
+    assert exp.refusal is None
+    assert exp.matches_exported == 1
+    vconn = open_db(vod_db)
+    vrow = vconn.execute(
+        "SELECT profile_name, git_commit, git_dirty FROM vod_matches WHERE match_id = ?",
+        ("m273_prov",),
+    ).fetchone()
+    vconn.close()
+    assert vrow is not None
+    assert (vrow["profile_name"], vrow["git_commit"], vrow["git_dirty"]) == ("m6_world", "abc1234", 0)
+
+
+
 
 
 

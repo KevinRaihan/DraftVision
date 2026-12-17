@@ -93,7 +93,7 @@ from draftvision.scene import (
     detect_minimap_present,
     observe_frame,
 )
-from draftvision.schema import open_db
+from draftvision.schema import get_code_provenance, open_db
 from draftvision.video import stream_frames
 
 logger = logging.getLogger(__name__)
@@ -124,6 +124,8 @@ class MatchAnalysisSummary:
     incomplete: bool = False
     minimap_analytics: Optional[Dict[str, object]] = None
     heroes_unseen: Optional[List[str]] = None
+    git_commit: Optional[str] = None
+    git_dirty: Optional[int] = None
     error: Optional[str] = None
 
     def as_dict(self) -> Dict:
@@ -1780,11 +1782,17 @@ def analyze_match(
 
     dp_game_key: Optional[str] = None
     qa_written: Optional[str] = None
+    git_commit, git_dirty = get_code_provenance()
 
     if db_path and match_id:
         conn = open_db(db_path)
         try:
             ensure_match_row(conn, match_id, source_url=vod, profile_name=profile.name)
+            conn.execute(
+                "UPDATE vod_matches SET profile_name = ?, git_commit = ?, git_dirty = ? WHERE match_id = ?",
+                (profile.name, git_commit, git_dirty, match_id),
+            )
+            conn.commit()
             agg_draft = None
             lu_res = None
             if draft_results:
@@ -2027,5 +2035,7 @@ def analyze_match(
         incomplete=False,
         minimap_analytics=minimap_analytics,
         heroes_unseen=heroes_unseen,
+        git_commit=git_commit,
+        git_dirty=git_dirty,
         error=None,
     )

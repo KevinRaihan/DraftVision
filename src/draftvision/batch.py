@@ -83,6 +83,8 @@ class BatchGameResult:
     db_path: Optional[str] = None
     elapsed_s: float = 0.0
     row_counts: Dict[str, int] = field(default_factory=dict)
+    git_commit: Optional[str] = None
+    git_dirty: Optional[int] = None
 
     def as_dict(self) -> Dict:
         return asdict(self)
@@ -104,6 +106,7 @@ class BatchRunSummary:
     out_dir: str
     stopped_rate_limit: bool = False
     stop_reason: Optional[str] = None
+    commits: Dict[str, int] = field(default_factory=dict)
 
     def as_dict(self) -> Dict:
         return asdict(self)
@@ -193,6 +196,43 @@ def count_db_rows(db_path: Path) -> Dict[str, int]:
     finally:
         conn.close()
     return counts
+
+
+def _read_db_provenance(db_path: Path, match_id: str) -> Tuple[Optional[str], Optional[int]]:
+    """Read `(git_commit, git_dirty)` from a finished match DB's `vod_matches` row (T-0273)."""
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return (None, None)
+    try:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(vod_matches)").fetchall()}
+            if "git_commit" not in cols:
+                return (None, None)
+            if "git_dirty" in cols:
+                row = conn.execute(
+                    "SELECT git_commit, git_dirty FROM vod_matches WHERE match_id = ? LIMIT 1",
+                    (match_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT git_commit, NULL FROM vod_matches WHERE match_id = ? LIMIT 1",
+                    (match_id,),
+                ).fetchone()
+            if row is None:
+                return (None, None)
+            gc = str(row[0]) if row[0] else None
+            gd = int(row[1]) if row[1] is not None else None
+            return (gc, gd)
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError:
+        return (None, None)
+
+
+def _format_commit_key(git_commit: Optional[str], git_dirty: Optional[int]) -> str:
+    if not git_commit:
+        return "unknown"
+    return f"{git_commit}-dirty" if git_dirty == 1 else git_commit
 
 
 def _is_valid_finished_db(db_path: Path, match_id: str) -> bool:
@@ -336,6 +376,7 @@ def _build_summary(
     ok = failed = incomplete = pending = 0
     rows_per_table = {t: 0 for t in TABLE_NAMES}
     failed_games: List[Dict[str, Optional[str]]] = []
+    commits: Dict[str, int] = {}
 
     for entry in entries:
         rec = manifest.get(entry.match_id)
@@ -348,6 +389,11 @@ def _build_summary(
             rc = rec.get("row_counts") or {}
             for t in TABLE_NAMES:
                 rows_per_table[t] += int(rc.get(t, 0))
+            ck = _format_commit_key(
+                rec.get("git_commit"),
+                int(rec["git_dirty"]) if rec.get("git_dirty") is not None else None,
+            )
+            commits[ck] = commits.get(ck, 0) + 1
         elif st == "incomplete":
             incomplete += 1
             failed_games.append(
@@ -374,6 +420,7 @@ def _build_summary(
         rows_per_table=rows_per_table,
         failed_games=failed_games,
         out_dir=str(out_dir),
+        commits=dict(sorted(commits.items())),
     )
 
 
@@ -446,13 +493,19 @@ def run_batch(
     rl_retries = max(0, int(rate_limit_max_retries))
     dl_retries = max(0, int(download_max_retries))
 
-    # Reconcile manifest against actual DB files on disk: any "ok" entry without a valid DB is redone.
+    # Reconcile manifest against actual DB files on disk: any "ok" entry without a valid DB is redone,
+    # and backfill git_commit/git_dirty from existing DBs when missing from manifest (T-0273).
     for entry in entries:
         rec = manifest.get(entry.match_id)
         if rec and rec.get("status") == "ok":
             db_file = dbs_dir / f"{entry.match_id}.db"
             if not _is_valid_finished_db(db_file, entry.match_id):
                 manifest.pop(entry.match_id, None)
+            elif "git_commit" not in rec or rec.get("git_commit") is None:
+                db_gc, db_gd = _read_db_provenance(db_file, entry.match_id)
+                if db_gc is not None:
+                    rec["git_commit"] = db_gc
+                    rec["git_dirty"] = db_gd
 
     skipped_existing = 0
     stopped_low_disk = False
@@ -741,6 +794,9 @@ def run_batch(
                         for wal_ext in ("-wal", "-shm"):
                             Path(f"{tmp_db}{wal_ext}").unlink(missing_ok=True)
                         rc = count_db_rows(final_db)
+                        db_gc, db_gd = _read_db_provenance(final_db, entry.match_id)
+                        eff_gc = db_gc if db_gc is not None else summary.git_commit
+                        eff_gd = db_gd if db_gc is not None else summary.git_dirty
                         manifest[entry.match_id] = BatchGameResult(
                             match_id=entry.match_id,
                             source=entry.source,
@@ -751,6 +807,8 @@ def run_batch(
                             db_path=str(final_db),
                             elapsed_s=round(time.perf_counter() - game_t0, 2),
                             row_counts=rc,
+                            git_commit=eff_gc,
+                            git_dirty=eff_gd,
                         ).as_dict()
                         if on_progress:
                             on_progress(
