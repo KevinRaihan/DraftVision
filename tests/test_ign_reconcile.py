@@ -1222,4 +1222,57 @@ def test_t0277_unconfirmed_interior_space_or_letter_as_space_stores_null_while_p
     c9.close()
 
 
+def test_t0294_chosen_spaced_needs_two_screens_and_agreement_checks_space_structure(tmp_path):
+    """T-0294: directly exercise the two T-0277 rules that must fail if removed:
+    (1) a chosen spelling carrying an interior space from an edge-expanded cluster still needs >=2 screens
+        confirming that exact interior spacing, else NULL;
+    (2) readings_agree must require _space_structure_matches when fa == fb so a compact reading cannot
+        silently merge with a differently-spaced reading and win as a non-spaced spelling.
+    """
+    # Rule (1): draft='Riven oy' (1.0) + postgame='ZX Rivenoy' (0.9, edge-prefix 'ZX' with compact body).
+    # _is_edge_expansion_of clusters them and pick_from_cluster selects 'Riven oy', which has only 1 screen
+    # confirming its interior space -> the post-cluster 2-screen check must clear it to NULL.
+    c1 = open_db(tmp_path / "rule1_edge_spaced.db")
+    save_draft_to_db(c1, "m", _result("Riven oy", 1.0), vod_time_s=10.0)
+    reconcile_player_igns(
+        c1, "m",
+        draft=_result("Riven oy", 1.0),
+        lineup=None,
+        postgame=_pg("ZX Rivenoy", 0.9),
+        postgame_slots={("blue", 0): (0, "ZX Rivenoy")},
+    )
+    assert _stored(c1) == (None, None, None)
+    c1.close()
+
+    # Rule (2): draft='SolarCrown' (1.0, compact) vs postgame='SOLAR CROWN' (1.0, interior space).
+    # Same folded letters (fa == fb), different space structure: without _space_structure_matches in
+    # readings_agree, both would cluster and pick compact 'SolarCrown' (bypassing Rule 1). Must be NULL.
+    c2 = open_db(tmp_path / "rule2_compact_vs_spaced.db")
+    save_draft_to_db(c2, "m", _result("SolarCrown", 1.0), vod_time_s=10.0)
+    reconcile_player_igns(
+        c2, "m",
+        draft=_result("SolarCrown", 1.0),
+        lineup=None,
+        postgame=_pg("SOLAR CROWN", 1.0),
+        postgame_slots={("blue", 0): (0, "SOLAR CROWN")},
+    )
+    assert _stored(c2) == (None, None, None)
+    c2.close()
+
+    # Opposite positive check: when both screens share exact space structure ('Solar Crown' + 'SOLAR CROWN'),
+    # they still agree and preserve the mixed-case spelling.
+    c3 = open_db(tmp_path / "rule2_both_spaced_ok.db")
+    save_draft_to_db(c3, "m", _result("Solar Crown", 1.0), vod_time_s=10.0)
+    reconcile_player_igns(
+        c3, "m",
+        draft=_result("Solar Crown", 1.0),
+        lineup=None,
+        postgame=_pg("SOLAR CROWN", 1.0),
+        postgame_slots={("blue", 0): (0, "SOLAR CROWN")},
+    )
+    assert _stored(c3) == ("Solar Crown", 1.0, "draft")
+    c3.close()
+
+
+
 
