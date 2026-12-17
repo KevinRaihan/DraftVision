@@ -1865,6 +1865,7 @@ def analyze_match(
                 lineup=lu_res,
                 postgame=postgame_result,
                 postgame_slots=pg_slots,
+                hud_slot_map=slot_map,
             )
 
             # T-0248: Confirm team tags across screens (draft, top_bar, lineup, postgame) or a

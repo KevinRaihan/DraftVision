@@ -1491,6 +1491,45 @@ def _is_single_edit(a: str, b: str) -> bool:
     return True
 
 
+def _is_uniform_letter_spaced(text: str) -> bool:
+    """Return True for uniform single-character tracking like 'Q A Z X' (not a mid-word split)."""
+    toks = text.strip().split()
+    return len(toks) >= 2 and all(len(t) == 1 and t.isalnum() for t in toks)
+
+
+def _has_interior_space(text: str) -> bool:
+    """Return True when `text` contains at least one interior space that is not uniform 1-char letter spacing."""
+    toks = text.strip().split()
+    return len(toks) >= 2 and not _is_uniform_letter_spaced(text)
+
+
+def _space_structure_matches(a: str, b: str) -> bool:
+    """Return True when `a` and `b` agree on whether and where non-letter-spaced interior spaces appear (T-0277)."""
+    ha = _has_interior_space(a)
+    hb = _has_interior_space(b)
+    if not ha and not hb:
+        return True
+    if ha != hb:
+        return False
+    ta = [_fold_ign_lookalike(t) for t in a.strip().split()]
+    tb = [_fold_ign_lookalike(t) for t in b.strip().split()]
+    return ta == tb
+
+
+def _looks_like_split_word_misread(text: str) -> bool:
+    """Detect a single-word mixed-case name broken by a letter read as a space (e.g. 'Riven oy', 'Riven L oy').
+
+    Legitimate multi-word names printed in Title Case ('Night Owl'), ALL CAPS ('NIGHT OWL'),
+    or all lowercase ('night owl') return False.
+    """
+    toks = text.strip().split()
+    if len(toks) < 2 or _is_uniform_letter_spaced(text):
+        return False
+    first_starts_upper = bool(toks[0]) and toks[0][0].isupper()
+    has_lower_continuation = any(bool(t) and t[0].islower() for t in toks[1:])
+    return first_starts_upper and has_lower_continuation
+
+
 def reconcile_player_igns(
     conn: sqlite3.Connection,
     match_id: str,
@@ -1499,6 +1538,7 @@ def reconcile_player_igns(
     lineup: Optional[DraftResult] = None,
     postgame: Optional[PostGameResult] = None,
     postgame_slots: Optional[Dict[Tuple[str, int], Tuple[Optional[int], Optional[str]]]] = None,
+    hud_slot_map: Optional[object] = None,
 ) -> int:
     """Cross-check draft, line-up and results-screen IGN readings per canonical slot (T-0198).
 
@@ -1543,7 +1583,27 @@ def reconcile_player_igns(
                 pg_conf = row.confidence
             add(row.side, target_slot, "postgame", row.ign, pg_conf)
 
-    if not readings:
+    hud_raw_by_slot: Dict[Tuple[str, int], List[str]] = {}
+    if hud_slot_map is not None:
+        bindings = getattr(hud_slot_map, "bindings", None) or {}
+        for b in bindings.values():
+            c_slot = getattr(b, "canonical_slot", None)
+            raw_h = getattr(b, "hud_ign_raw", None)
+            b_side = getattr(b, "side", None)
+            if c_slot is not None and raw_h and str(raw_h).strip() and b_side:
+                hud_raw_by_slot.setdefault((str(b_side), int(c_slot)), []).append(str(raw_h).strip())
+
+    present_screens: set[str] = set()
+    if draft is not None:
+        present_screens.add("draft")
+    if lineup is not None:
+        present_screens.add("lineup")
+    if postgame is not None:
+        present_screens.add("postgame")
+    if hud_raw_by_slot:
+        present_screens.add("hud")
+
+    if not readings and not present_screens:
         return 0
 
     screen_has_lower: Dict[str, bool] = {}
@@ -1572,10 +1632,15 @@ def reconcile_player_igns(
         if not fa or not fb:
             return False
         if fa == fb:
-            return True
+            return _space_structure_matches(ign_a, ign_b)
         if _is_edge_expansion_of(ign_a, ign_b) or _is_edge_expansion_of(ign_b, ign_a):
             return True
-        if min(len(fa), len(fb)) >= 4 and _is_single_edit(fa, fb) and abs(conf_a - conf_b) >= 0.25:
+        if (
+            min(len(fa), len(fb)) >= 4
+            and _is_single_edit(fa, fb)
+            and abs(conf_a - conf_b) >= 0.25
+            and _space_structure_matches(ign_a, ign_b)
+        ):
             return True
         return False
 
@@ -1651,14 +1716,44 @@ def reconcile_player_igns(
         top_same = max(same, key=lambda it: (it[2], source_rank.get(it[0], 0)))
         return spelling, round(top_same[2], 4), top_same[0]
 
+    def _space_confirming_sources(
+        side_k: str,
+        slot_k: int,
+        candidate: str,
+        items: Sequence[Tuple[str, str, float]],
+    ) -> set[str]:
+        """Return distinct screens that confirm `candidate`'s interior space structure (T-0277)."""
+        srcs: set[str] = {
+            src for src, ign_s, _ in items if _has_interior_space(ign_s) and _space_structure_matches(candidate, ign_s)
+        }
+        for raw_h in hud_raw_by_slot.get((side_k, slot_k), ()):
+            if _has_interior_space(raw_h) and _space_structure_matches(candidate, raw_h):
+                srcs.add("hud")
+        return srcs
+
     changed = 0
     rows = conn.execute(
         "SELECT side, slot, ign, ign_confidence, ign_source FROM vod_players WHERE match_id = ?",
         (match_id,),
     ).fetchall()
     for side, slot, cur_ign, cur_conf, cur_src in rows:
-        rd = readings.get((side, int(slot)))
-        if not rd or len(distinct_sources(rd)) < 2:
+        slot_i = int(slot)
+        rd = readings.get((side, slot_i)) or []
+        if len(distinct_sources(rd)) < 2:
+            # T-0277: Even when only one screen read this slot (e.g. draft missed and results backfilled,
+            # or vice versa), never keep an interior-spaced reading that no other screen confirms when
+            # multiple screens exist in the match or when it looks like a letter-read-as-space split.
+            if cur_ign is not None and _has_interior_space(cur_ign):
+                conf_srcs = _space_confirming_sources(side, slot_i, cur_ign, rd)
+                if cur_src:
+                    conf_srcs.add(str(cur_src))
+                if len(conf_srcs) < 2 and (len(present_screens) >= 2 or _looks_like_split_word_misread(cur_ign)):
+                    conn.execute(
+                        "UPDATE vod_players SET ign = NULL, ign_confidence = NULL, ign_source = NULL "
+                        "WHERE match_id = ? AND side = ? AND slot = ?",
+                        (match_id, side, slot),
+                    )
+                    changed += 1
             continue
         clusters = cluster(rd)
         clusters.sort(
@@ -1682,6 +1777,14 @@ def reconcile_player_igns(
             chosen_ign = None
             chosen_conf = None
             chosen_src = None
+
+        # T-0277: If the chosen spelling still carries a non-letter-spaced interior space, require at least
+        # 2 distinct screens to confirm that exact interior spacing; otherwise store NULL.
+        if chosen_ign is not None and _has_interior_space(chosen_ign):
+            if len(_space_confirming_sources(side, slot_i, chosen_ign, win_cluster)) < 2:
+                chosen_ign = None
+                chosen_conf = None
+                chosen_src = None
 
         cur_is_caps_only = (
             cur_ign is not None

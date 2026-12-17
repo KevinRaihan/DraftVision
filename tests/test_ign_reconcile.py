@@ -1075,3 +1075,105 @@ def test_t0177_caps_screen_distinguishes_l_from_italic_i(tmp_path):
     assert _stored(conn3) == ("Vex1or", 0.9, "draft")
     conn3.close()
 
+
+def test_t0277_unconfirmed_interior_space_or_letter_as_space_stores_null_while_preserving_real_spaced_names(tmp_path):
+    """T-0277: a name with a letter read as a space ('Riven oy' vs 'RIVENJOY', 'Riven L oy' vs 'RIVENLOY')
+    or an interior space that no other screen confirms is stored NULL, while legitimate spaced names
+    printed with a space on multiple screens ('Night Owl' / 'NIGHT OWL') are preserved."""
+    from draftvision.hud_slots import HudSlotBinding, HudSlotMap
+    from draftvision.ocr.postgame import save_postgame_to_db
+
+    # 1. 'Riven oy' (1.0) on draft vs 'RIVENJOY' (both 1.0 and 0.5) on results -> NULL (never merged by 1-edit gap!).
+    for idx, pg_conf in enumerate((1.0, 0.5)):
+        c1 = open_db(tmp_path / f"riven_{idx}.db")
+        save_draft_to_db(c1, "m", _result("Riven oy", 1.0), vod_time_s=10.0)
+        reconcile_player_igns(
+            c1, "m",
+            draft=_result("Riven oy", 1.0),
+            lineup=None,
+            postgame=_pg("RIVENJOY", pg_conf),
+            postgame_slots={("blue", 0): (0, "RIVENJOY")},
+        )
+        assert _stored(c1) == (None, None, None), f"Expected NULL for pg_conf={pg_conf}"
+        c1.close()
+
+    # 2. Lowercase 'l' read as capital + space ('Riven L oy' 1.0) vs compact 'RIVENLOY' (1.0) -> NULL.
+    c2 = open_db(tmp_path / "riven_l.db")
+    save_draft_to_db(c2, "m", _result("Riven L oy", 1.0), vod_time_s=10.0)
+    reconcile_player_igns(
+        c2, "m",
+        draft=_result("Riven L oy", 1.0),
+        lineup=None,
+        postgame=_pg("RIVENLOY", 1.0),
+        postgame_slots={("blue", 0): (0, "RIVENLOY")},
+    )
+    assert _stored(c2) == (None, None, None)
+    c2.close()
+
+    # 3. Single-source backfilled interior space when draft missed that slot in a 2-screen match -> NULL.
+    c3 = open_db(tmp_path / "single_src_space.db")
+    dr3 = _result(None, None, blue_extra={1: ("Talen", 1.0)})
+    save_draft_to_db(c3, "m", dr3, vod_time_s=10.0)
+    pg3 = PostGameResult(
+        rows=[
+            PostGamePlayerRow("blue", 0, ign="Vexlor Skie", kills=2, deaths=1, assists=3, confidence=1.0, field_confidences={"ign": 1.0}),
+            PostGamePlayerRow("blue", 1, ign="TALEN", kills=1, deaths=2, assists=4, confidence=1.0, field_confidences={"ign": 1.0}),
+        ],
+        blue_kills=None, red_kills=None, blue_gold=None, red_gold=None,
+        winner_side=None, reconciled_with_hud=None,
+    )
+    pg_slots3 = save_postgame_to_db(c3, "m", pg3)
+    reconcile_player_igns(c3, "m", draft=dr3, lineup=None, postgame=pg3, postgame_slots=pg_slots3)
+    assert _stored(c3, "blue", 0) == (None, None, None)
+    assert _stored(c3, "blue", 1) == ("Talen", 1.0, "draft")
+    c3.close()
+
+    # 4. Single-screen-only match: split-word misread 'Riven oy' -> NULL; real Title-Case 'Night Owl' -> kept.
+    c4 = open_db(tmp_path / "one_screen.db")
+    dr4 = _result("Riven oy", 1.0, blue_extra={1: ("Night Owl", 1.0)})
+    save_draft_to_db(c4, "m", dr4, vod_time_s=10.0)
+    reconcile_player_igns(c4, "m", draft=dr4, lineup=None, postgame=None)
+    assert _stored(c4, "blue", 0) == (None, None, None)
+    assert _stored(c4, "blue", 1) == ("Night Owl", 1.0, "draft")
+    c4.close()
+
+    # 5. Legitimate spaced name printed with a space on every screen ('Night Owl' + 'NIGHT OWL') -> KEPT!
+    c5 = open_db(tmp_path / "night_owl.db")
+    save_draft_to_db(c5, "m", _result("Night Owl", 1.0), vod_time_s=10.0)
+    reconcile_player_igns(
+        c5, "m",
+        draft=_result("Night Owl", 1.0),
+        lineup=None,
+        postgame=_pg("NIGHT OWL", 1.0),
+        postgame_slots={("blue", 0): (0, "NIGHT OWL")},
+    )
+    assert _stored(c5) == ("Night Owl", 1.0, "draft")
+    c5.close()
+
+    # 6. HUD card confirms a spaced name when results missed that slot -> KEPT!
+    c6 = open_db(tmp_path / "hud_confirm.db")
+    dr6 = _result("Night Owl", 1.0)
+    save_draft_to_db(c6, "m", dr6, vod_time_s=10.0)
+    hud_map = HudSlotMap(
+        bindings={
+            ("blue", 0): HudSlotBinding("blue", 0, 0, "Night Owl", None, "Night Owl", 0.95),
+        }
+    )
+    reconcile_player_igns(c6, "m", draft=dr6, lineup=None, postgame=_pg(None, None), postgame_slots={}, hud_slot_map=hud_map)
+    assert _stored(c6) == ("Night Owl", 1.0, "draft")
+    c6.close()
+
+    # 7. Strict 2-vs-1 majority overrides lone 'Riven oy' (draft) when lineup + postgame agree on 'RIVENJOY'.
+    c7 = open_db(tmp_path / "majority_compact.db")
+    save_draft_to_db(c7, "m", _result("Riven oy", 1.0), vod_time_s=10.0)
+    reconcile_player_igns(
+        c7, "m",
+        draft=_result("Riven oy", 1.0),
+        lineup=_result("RIVENJOY", 0.9),
+        postgame=_pg("RIVENJOY", 1.0),
+        postgame_slots={("blue", 0): (0, "RIVENJOY")},
+    )
+    assert _stored(c7) == ("RIVENJOY", 1.0, "postgame")
+    c7.close()
+
+
