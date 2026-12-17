@@ -31,7 +31,4 @@ else
   PY_RUN=()
 fi
 
-"${PY_RUN[@]}" ruff check src tests scripts
-"${PY_RUN[@]}" mypy src/draftvision
-"${PY_RUN[@]}" python scripts/lint_rules.py
-"${PY_RUN[@]}" pytest -q -m "not local"
+"${PY_RUN[@]}" python scripts/run_ci_local.py

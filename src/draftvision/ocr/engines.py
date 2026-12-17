@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import os
 import pickle
 import re
 import struct
@@ -435,7 +436,7 @@ class AppleVisionEngine:
         atexit.register(self.close)
 
     def _should_use_worker(self) -> bool:
-        if not self.use_worker or sys.platform != "darwin":
+        if not self.use_worker or sys.platform != "darwin" or os.environ.get("DRAFTVISION_CI_LINUX") == "1":
             return False
         # Allow unit tests that monkeypatch sys.modules["ocrmac"] to run in-process deterministically.
         mod = sys.modules.get("ocrmac")

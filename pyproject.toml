@@ -59,4 +59,5 @@ testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
     "local: tests requiring gitignored local frames, clips, synced assets, or external databases",
+    "vision: tests requiring macOS Apple Vision (ocrmac)",
 ]
