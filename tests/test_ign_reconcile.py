@@ -1176,4 +1176,50 @@ def test_t0277_unconfirmed_interior_space_or_letter_as_space_stores_null_while_p
     assert _stored(c7) == ("RIVENJOY", 1.0, "postgame")
     c7.close()
 
+    # 8. Genuine two-word name ('Solar Crown' draft vs compact caps-only 'SOLARCROWN' lineup):
+    # HUD printing 'Solar Crown' breaks the 1-vs-1 tie with a 2-vs-1 majority; without HUD, store NULL.
+    c8_yes = open_db(tmp_path / "hud_tiebreak_yes.db")
+    save_draft_to_db(c8_yes, "m", _result("Solar Crown", 1.0), vod_time_s=10.0)
+    hud_crown = HudSlotMap(
+        bindings={("blue", 0): HudSlotBinding("blue", 0, 0, "Solar Crown", None, "Solar Crown", 0.98)}
+    )
+    reconcile_player_igns(
+        c8_yes, "m",
+        draft=_result("Solar Crown", 1.0),
+        lineup=_result("SOLARCROWN", 1.0),
+        postgame=None,
+        hud_slot_map=hud_crown,
+    )
+    assert _stored(c8_yes) == ("Solar Crown", 1.0, "draft")
+    c8_yes.close()
+
+    c8_no = open_db(tmp_path / "hud_tiebreak_no.db")
+    save_draft_to_db(c8_no, "m", _result("Solar Crown", 1.0), vod_time_s=10.0)
+    reconcile_player_igns(
+        c8_no, "m",
+        draft=_result("Solar Crown", 1.0),
+        lineup=_result("SOLARCROWN", 1.0),
+        postgame=None,
+    )
+    assert _stored(c8_no) == (None, None, None)
+    c8_no.close()
+
+    # 9. HUD reading 'Rivenjoy' confirms compact draft 'RIVENJOY' against postgame 'Riven oy' (2 vs 1).
+    c9 = open_db(tmp_path / "hud_beats_split.db")
+    save_draft_to_db(c9, "m", _result("RIVENJOY", 0.5), vod_time_s=10.0)
+    hud_riven = HudSlotMap(
+        bindings={("blue", 0): HudSlotBinding("blue", 0, 0, "RIVENJOY", None, "Rivenjoy", 0.95)}
+    )
+    reconcile_player_igns(
+        c9, "m",
+        draft=_result("RIVENJOY", 0.5),
+        lineup=None,
+        postgame=_pg("Riven oy", 1.0),
+        postgame_slots={("blue", 0): (0, "Riven oy")},
+        hud_slot_map=hud_riven,
+    )
+    assert _stored(c9) == ("RIVENJOY", 0.5, "draft")
+    c9.close()
+
+
 

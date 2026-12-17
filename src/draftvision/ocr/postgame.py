@@ -1624,6 +1624,21 @@ def reconcile_player_igns(
     def distinct_sources(cl: List[Tuple[str, str, float]]) -> set:
         return {src for src, _, _ in cl}
 
+    def cluster_sources(side_k: str, slot_k: int, cl: List[Tuple[str, str, float]]) -> set[str]:
+        """Return distinct screens confirming `cl`, including HUD when raw text matches folded + space structure (T-0277)."""
+        srcs: set[str] = {src for src, _, _ in cl}
+        for raw_h in hud_raw_by_slot.get((side_k, slot_k), ()):
+            fh = _fold_ign_lookalike(raw_h)
+            if not fh:
+                continue
+            if any(
+                _fold_ign_lookalike(ign_m) == fh and _space_structure_matches(raw_h, ign_m)
+                for _, ign_m, _ in cl
+            ):
+                srcs.add("hud")
+                break
+        return srcs
+
     def readings_agree(a: Tuple[str, str, float], b: Tuple[str, str, float]) -> bool:
         _, ign_a, conf_a = a
         _, ign_b, conf_b = b
@@ -1757,7 +1772,7 @@ def reconcile_player_igns(
             continue
         clusters = cluster(rd)
         clusters.sort(
-            key=lambda cl: (len(distinct_sources(cl)), max(it[2] for it in cl)),
+            key=lambda cl: (len(cluster_sources(side, slot_i, cl)), max(it[2] for it in cl)),
             reverse=True,
         )
         is_majority_override = False
@@ -1768,7 +1783,7 @@ def reconcile_player_igns(
         if len(clusters) == 1:
             win_cluster = clusters[0]
             chosen_ign, chosen_conf, chosen_src = pick_from_cluster(win_cluster)
-        elif len(distinct_sources(clusters[0])) > len(distinct_sources(clusters[1])):
+        elif len(cluster_sources(side, slot_i, clusters[0])) > len(cluster_sources(side, slot_i, clusters[1])):
             is_majority_override = True
             win_cluster = clusters[0]
             chosen_ign, chosen_conf, chosen_src = pick_from_cluster(win_cluster)
