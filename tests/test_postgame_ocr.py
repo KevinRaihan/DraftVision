@@ -1017,3 +1017,50 @@ def test_t0251_backfill_uses_verified_slot_mapping_and_skips_ambiguous_rows():
     non_null = [h for h in b_out if h is not None]
     assert len(non_null) == len(set(non_null))
     assert b_out[2:] == ["Cirav", "Dornix", "Elyna"]
+
+
+def test_t0274_text_printed_results_card_enforces_075_portrait_floor():
+    """T-0274 / T-0249 guard: on a text-printed results screen (>=1 text-read hero on that side),
+    a sole non-colliding portrait candidate scoring 0.70 (between 0.65 and 0.75) with huge margin stays NULL."""
+    from pathlib import Path
+    import numpy as np
+    from draftvision.ocr.draft import HeroResolver
+    from draftvision.ocr.postgame import parse_postgame_frame
+    from draftvision.profiles import load_profile
+
+    repo = Path(__file__).resolve().parent.parent
+    prof = load_profile(repo / "profiles" / "m6_world.yaml")
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    resolver = HeroResolver(["Aerok", "Bramel", "Cirav", "Dornix", "Elyna"])
+
+    class _TextCardVision:
+        def read_boxes(self, crop, upscale=1.5):
+            return []
+
+        def read_crops_parallel(self, crops, max_workers=4, upscale=2.0):
+            return {
+                "blue_0": [OCRBox("AEROK", 0.99, (260, 100, 120, 24)), OCRBox("3/1/4", 0.99, (260, 55, 90, 24))],
+                "blue_1": [OCRBox("ZARO", 0.98, (260, 100, 120, 24)), OCRBox("2/2/5", 0.99, (260, 55, 90, 24))],
+            }
+
+    class _Unique070Matcher:
+        def __init__(self):
+            self.calls = 0
+
+        def score_hud_portrait(self, crop, scales=(36, 46, 56, 64)):
+            self.calls += 1
+            if self.calls == 1:  # blue_1 only: 0.70 (above 0.65, below 0.75) with 0.30 margin, zero collision!
+                return {"Bramel": 0.70, "Cirav": 0.40}
+            return {}
+
+    pg = parse_postgame_frame(
+        frame,
+        prof,
+        vision_engine=_TextCardVision(),
+        resolver=resolver,
+        portrait_matcher=_Unique070Matcher(),
+        blue_draft_pool=["Aerok", "Bramel", "Cirav", "Dornix", "Elyna"],
+    )
+    assert pg.rows[0].hero == "Aerok"
+    assert pg.rows[1].hero is None
+

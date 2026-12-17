@@ -137,3 +137,42 @@ def test_t0254_bottom_dock_draft_detect_requires_strong_side_edge_ratio():
     assert detect_draft_banner_heuristic(frame, prof) is False
 
 
+def test_t0274_minimap_terrain_hue_upper_lower_and_saturation_bounds():
+    """T-0274 / T-0253 guards: detect_minimap_present enforces terrain hue [55..103] and saturation >= 25
+    even when edges and red/blue base corners are present."""
+    from pathlib import Path
+    import cv2
+    import numpy as np
+    from draftvision.profiles import load_profile
+    from draftvision.scene import detect_minimap_present
+
+    prof = load_profile(Path(__file__).resolve().parent.parent / "profiles" / "m6_world.yaml")
+    x1, y1, x2, y2 = prof.get("spatial", "minimap").to_pixels(1920, 1080)
+    mh, mw = y2 - y1, x2 - x1
+
+    def _frame_with_minimap_hsv(h_val: int, s_val: int, v_val: int) -> np.ndarray:
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        hsv = np.zeros((mh, mw, 3), dtype=np.uint8)
+        hsv[:, :, 0] = h_val
+        hsv[:, :, 1] = s_val
+        hsv[:, :, 2] = v_val
+        # Alternating grid bands to guarantee Canny edge_frac >> 0.04 while keeping HSV inside target hue/sat.
+        hsv[::6, :, 2] = max(30, v_val - 45)
+        hsv[:, ::6, 2] = min(175, v_val + 45)
+        # Top-right red base marker (tr_red >= 0.015) and bottom-left blue base marker (bl_blue >= 0.02).
+        hsv[: int(mh * 0.25), int(mw * 0.75) :] = (2, 220, 220)
+        hsv[int(mh * 0.75) :, : int(mw * 0.25)] = (110, 220, 220)
+        frame[y1:y2, x1:x2] = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        return frame
+
+    # Valid green-teal terrain (H=78 in [55..103], S=110 >= 25) -> True.
+    assert detect_minimap_present(_frame_with_minimap_hsv(78, 110, 110), prof) is True
+    # Studio blue/indigo LED wall (H=118 > 103) -> False (catches upper-hue widening).
+    assert detect_minimap_present(_frame_with_minimap_hsv(118, 160, 110), prof) is False
+    # Desaturated neutral grey (H=78, S=8 < 25) -> False (catches saturation-floor drop).
+    assert detect_minimap_present(_frame_with_minimap_hsv(78, 8, 110), prof) is False
+    # Warm amber/orange lighting (H=25 < 55) -> False (catches lower-hue widening).
+    assert detect_minimap_present(_frame_with_minimap_hsv(25, 150, 110), prof) is False
+
+
+

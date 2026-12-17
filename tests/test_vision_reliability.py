@@ -603,3 +603,87 @@ def test_t0247_permanently_silent_postgame_stores_screen_null_and_keeps_rest_of_
     assert draft_igns == ["V1PER"]
     assert hud_count >= 1
     assert "postgame" in caplog.text
+
+
+def test_t0274_vision_worker_restarts_on_error_and_resets_empty_streak_on_good_read(monkeypatch):
+    """T-0274 / T-0247 guards:
+    1) _read_boxes_in_worker calls restart() when the worker pipe raises an exception, then recovers.
+    2) A good read resets consecutive_empty_reads from a non-zero streak back to 0 (preventing spurious restart)."""
+    import io
+    import pickle
+    import struct
+    import sys
+    import types
+
+    # 1. Worker IPC error on attempt 0 triggers restart() and succeeds on attempt 1.
+    payload = pickle.dumps(("ok", [("Zelmar", 0.96, (2.0, 4.0, 50.0, 14.0))]), protocol=pickle.HIGHEST_PROTOCOL)
+    framed = struct.pack(">I", len(payload)) + payload
+
+    class _BrokenProc:
+        def __init__(self) -> None:
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(b"")  # Immediate EOF -> raises EOFError on read
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    class _GoodProc:
+        def __init__(self) -> None:
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(framed)
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    eng_w = AppleVisionEngine(use_worker=True, empty_restart_threshold=5)
+    start_calls = {"n": 0}
+
+    def _fake_start_worker():
+        start_calls["n"] += 1
+        # Only after restart() clears self._proc (or increments restarts) return the healthy worker.
+        if eng_w.restarts == 0:
+            eng_w._proc = _BrokenProc()  # type: ignore[assignment]
+        else:
+            eng_w._proc = _GoodProc()  # type: ignore[assignment]
+        return eng_w._proc
+
+    monkeypatch.setattr(eng_w, "_start_worker", _fake_start_worker)
+    img = np.full((24, 60, 3), 120, dtype=np.uint8)
+    boxes = eng_w._read_boxes_in_worker(img, upscale=1.0)
+    assert eng_w.restarts == 1
+    assert len(boxes) == 1 and boxes[0].text == "Zelmar"
+
+    # 2. Good read resets non-zero consecutive_empty_reads streak (2 empties -> 1 hit -> 2 empties -> 0 restarts).
+    seq = iter([[], [], [("Kaelen", 0.95, (1.0, 2.0, 40.0, 14.0))], [], []])
+
+    class _SeqOCR:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def recognize(self, px=False):
+            return next(seq)
+
+    monkeypatch.setitem(sys.modules, "ocrmac", types.SimpleNamespace(ocrmac=types.SimpleNamespace(OCR=_SeqOCR)))
+    eng_s = AppleVisionEngine(use_worker=False, empty_restart_threshold=3)
+    assert eng_s.read_boxes(img) == []
+    assert eng_s.read_boxes(img) == []
+    assert eng_s.consecutive_empty_reads == 2 and eng_s.restarts == 0
+    assert len(eng_s.read_boxes(img)) == 1
+    assert eng_s.consecutive_empty_reads == 0
+    assert eng_s.read_boxes(img) == []
+    assert eng_s.read_boxes(img) == []
+    assert eng_s.restarts == 0
+    assert eng_s.consecutive_empty_reads == 2
+

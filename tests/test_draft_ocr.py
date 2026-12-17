@@ -1025,6 +1025,46 @@ def test_t0250_ban_matcher_recovers_tilted_portrait_via_rotation_fallback(tmp_pa
     assert pred == "HeroA" and sc >= 0.70
 
 
+def test_t0274_ban_matcher_enforces_zscore_bar_and_0485_min_score(tmp_path: Path, monkeypatch):
+    """T-0274 / T-0250 guards:
+    1) A candidate passing min_score (>=0.485) and margin (>=0.04) but failing z_score (<3.8) stays None.
+    2) A candidate scoring 0.44 (above 0.40, below default min_score=0.485) with margin 0.06 (<0.08) stays None."""
+    import cv2
+    import numpy as np
+
+    hdir = tmp_path / "cal_heroes"
+    hdir.mkdir()
+    names = [f"SynthHero{i:02d}" for i in range(15)]
+    base = np.full((80, 80, 3), 40, dtype=np.uint8)
+    cv2.circle(base, (40, 40), 20, (210, 210, 210), -1)
+    for n in names:
+        cv2.imwrite(str(hdir / f"{n}.png"), base)
+    pm = PortraitTemplateMatcher(hdir, HeroResolver(names))
+
+    # Non-flat query so std >= 10 check passes.
+    query = base.copy()
+    cv2.rectangle(query, (10, 10), (35, 35), (240, 240, 240), -1)
+
+    # 1. Passes score (0.51 >= 0.485) and margin (0.05 >= 0.04), fails z_score (~2.9 < 3.8) -> None.
+    low_z_scores = [(0.51, "SynthHero00"), (0.46, "SynthHero01")] + [
+        (0.44 - 0.01 * k, f"SynthHero{k + 2:02d}") for k in range(13)
+    ]
+    monkeypatch.setattr(pm, "_score_ban_gray", lambda _g: list(low_z_scores))
+    pm._ban_result_cache.clear()
+    pred_z, _ = pm.match_ban(query)
+    assert pred_z is None
+
+    # 2. Score 0.44 (strictly between 0.40 and 0.485) with margin 0.06 (>=0.04, <0.08) and high z_score (~6.0) -> None.
+    sub_floor_scores = [(0.44, "SynthHero00"), (0.38, "SynthHero01")] + [
+        (0.28 - 0.005 * k, f"SynthHero{k + 2:02d}") for k in range(13)
+    ]
+    monkeypatch.setattr(pm, "_score_ban_gray", lambda _g: list(sub_floor_scores))
+    pm._ban_result_cache.clear()
+    pred_f, sc_f = pm.match_ban(query)
+    assert pred_f is None and abs(sc_f - 0.44) < 1e-4
+
+
+
 
 
 
