@@ -32,7 +32,33 @@ TABLE_NAMES: Tuple[str, ...] = (
 
 DEFAULT_MIN_FREE_GB = 15.0
 MAX_DOWNLOADED_VIDEOS_ON_DISK = 2
+DEFAULT_RATE_LIMIT_MAX_RETRIES = 4
+DEFAULT_RATE_LIMIT_BACKOFF_BASE_S = 30.0
+DEFAULT_RATE_LIMIT_BACKOFF_MAX_S = 600.0
+DEFAULT_DOWNLOAD_MAX_RETRIES = 3
+DEFAULT_DOWNLOAD_BACKOFF_BASE_S = 5.0
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_RATE_LIMIT_RE = re.compile(
+    r"(?:http\s+error\s+429|\b429\b|too\s+many\s+requests|sign\s+in\s+to\s+confirm|not\s+a\s+bot|rate[\s-]*limit)",
+    re.IGNORECASE,
+)
+_TRANSIENT_DOWNLOAD_RE = re.compile(
+    r"(?:more\s+expected|connection\s+reset|timed?\s*out|temporary\s+failure|eof\s+occurred|"
+    r"incomplete\s+read|unable\s+to\s+download\s+video\s+data|broken\s+pipe|remote\s+end\s+closed|"
+    r"http\s+error\s+(?:403|500|502|503|504)|fragment|giving\s+up\s+after)",
+    re.IGNORECASE,
+)
+
+
+def is_rate_limit_error(err: BaseException | str) -> bool:
+    """Return True if a download error indicates HTTP 429 or an anti-bot rate-limit check (T-0272)."""
+    return bool(_RATE_LIMIT_RE.search(str(err)))
+
+
+def is_transient_download_error(err: BaseException | str) -> bool:
+    """Return True if a download error is a broken-off or transient network transfer failure (T-0272)."""
+    text = str(err)
+    return (not is_rate_limit_error(text)) and bool(_TRANSIENT_DOWNLOAD_RE.search(text))
 
 
 @dataclass(frozen=True)
@@ -76,6 +102,8 @@ class BatchRunSummary:
     rows_per_table: Dict[str, int]
     failed_games: List[Dict[str, Optional[str]]]
     out_dir: str
+    stopped_rate_limit: bool = False
+    stop_reason: Optional[str] = None
 
     def as_dict(self) -> Dict:
         return asdict(self)
@@ -198,15 +226,18 @@ def download_video_yt_dlp(
     match_id: str,
     *,
     yt_dlp_bin: Optional[str] = None,
+    cookies_file: Optional[Path | str] = None,
+    cookies_from_browser: Optional[str] = None,
     timeout_s: int = 1800,
 ) -> Path:
-    """Download a single video into `downloads_dir` via yt-dlp (H.264 1080p preferred)."""
+    """Download a single video into `downloads_dir` via yt-dlp (H.264 1080p preferred, resumable, opt-in cookies only)."""
     downloads_dir.mkdir(parents=True, exist_ok=True)
     exe = yt_dlp_bin or _default_yt_dlp_bin()
     out_template = str(downloads_dir / f"{match_id}.%(ext)s")
     cmd = [
         exe,
         "--no-playlist",
+        "--continue",
         "--js-runtimes",
         "node",
         "--remote-components",
@@ -215,12 +246,20 @@ def download_video_yt_dlp(
         "5",
         "--fragment-retries",
         "5",
-        "-f",
-        "bestvideo[vcodec^=avc1][height<=1080]/bestvideo[height<=1080]",
-        "-o",
-        out_template,
-        url,
     ]
+    if cookies_file:
+        cmd.extend(["--cookies", str(cookies_file)])
+    elif cookies_from_browser:
+        cmd.extend(["--cookies-from-browser", str(cookies_from_browser)])
+    cmd.extend(
+        [
+            "-f",
+            "bestvideo[vcodec^=avc1][height<=1080]/bestvideo[height<=1080]",
+            "-o",
+            out_template,
+            url,
+        ]
+    )
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
     if proc.returncode != 0:
         err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
@@ -289,6 +328,8 @@ def _build_summary(
     out_dir: Path,
     skipped_existing: int,
     stopped_low_disk: bool,
+    stopped_rate_limit: bool,
+    stop_reason: Optional[str],
     free_gb: float,
     elapsed_s: float,
 ) -> BatchRunSummary:
@@ -298,7 +339,7 @@ def _build_summary(
 
     for entry in entries:
         rec = manifest.get(entry.match_id)
-        if not rec:
+        if not rec or str(rec.get("status") or "") == "pending":
             pending += 1
             continue
         st = str(rec.get("status") or "")
@@ -326,12 +367,18 @@ def _build_summary(
         pending=pending,
         skipped_existing=skipped_existing,
         stopped_low_disk=stopped_low_disk,
+        stopped_rate_limit=stopped_rate_limit,
+        stop_reason=stop_reason,
         free_gb=round(free_gb, 2),
         elapsed_s=round(elapsed_s, 2),
         rows_per_table=rows_per_table,
         failed_games=failed_games,
         out_dir=str(out_dir),
     )
+
+
+def _is_download_failure_record(rec: Dict) -> bool:
+    return str(rec.get("status") or "") == "failed" and str(rec.get("error") or "").startswith("download_error:")
 
 
 def run_batch(
@@ -347,15 +394,23 @@ def run_batch(
     keep_videos: bool = False,
     min_free_gb: float = DEFAULT_MIN_FREE_GB,
     max_videos_on_disk: int = MAX_DOWNLOADED_VIDEOS_ON_DISK,
-    retry_failed: bool = True,
+    retry_failed: bool = False,
     prefetch: bool = False,
     yt_dlp_bin: Optional[str] = None,
+    cookies_file: Optional[Path | str] = None,
+    cookies_from_browser: Optional[str] = None,
+    rate_limit_max_retries: int = DEFAULT_RATE_LIMIT_MAX_RETRIES,
+    rate_limit_backoff_base_s: float = DEFAULT_RATE_LIMIT_BACKOFF_BASE_S,
+    rate_limit_backoff_max_s: float = DEFAULT_RATE_LIMIT_BACKOFF_MAX_S,
+    download_max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES,
+    download_backoff_base_s: float = DEFAULT_DOWNLOAD_BACKOFF_BASE_S,
+    sleep_fn: Optional[Callable[[float], None]] = None,
     runner_fn: Optional[Callable[..., MatchAnalysisSummary]] = None,
     downloader_fn: Optional[Callable[[str, Path, str], Path]] = None,
     free_bytes_fn: Optional[Callable[[Path], int]] = None,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> BatchRunSummary:
-    """Process a match list sequentially with atomic DB writes, resumability, and strict disk safety."""
+    """Process a match list sequentially with atomic DB writes, rate-limit backoff, resumability, and disk safety."""
     t0 = time.perf_counter()
     entries = load_match_list(list_path)
     out_root = Path(out_dir)
@@ -374,12 +429,22 @@ def run_batch(
 
     analyze_fn = runner_fn or analyze_match
     dl_fn = downloader_fn or (
-        lambda url, ddir, mid: download_video_yt_dlp(url, ddir, mid, yt_dlp_bin=yt_dlp_bin)
+        lambda url, ddir, mid: download_video_yt_dlp(
+            url,
+            ddir,
+            mid,
+            yt_dlp_bin=yt_dlp_bin,
+            cookies_file=cookies_file,
+            cookies_from_browser=cookies_from_browser,
+        )
     )
     disk_free_fn = free_bytes_fn or (lambda p: int(shutil.disk_usage(p).free))
+    wait_fn = sleep_fn or time.sleep
 
     min_free_bytes = int(max(0.0, float(min_free_gb)) * (1024**3))
     max_vids = max(1, int(max_videos_on_disk))
+    rl_retries = max(0, int(rate_limit_max_retries))
+    dl_retries = max(0, int(download_max_retries))
 
     # Reconcile manifest against actual DB files on disk: any "ok" entry without a valid DB is redone.
     for entry in entries:
@@ -391,6 +456,8 @@ def run_batch(
 
     skipped_existing = 0
     stopped_low_disk = False
+    stopped_rate_limit = False
+    stop_reason: Optional[str] = None
 
     def _persist_state() -> BatchRunSummary:
         free_gb_now = disk_free_fn(downloads_dir) / (1024**3)
@@ -400,6 +467,8 @@ def run_batch(
             out_dir=out_root,
             skipped_existing=skipped_existing,
             stopped_low_disk=stopped_low_disk,
+            stopped_rate_limit=stopped_rate_limit,
+            stop_reason=stop_reason,
             free_gb=free_gb_now,
             elapsed_s=time.perf_counter() - t0,
         )
@@ -414,6 +483,11 @@ def run_batch(
         st = str(rec.get("status") or "")
         if st == "ok":
             return True
+        if st == "pending":
+            return False
+        # Always pick up previous download failures on resume; skip non-download analysis failures unless retry_failed=True.
+        if _is_download_failure_record(rec):
+            return False
         if not retry_failed and st in ("failed", "incomplete"):
             return True
         return False
@@ -449,6 +523,58 @@ def run_batch(
             dl_fn, next_entry.source, downloads_dir, next_entry.match_id
         )
 
+    def _download_with_backoff(
+        entry: BatchMatchEntry,
+        *,
+        idx: int,
+        total_todo: int,
+        initial_exc: Optional[Exception] = None,
+    ) -> Tuple[Optional[Path], Optional[Exception], bool]:
+        """Download `entry` with growing backoff on 429/bot checks and resume/retry on broken transfers (T-0272).
+
+        Returns `(path, final_exc, hit_rate_limit_stop)`:
+        - On success: `(Path, None, False)`.
+        - On exhausted rate-limit/bot-check retries: `(None, last_exc, True)` — caller leaves match pending & stops.
+        - On permanent non-rate-limit download failure: `(None, last_exc, False)`.
+        """
+        rl_attempt = 0
+        dl_attempt = 0
+        pending_exc = initial_exc
+        while True:
+            if pending_exc is None:
+                try:
+                    return (Path(dl_fn(entry.source, downloads_dir, entry.match_id)), None, False)
+                except Exception as exc:
+                    pending_exc = exc
+
+            cur_exc = pending_exc
+            pending_exc = None
+            if is_rate_limit_error(cur_exc):
+                if rl_attempt >= rl_retries:
+                    return (None, cur_exc, True)
+                delay = min(float(rate_limit_backoff_max_s), float(rate_limit_backoff_base_s) * (2**rl_attempt))
+                rl_attempt += 1
+                if on_progress:
+                    on_progress(
+                        f"[{idx}/{total_todo}] RATE-LIMIT {entry.match_id}: waiting {delay:.1f}s before retry "
+                        f"({rl_attempt}/{rl_retries})..."
+                    )
+                wait_fn(delay)
+                continue
+
+            if is_transient_download_error(cur_exc) and dl_attempt < dl_retries:
+                delay = min(60.0, float(download_backoff_base_s) * (2**dl_attempt))
+                dl_attempt += 1
+                if on_progress:
+                    on_progress(
+                        f"[{idx}/{total_todo}] RETRY download {entry.match_id} after interrupted transfer "
+                        f"({dl_attempt}/{dl_retries}, waiting {delay:.1f}s)..."
+                    )
+                wait_fn(delay)
+                continue
+
+            return (None, cur_exc, False)
+
     try:
         for pos, entry in enumerate(todo_entries):
             idx = pos + 1
@@ -465,27 +591,17 @@ def run_batch(
             remote = is_remote_url(entry.source)
 
             if remote:
+                dl_exc: Optional[Exception] = None
+                hit_rl_stop = False
                 fut = prefetched.pop(entry.match_id, None)
                 if fut is not None:
                     try:
                         downloaded_path = Path(fut.result())
-                        vod_path = str(downloaded_path)
                     except Exception as exc:
-                        _cleanup_download_files(downloads_dir, entry.match_id)
-                        manifest[entry.match_id] = BatchGameResult(
-                            match_id=entry.match_id,
-                            source=entry.source,
-                            profile=entry.profile,
-                            title=entry.title,
-                            status="failed",
-                            error=f"download_error: {type(exc).__name__}: {exc}",
-                            db_path=None,
-                            elapsed_s=round(time.perf_counter() - game_t0, 2),
-                        ).as_dict()
-                        _persist_state()
-                        if on_progress:
-                            on_progress(f"[{idx}/{total_todo}] FAILED download {entry.match_id}: {exc}")
-                        continue
+                        # Retry rate-limit or broken-off prefetch cleanly before deciding to stop/fail.
+                        downloaded_path, dl_exc, hit_rl_stop = _download_with_backoff(
+                            entry, idx=idx, total_todo=total_todo, initial_exc=exc
+                        )
                 else:
                     if keep_videos:
                         existing_vids = _list_downloaded_videos(downloads_dir)
@@ -494,42 +610,63 @@ def run_batch(
                                 old.unlink(missing_ok=True)
                     else:
                         for mid in known_match_ids:
-                            if mid not in prefetched:
+                            if mid not in prefetched and mid != entry.match_id:
                                 _cleanup_download_files(downloads_dir, mid)
 
                     free_now = disk_free_fn(downloads_dir)
                     if free_now < min_free_bytes:
                         stopped_low_disk = True
+                        stop_reason = (
+                            f"Low free disk space ({free_now / (1024**3):.2f} GB < {min_free_gb:.1f} GB) "
+                            f"before downloading {entry.match_id}"
+                        )
                         if on_progress:
-                            on_progress(
-                                f"[STOP] Low free disk space ({free_now / (1024**3):.2f} GB < {min_free_gb:.1f} GB) "
-                                f"before downloading {entry.match_id}; exiting cleanly (resumable)."
-                            )
+                            on_progress(f"[STOP] {stop_reason}; exiting cleanly (resumable).")
                         break
 
                     if on_progress:
                         on_progress(
                             f"[{idx}/{total_todo}] Downloading {entry.match_id} ({entry.title or entry.source})..."
                         )
-                    try:
-                        downloaded_path = Path(dl_fn(entry.source, downloads_dir, entry.match_id))
-                        vod_path = str(downloaded_path)
-                    except Exception as exc:
-                        _cleanup_download_files(downloads_dir, entry.match_id)
-                        manifest[entry.match_id] = BatchGameResult(
-                            match_id=entry.match_id,
-                            source=entry.source,
-                            profile=entry.profile,
-                            title=entry.title,
-                            status="failed",
-                            error=f"download_error: {type(exc).__name__}: {exc}",
-                            db_path=None,
-                            elapsed_s=round(time.perf_counter() - game_t0, 2),
-                        ).as_dict()
-                        _persist_state()
-                        if on_progress:
-                            on_progress(f"[{idx}/{total_todo}] FAILED download {entry.match_id}: {exc}")
-                        continue
+                    downloaded_path, dl_exc, hit_rl_stop = _download_with_backoff(
+                        entry, idx=idx, total_todo=total_todo
+                    )
+
+                if hit_rl_stop:
+                    _cleanup_download_files(downloads_dir, entry.match_id)
+                    # Leave this entry and all remaining entries pending (never failed for a rate limit).
+                    manifest.pop(entry.match_id, None)
+                    stopped_rate_limit = True
+                    stop_reason = (
+                        f"Rate-limit / anti-bot check persisted after {rl_retries} retries on "
+                        f"{entry.match_id}: {dl_exc}"
+                    )
+                    if on_progress:
+                        on_progress(
+                            f"[STOP] {stop_reason}. Leaving {entry.match_id} and remaining videos pending "
+                            f"(re-run later or pass --cookies / --cookies-from-browser explicitly)."
+                        )
+                    _persist_state()
+                    break
+
+                if dl_exc is not None or downloaded_path is None:
+                    _cleanup_download_files(downloads_dir, entry.match_id)
+                    manifest[entry.match_id] = BatchGameResult(
+                        match_id=entry.match_id,
+                        source=entry.source,
+                        profile=entry.profile,
+                        title=entry.title,
+                        status="failed",
+                        error=f"download_error: {type(dl_exc).__name__}: {dl_exc}",
+                        db_path=None,
+                        elapsed_s=round(time.perf_counter() - game_t0, 2),
+                    ).as_dict()
+                    _persist_state()
+                    if on_progress:
+                        on_progress(f"[{idx}/{total_todo}] FAILED download {entry.match_id}: {dl_exc}")
+                    continue
+
+                vod_path = str(downloaded_path)
             else:
                 vod_path = entry.source
 

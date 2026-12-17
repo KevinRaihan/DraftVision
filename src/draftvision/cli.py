@@ -258,13 +258,34 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MIN_FREE_GB,
         help="Stop cleanly before downloading if free disk space falls below this threshold in GB",
     )
-    p_batch.add_argument("--no-retry-failed", action="store_true", help="Skip previously failed games on resume")
+    p_batch.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="Also retry non-download analysis failures and incomplete games on resume (default: pending + download errors only)",
+    )
+    p_batch.add_argument("--no-retry-failed", action="store_true", help="Skip previously failed non-download games on resume (default)")
     p_batch.add_argument(
         "--prefetch",
         action="store_true",
         help="Overlap download of the single next video during analysis (strictly capped at 2 videos on disk)",
     )
     p_batch.add_argument("--yt-dlp", default=None, help="Path to yt-dlp binary")
+    p_batch.add_argument(
+        "--cookies",
+        default=None,
+        help="Opt-in Netscape cookies file for yt-dlp (never used unless explicitly passed)",
+    )
+    p_batch.add_argument(
+        "--cookies-from-browser",
+        default=None,
+        help="Opt-in browser name for yt-dlp --cookies-from-browser (never used unless explicitly passed)",
+    )
+    p_batch.add_argument(
+        "--rate-limit-retries",
+        type=int,
+        default=4,
+        help="Max retries with growing backoff on HTTP 429 / anti-bot rate limits before stopping cleanly",
+    )
     return parser
 
 
@@ -864,14 +885,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             items_dir=args.items_dir,
             keep_videos=args.keep_videos,
             min_free_gb=args.min_free_gb,
-            retry_failed=not args.no_retry_failed,
+            retry_failed=bool(args.retry_failed) and not bool(args.no_retry_failed),
             prefetch=args.prefetch,
             yt_dlp_bin=args.yt_dlp,
+            cookies_file=args.cookies,
+            cookies_from_browser=args.cookies_from_browser,
+            rate_limit_max_retries=args.rate_limit_retries,
             on_progress=lambda msg: print(msg, file=sys.stderr, flush=True),
         )
         print(json.dumps(batch_summary.as_dict(), indent=2))
         if batch_summary.stopped_low_disk:
             return 2
+        if batch_summary.stopped_rate_limit:
+            return 3
         return 0 if (batch_summary.failed == 0 and batch_summary.incomplete == 0 and batch_summary.pending == 0) else 1
 
     return 2

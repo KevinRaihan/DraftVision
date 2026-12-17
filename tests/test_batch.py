@@ -383,3 +383,228 @@ def test_t0254_prefetch_respects_two_video_cap_and_preserves_unrelated_files(tmp
     assert [p.name for p in downloads_dir.iterdir() if p.is_file()] == ["unrelated_user_clip.mp4"]
 
 
+def test_t0272_rate_limit_waits_with_growing_backoff_and_recovers(tmp_path: Path) -> None:
+    """T-0272 rule 1: HTTP 429 / anti-bot check is retried with growing backoff and stores the video when it clears."""
+    list_file = tmp_path / "rl_ok.csv"
+    list_file.write_text(
+        "match_id,source,profile\n"
+        "sol_1,https://example.invalid/1,auto\n"
+        "sol_2,https://example.invalid/2,auto\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_rl_ok"
+    attempts: Dict[str, int] = {}
+    sleeps: List[float] = []
+
+    def _downloader(url: str, ddir: Path, mid: str) -> Path:
+        attempts[mid] = attempts.get(mid, 0) + 1
+        if mid == "sol_1" and attempts[mid] == 1:
+            raise RuntimeError("yt-dlp exited 1: HTTP Error 429: Too Many Requests")
+        if mid == "sol_1" and attempts[mid] == 2:
+            raise RuntimeError("yt-dlp exited 1: ERROR: Sign in to confirm you're not a bot")
+        p = ddir / f"{mid}.mp4"
+        p.write_bytes(b"video")
+        return p
+
+    def _runner(vod, *, db_path, match_id, **_kw):
+        _write_fake_match_db(Path(db_path), match_id)
+        return _ok_summary(match_id)
+
+    summary = run_batch(
+        list_file,
+        out_dir,
+        rate_limit_max_retries=3,
+        rate_limit_backoff_base_s=10.0,
+        rate_limit_backoff_max_s=100.0,
+        sleep_fn=sleeps.append,
+        runner_fn=_runner,
+        downloader_fn=_downloader,
+        free_bytes_fn=lambda _p: 50 * (1024**3),
+    )
+    assert summary.ok == 2
+    assert summary.failed == 0
+    assert summary.pending == 0
+    assert summary.stopped_rate_limit is False
+    assert sleeps == [10.0, 20.0]
+    assert attempts == {"sol_1": 3, "sol_2": 1}
+
+
+def test_t0272_rate_limit_stops_cleanly_leaving_rest_pending_not_failed(tmp_path: Path, monkeypatch, capsys) -> None:
+    """T-0272 rule 1: persistent 429 past retry limit stops cleanly, marks 0 failed, and leaves current + rest pending."""
+    list_file = tmp_path / "rl_stop.csv"
+    list_file.write_text(
+        "match_id,source,profile\n"
+        "g1,https://example.invalid/1,auto\n"
+        "g2,https://example.invalid/2,auto\n"
+        "g3,https://example.invalid/3,auto\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_rl_stop"
+    seen_ids: List[str] = []
+    sleeps: List[float] = []
+
+    def _downloader(url: str, ddir: Path, mid: str) -> Path:
+        seen_ids.append(mid)
+        if mid == "g1":
+            p = ddir / f"{mid}.mp4"
+            p.write_bytes(b"v")
+            return p
+        raise RuntimeError("yt-dlp exited 1: HTTP Error 429: Too Many Requests | Sign in to confirm you're not a bot")
+
+    def _runner(vod, *, db_path, match_id, **_kw):
+        _write_fake_match_db(Path(db_path), match_id)
+        return _ok_summary(match_id)
+
+    summary = run_batch(
+        list_file,
+        out_dir,
+        rate_limit_max_retries=3,
+        rate_limit_backoff_base_s=5.0,
+        rate_limit_backoff_max_s=60.0,
+        sleep_fn=sleeps.append,
+        runner_fn=_runner,
+        downloader_fn=_downloader,
+        free_bytes_fn=lambda _p: 50 * (1024**3),
+    )
+    assert summary.ok == 1
+    assert summary.failed == 0
+    assert summary.pending == 2
+    assert summary.stopped_rate_limit is True
+    assert summary.stop_reason is not None and "Rate-limit" in summary.stop_reason
+    assert sleeps == [5.0, 10.0, 20.0]
+    assert "g3" not in seen_ids
+
+    # CLI exits with distinct code 3 on rate-limit stop.
+    monkeypatch.setattr("draftvision.cli.run_batch", lambda *a, **kw: summary)
+    rc = cli_main(["batch", "--list", str(list_file), "--out", str(out_dir)])
+    assert rc == 3
+    assert json.loads(capsys.readouterr().out)["stopped_rate_limit"] is True
+
+
+def test_t0272_broken_download_resumes_part_file_and_succeeds(tmp_path: Path) -> None:
+    """T-0272 rule 2: a broken-off download retains its .part file across retry so it resumes cleanly."""
+    list_file = tmp_path / "resume_part.csv"
+    list_file.write_text("match_id,source,profile\npart_g1,https://example.invalid/1,auto\n", encoding="utf-8")
+    out_dir = tmp_path / "out_part"
+    sleeps: List[float] = []
+    calls = {"n": 0}
+    saw_part_on_retry = {"ok": False}
+
+    def _downloader(url: str, ddir: Path, mid: str) -> Path:
+        calls["n"] += 1
+        part = ddir / f"{mid}.mp4.part"
+        if calls["n"] == 1:
+            part.write_bytes(b"first-half")
+            raise RuntimeError("yt-dlp exited 1: [download] Got error: 60214 bytes read, 10173572 more expected.")
+        saw_part_on_retry["ok"] = part.exists() and part.read_bytes() == b"first-half"
+        part.unlink(missing_ok=True)
+        final = ddir / f"{mid}.mp4"
+        final.write_bytes(b"full-video")
+        return final
+
+    def _runner(vod, *, db_path, match_id, **_kw):
+        _write_fake_match_db(Path(db_path), match_id)
+        return _ok_summary(match_id)
+
+    summary = run_batch(
+        list_file,
+        out_dir,
+        download_max_retries=2,
+        download_backoff_base_s=2.0,
+        sleep_fn=sleeps.append,
+        runner_fn=_runner,
+        downloader_fn=_downloader,
+        free_bytes_fn=lambda _p: 50 * (1024**3),
+    )
+    assert summary.ok == 1
+    assert summary.failed == 0
+    assert calls["n"] == 2
+    assert saw_part_on_retry["ok"] is True
+    assert sleeps == [2.0]
+
+
+def test_t0272_resume_picks_up_pending_and_failed_download_only(tmp_path: Path) -> None:
+    """T-0272 rule 3: default resume picks up pending and failed-download entries only, skipping ok, analysis-failed, and incomplete."""
+    list_file = tmp_path / "resume_filter.csv"
+    list_file.write_text(
+        "match_id,source,profile\n"
+        "g_ok,https://example.invalid/1,auto\n"
+        "g_analysis_fail,https://example.invalid/2,auto\n"
+        "g_incomplete,https://example.invalid/3,auto\n"
+        "g_dl_fail,https://example.invalid/4,auto\n"
+        "g_pending,https://example.invalid/5,auto\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_rf"
+    (out_dir / "dbs").mkdir(parents=True)
+    _write_fake_match_db(out_dir / "dbs" / "g_ok.db", "g_ok")
+    (out_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "games": {
+                    "g_ok": {"match_id": "g_ok", "status": "ok", "row_counts": {"vod_matches": 1}},
+                    "g_analysis_fail": {"match_id": "g_analysis_fail", "status": "failed", "error": "layout mismatch"},
+                    "g_incomplete": {"match_id": "g_incomplete", "status": "incomplete", "error": "Vision silent"},
+                    "g_dl_fail": {"match_id": "g_dl_fail", "status": "failed", "error": "download_error: RuntimeError: reset"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    attempted: List[str] = []
+
+    def _downloader(url: str, ddir: Path, mid: str) -> Path:
+        attempted.append(mid)
+        p = ddir / f"{mid}.mp4"
+        p.write_bytes(b"v")
+        return p
+
+    def _runner(vod, *, db_path, match_id, **_kw):
+        _write_fake_match_db(Path(db_path), match_id)
+        return _ok_summary(match_id)
+
+    summary = run_batch(
+        list_file,
+        out_dir,
+        runner_fn=_runner,
+        downloader_fn=_downloader,
+        free_bytes_fn=lambda _p: 50 * (1024**3),
+    )
+    assert attempted == ["g_dl_fail", "g_pending"]
+    assert summary.ok == 3
+    assert summary.failed == 1
+    assert summary.incomplete == 1
+    assert summary.pending == 0
+
+
+def test_t0272_yt_dlp_resumes_and_never_uses_cookies_unless_opted_in(tmp_path: Path, monkeypatch) -> None:
+    """T-0272 rules 2 & 5: download_video_yt_dlp always passes --continue and never passes cookies unless explicitly set."""
+    import subprocess
+    from draftvision.batch import download_video_yt_dlp
+
+    seen_cmds: List[List[str]] = []
+
+    def _fake_run(cmd, **_kw):
+        seen_cmds.append(list(cmd))
+        (tmp_path / "m_ck.mp4").write_bytes(b"v")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    download_video_yt_dlp("https://example.invalid/v", tmp_path, "m_ck", yt_dlp_bin="yt-dlp")
+    assert "--continue" in seen_cmds[0]
+    assert "--cookies" not in seen_cmds[0]
+    assert "--cookies-from-browser" not in seen_cmds[0]
+
+    ck_file = tmp_path / "cookies.txt"
+    ck_file.write_text("# Netscape", encoding="utf-8")
+    download_video_yt_dlp("https://example.invalid/v", tmp_path, "m_ck", yt_dlp_bin="yt-dlp", cookies_file=ck_file)
+    assert "--cookies" in seen_cmds[1] and str(ck_file) in seen_cmds[1]
+
+    download_video_yt_dlp(
+        "https://example.invalid/v", tmp_path, "m_ck", yt_dlp_bin="yt-dlp", cookies_from_browser="chrome"
+    )
+    assert "--cookies-from-browser" in seen_cmds[2] and "chrome" in seen_cmds[2]
+
+
+
