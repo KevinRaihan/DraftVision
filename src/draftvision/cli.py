@@ -12,7 +12,11 @@ from typing import List, Optional
 import cv2
 
 from draftvision.accuracy import evaluate_accuracy_dir, format_accuracy_table
-from draftvision.batch import DEFAULT_MIN_FREE_GB, run_batch
+from draftvision.batch import (
+    DEFAULT_MAX_CONSECUTIVE_DOWNLOAD_FAILURES,
+    DEFAULT_MIN_FREE_GB,
+    run_batch,
+)
 from draftvision.bridge import export_to_vod_db
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
@@ -285,6 +289,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=4,
         help="Max retries with growing backoff on HTTP 429 / anti-bot rate limits before stopping cleanly",
+    )
+    p_batch.add_argument(
+        "--max-consecutive-download-failures",
+        type=int,
+        default=DEFAULT_MAX_CONSECUTIVE_DOWNLOAD_FAILURES,
+        help="Stop cleanly with remaining games pending after N consecutive download failures (network looks down)",
     )
     return parser
 
@@ -891,6 +901,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             cookies_file=args.cookies,
             cookies_from_browser=args.cookies_from_browser,
             rate_limit_max_retries=args.rate_limit_retries,
+            max_consecutive_download_failures=args.max_consecutive_download_failures,
             on_progress=lambda msg: print(msg, file=sys.stderr, flush=True),
         )
         print(json.dumps(batch_summary.as_dict(), indent=2))
@@ -898,6 +909,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         if batch_summary.stopped_rate_limit:
             return 3
+        if batch_summary.stopped_network_down:
+            return 4
         return 0 if (batch_summary.failed == 0 and batch_summary.incomplete == 0 and batch_summary.pending == 0) else 1
 
     return 2

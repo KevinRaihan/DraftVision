@@ -673,5 +673,133 @@ def test_t0273_batch_summary_lists_commits_and_backfills_from_existing_dbs(tmp_p
     assert disk_summary["commits"] == {"111aaaa": 1, "222bbbb": 1, "333cccc-dirty": 1}
 
 
+def test_t0291_network_down_stops_after_consecutive_download_failures_leaving_rest_pending(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """T-0291: after N consecutive download failures (timeouts or any non-rate-limit download error),
+    the batch stops cleanly, leaves remaining games pending, and reports that the network looks down."""
+    list_file = tmp_path / "net_down.csv"
+    list_file.write_text(
+        "match_id,source,profile\n"
+        "sol_1,https://example.invalid/1,auto\n"
+        "sol_2,https://example.invalid/2,auto\n"
+        "sol_3,https://example.invalid/3,auto\n"
+        "sol_4,https://example.invalid/4,auto\n"
+        "sol_5,https://example.invalid/5,auto\n"
+        "sol_6,https://example.invalid/6,auto\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_net_down"
+    attempted: List[str] = []
+    progress_msgs: List[str] = []
+
+    def _always_timeout(url: str, ddir: Path, mid: str) -> Path:
+        attempted.append(mid)
+        raise RuntimeError(
+            "yt-dlp exited 1: HTTPSConnectionPool(host='example.invalid', port=443): Read timed out. (read timeout=20.0)"
+        )
+
+    def _runner(vod, *, db_path, match_id, **_kw):
+        raise AssertionError("Analyzer must not run when every download times out")
+
+    summary = run_batch(
+        list_file,
+        out_dir,
+        download_max_retries=1,
+        max_consecutive_download_failures=3,
+        sleep_fn=lambda _s: None,
+        runner_fn=_runner,
+        downloader_fn=_always_timeout,
+        free_bytes_fn=lambda _p: 50 * (1024**3),
+        on_progress=progress_msgs.append,
+    )
+    # 3 games tried (each with 1 initial + 1 transient retry = 2 calls), 4..6 untouched and pending.
+    assert sorted(set(attempted)) == ["sol_1", "sol_2", "sol_3"]
+    assert summary.ok == 0
+    assert summary.failed == 3
+    assert summary.pending == 3
+    assert summary.stopped_network_down is True
+    assert summary.stopped_rate_limit is False
+    assert summary.stop_reason is not None and "network" in summary.stop_reason.lower() and "down" in summary.stop_reason.lower()
+    assert any("network looks down" in m.lower() for m in progress_msgs)
+    disk_summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert disk_summary["stopped_network_down"] is True
+    assert disk_summary["pending"] == 3
+
+    # CLI exits cleanly with code 4 on network-down stop.
+    monkeypatch.setattr("draftvision.cli.run_batch", lambda *a, **kw: summary)
+    rc = cli_main(["batch", "--list", str(list_file), "--out", str(out_dir)])
+    assert rc == 4
+    assert json.loads(capsys.readouterr().out)["stopped_network_down"] is True
+
+
+def test_t0291_non_consecutive_download_failures_reset_streak_and_non_timeout_errors_also_stop(
+    tmp_path: Path,
+) -> None:
+    """T-0291: a successful download resets the consecutive-failure streak, while N consecutive
+    non-timeout download errors (e.g. DNS failure) also trigger the network-down stop."""
+    list_file = tmp_path / "mixed_dl.csv"
+    list_file.write_text(
+        "match_id,source,profile\n"
+        "m1,https://example.invalid/1,auto\n"
+        "m2,https://example.invalid/2,auto\n"
+        "m3,https://example.invalid/3,auto\n"
+        "m4,https://example.invalid/4,auto\n"
+        "m5,https://example.invalid/5,auto\n"
+        "m6,https://example.invalid/6,auto\n",
+        encoding="utf-8",
+    )
+
+    def _runner(vod, *, db_path, match_id, **_kw):
+        _write_fake_match_db(Path(db_path), match_id)
+        return _ok_summary(match_id)
+
+    # 1. Two fails -> 1 ok (resets streak) -> two fails -> 1 ok: never hits 3 consecutive -> completes all 6.
+    def _intermittent(url: str, ddir: Path, mid: str) -> Path:
+        if mid in ("m1", "m2", "m4", "m5"):
+            raise RuntimeError("yt-dlp exited 1: ERROR: Video unavailable")
+        p = ddir / f"{mid}.mp4"
+        p.write_bytes(b"v")
+        return p
+
+    s_ok = run_batch(
+        list_file,
+        tmp_path / "out_intermittent",
+        download_max_retries=0,
+        max_consecutive_download_failures=3,
+        sleep_fn=lambda _s: None,
+        runner_fn=_runner,
+        downloader_fn=_intermittent,
+        free_bytes_fn=lambda _p: 50 * (1024**3),
+    )
+    assert s_ok.stopped_network_down is False
+    assert s_ok.ok == 2
+    assert s_ok.failed == 4
+    assert s_ok.pending == 0
+
+    # 2. Non-timeout DNS errors in a row also trip the consecutive-failure stop.
+    seen_dns: List[str] = []
+
+    def _always_dns(url: str, ddir: Path, mid: str) -> Path:
+        seen_dns.append(mid)
+        raise RuntimeError("yt-dlp exited 1: Failed to resolve host (NameResolutionError)")
+
+    s_dns = run_batch(
+        list_file,
+        tmp_path / "out_dns",
+        download_max_retries=0,
+        max_consecutive_download_failures=2,
+        sleep_fn=lambda _s: None,
+        runner_fn=_runner,
+        downloader_fn=_always_dns,
+        free_bytes_fn=lambda _p: 50 * (1024**3),
+    )
+    assert seen_dns == ["m1", "m2"]
+    assert s_dns.stopped_network_down is True
+    assert s_dns.failed == 2
+    assert s_dns.pending == 4
+
+
+
 
 

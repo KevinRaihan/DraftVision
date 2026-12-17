@@ -37,6 +37,7 @@ DEFAULT_RATE_LIMIT_BACKOFF_BASE_S = 30.0
 DEFAULT_RATE_LIMIT_BACKOFF_MAX_S = 600.0
 DEFAULT_DOWNLOAD_MAX_RETRIES = 3
 DEFAULT_DOWNLOAD_BACKOFF_BASE_S = 5.0
+DEFAULT_MAX_CONSECUTIVE_DOWNLOAD_FAILURES = 3
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _RATE_LIMIT_RE = re.compile(
     r"(?:http\s+error\s+429|\b429\b|too\s+many\s+requests|sign\s+in\s+to\s+confirm|not\s+a\s+bot|rate[\s-]*limit)",
@@ -105,6 +106,7 @@ class BatchRunSummary:
     failed_games: List[Dict[str, Optional[str]]]
     out_dir: str
     stopped_rate_limit: bool = False
+    stopped_network_down: bool = False
     stop_reason: Optional[str] = None
     commits: Dict[str, int] = field(default_factory=dict)
 
@@ -369,6 +371,7 @@ def _build_summary(
     skipped_existing: int,
     stopped_low_disk: bool,
     stopped_rate_limit: bool,
+    stopped_network_down: bool,
     stop_reason: Optional[str],
     free_gb: float,
     elapsed_s: float,
@@ -414,6 +417,7 @@ def _build_summary(
         skipped_existing=skipped_existing,
         stopped_low_disk=stopped_low_disk,
         stopped_rate_limit=stopped_rate_limit,
+        stopped_network_down=stopped_network_down,
         stop_reason=stop_reason,
         free_gb=round(free_gb, 2),
         elapsed_s=round(elapsed_s, 2),
@@ -451,6 +455,7 @@ def run_batch(
     rate_limit_backoff_max_s: float = DEFAULT_RATE_LIMIT_BACKOFF_MAX_S,
     download_max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES,
     download_backoff_base_s: float = DEFAULT_DOWNLOAD_BACKOFF_BASE_S,
+    max_consecutive_download_failures: int = DEFAULT_MAX_CONSECUTIVE_DOWNLOAD_FAILURES,
     sleep_fn: Optional[Callable[[float], None]] = None,
     runner_fn: Optional[Callable[..., MatchAnalysisSummary]] = None,
     downloader_fn: Optional[Callable[[str, Path, str], Path]] = None,
@@ -492,6 +497,7 @@ def run_batch(
     max_vids = max(1, int(max_videos_on_disk))
     rl_retries = max(0, int(rate_limit_max_retries))
     dl_retries = max(0, int(download_max_retries))
+    max_consec_dl_fails = max(0, int(max_consecutive_download_failures))
 
     # Reconcile manifest against actual DB files on disk: any "ok" entry without a valid DB is redone,
     # and backfill git_commit/git_dirty from existing DBs when missing from manifest (T-0273).
@@ -510,7 +516,9 @@ def run_batch(
     skipped_existing = 0
     stopped_low_disk = False
     stopped_rate_limit = False
+    stopped_network_down = False
     stop_reason: Optional[str] = None
+    consecutive_download_failures = 0
 
     def _persist_state() -> BatchRunSummary:
         free_gb_now = disk_free_fn(downloads_dir) / (1024**3)
@@ -521,6 +529,7 @@ def run_batch(
             skipped_existing=skipped_existing,
             stopped_low_disk=stopped_low_disk,
             stopped_rate_limit=stopped_rate_limit,
+            stopped_network_down=stopped_network_down,
             stop_reason=stop_reason,
             free_gb=free_gb_now,
             elapsed_s=time.perf_counter() - t0,
@@ -714,11 +723,26 @@ def run_batch(
                         db_path=None,
                         elapsed_s=round(time.perf_counter() - game_t0, 2),
                     ).as_dict()
-                    _persist_state()
+                    consecutive_download_failures += 1
                     if on_progress:
                         on_progress(f"[{idx}/{total_todo}] FAILED download {entry.match_id}: {dl_exc}")
+                    if max_consec_dl_fails > 0 and consecutive_download_failures >= max_consec_dl_fails:
+                        stopped_network_down = True
+                        stop_reason = (
+                            f"Network looks down after {consecutive_download_failures} consecutive download "
+                            f"failures (last on {entry.match_id}: {dl_exc})"
+                        )
+                        if on_progress:
+                            on_progress(
+                                f"[STOP] {stop_reason}. Leaving remaining videos pending "
+                                f"(re-run when network recovers)."
+                            )
+                        _persist_state()
+                        break
+                    _persist_state()
                     continue
 
+                consecutive_download_failures = 0
                 vod_path = str(downloaded_path)
             else:
                 vod_path = entry.source
