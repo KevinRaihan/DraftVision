@@ -800,6 +800,54 @@ def test_t0291_non_consecutive_download_failures_reset_streak_and_non_timeout_er
     assert s_dns.pending == 4
 
 
+def test_t0299_cli_passes_max_consecutive_download_failures_to_batch(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """T-0299: real CLI `draftvision batch --max-consecutive-download-failures 1` stops after 1 failure with exit 4."""
+    import shutil
+    import time
+    from types import SimpleNamespace
+
+    list_file = tmp_path / "cli_net_down.csv"
+    list_file.write_text(
+        "match_id,source,profile\n"
+        "sol_1,https://example.invalid/1,auto\n"
+        "sol_2,https://example.invalid/2,auto\n"
+        "sol_3,https://example.invalid/3,auto\n"
+        "sol_4,https://example.invalid/4,auto\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_cli_net_down"
+    attempted: List[str] = []
+
+    def _always_fail(url: str, ddir: Path, mid: str, **_kw) -> Path:
+        attempted.append(mid)
+        raise RuntimeError("yt-dlp exited 1: Failed to resolve host (NameResolutionError)")
+
+    monkeypatch.setattr("draftvision.batch.download_video_yt_dlp", _always_fail)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: SimpleNamespace(free=50 * (1024**3)))
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    rc = cli_main(
+        [
+            "batch",
+            "--list",
+            str(list_file),
+            "--out",
+            str(out_dir),
+            "--max-consecutive-download-failures",
+            "1",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 4
+    assert attempted == ["sol_1"]
+    assert payload["failed"] == 1
+    assert payload["pending"] == 3
+    assert payload["stopped_network_down"] is True
+
+
+
 
 
 
