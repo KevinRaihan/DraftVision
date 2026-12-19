@@ -78,6 +78,11 @@ from draftvision.ocr.postgame import (
     reconcile_postgame_with_hud,
     save_postgame_to_db,
 )
+from draftvision.ocr.postgame_damage import (
+    DamagePageResult,
+    read_damage_page,
+    read_levels_from_frames,
+)
 from draftvision.ocr.postgame_items import (
     ScoreboardItemsResult,
     build_default_item_matcher,
@@ -2022,6 +2027,127 @@ def analyze_match(
                 postgame_slots=pg_slots,
                 hud_slot_map=slot_map,
             )
+
+            # T-0302: Read damage page using reconciled player identities (after reconcile_played_heroes/igns).
+            if (
+                postgame_scan is not None
+                and postgame_result is not None
+                and pg_slots
+                and profile is not None
+                and profile.postgame_damage
+            ):
+                dmg_frames = postgame_scan.best_frames.get("damage") or []
+                sb_ref_frames = (
+                    postgame_scan.best_frames.get("scoreboard")
+                    or postgame_scan.best_frames.get("scoreboard_p2")
+                    or []
+                )
+                reconciled_players = {
+                    (str(pr[0]), int(pr[1])): (pr[2], pr[3])
+                    for pr in conn.execute(
+                        "SELECT side, slot, hero, ign FROM vod_players WHERE match_id = ?",
+                        (match_id,),
+                    ).fetchall()
+                }
+                sb_identities: Dict[Tuple[str, int], Tuple[Optional[str], Optional[str]]] = {}
+                for (r_side, r_slot), (target_slot, _) in pg_slots.items():
+                    if target_slot is not None and (r_side, target_slot) in reconciled_players:
+                        sb_identities[(r_side, r_slot)] = reconciled_players[(r_side, target_slot)]
+                for r in postgame_result.rows:
+                    sb_identities.setdefault((r.side, r.slot), (r.hero, r.ign))
+
+                valid_huds = [f for f in raw_hud_frames if f.is_valid]
+                hud_final_counts: Optional[Dict[str, Optional[int]]] = None
+                if valid_huds:
+                    lh = valid_huds[-1]
+                    hud_final_counts = {
+                        "blue_turrets": lh.blue_turrets,
+                        "red_turrets": lh.red_turrets,
+                        "blue_turtles": lh.blue_turtles,
+                        "red_turtles": lh.red_turtles,
+                        "blue_lords": lh.blue_lords,
+                        "red_lords": lh.red_lords,
+                    }
+
+                postgame_damage_res: Optional[DamagePageResult] = None
+                if dmg_frames:
+                    postgame_damage_res = read_damage_page(
+                        dmg_frames,
+                        profile,
+                        rapid.read_line,
+                        scoreboard_frames=sb_ref_frames or None,
+                        scoreboard_identities=sb_identities,
+                        hud_final_counts=hud_final_counts,
+                    )
+                    if postgame_damage_res.has_player_damage():
+                        postgame_scan.pg_damage_state = "read"
+                        conn.execute(
+                            "UPDATE vod_matches SET pg_damage_state = 'read' WHERE match_id = ?",
+                            (match_id,),
+                        )
+                    for qa_msg in postgame_damage_res.qa_warnings:
+                        logger.info("QA [%s]: %s", match_id, qa_msg)
+                    for (dmg_side, sb_row), d_row in postgame_damage_res.players_by_sb_row.items():
+                        mapped = pg_slots.get((dmg_side, sb_row))
+                        target_slot = mapped[0] if mapped is not None else None
+                        if target_slot is not None:
+                            conn.execute(
+                                """
+                                UPDATE vod_player_postgame
+                                SET hero_damage = ?, damage_taken = ?, level = ?
+                                WHERE match_id = ? AND side = ? AND slot = ?
+                                """,
+                                (
+                                    d_row.hero_damage,
+                                    d_row.damage_taken,
+                                    d_row.level,
+                                    match_id,
+                                    dmg_side,
+                                    target_slot,
+                                ),
+                            )
+                    ts_map = postgame_damage_res.team_stats
+                    if ts_map:
+                        conn.execute(
+                            """
+                            UPDATE vod_matches
+                            SET pg_blue_towers = ?, pg_red_towers = ?,
+                                pg_blue_turtles = ?, pg_red_turtles = ?,
+                                pg_blue_lords = ?, pg_red_lords = ?,
+                                pg_blue_orange_buffs = ?, pg_red_orange_buffs = ?,
+                                pg_blue_purple_buffs = ?, pg_red_purple_buffs = ?
+                            WHERE match_id = ?
+                            """,
+                            (
+                                ts_map.get("pg_blue_towers"),
+                                ts_map.get("pg_red_towers"),
+                                ts_map.get("pg_blue_turtles"),
+                                ts_map.get("pg_red_turtles"),
+                                ts_map.get("pg_blue_lords"),
+                                ts_map.get("pg_red_lords"),
+                                ts_map.get("pg_blue_orange_buffs"),
+                                ts_map.get("pg_red_orange_buffs"),
+                                ts_map.get("pg_blue_purple_buffs"),
+                                ts_map.get("pg_red_purple_buffs"),
+                                match_id,
+                            ),
+                        )
+                elif sb_ref_frames:
+                    sb_only_levels = read_levels_from_frames(sb_ref_frames, profile, rapid.read_line)
+                    for (lv_side, sb_row), lv_val in sb_only_levels.items():
+                        if lv_val is None:
+                            continue
+                        mapped = pg_slots.get((lv_side, sb_row))
+                        target_slot = mapped[0] if mapped is not None else None
+                        if target_slot is not None:
+                            conn.execute(
+                                """
+                                UPDATE vod_player_postgame
+                                SET level = ?
+                                WHERE match_id = ? AND side = ? AND slot = ?
+                                """,
+                                (lv_val, match_id, lv_side, target_slot),
+                            )
 
             # T-0248: Confirm team tags across screens (draft, top_bar, lineup, postgame) or a
             # per-competition team list built read-only from DraftPicks DB; unconfirmed tags store NULL.

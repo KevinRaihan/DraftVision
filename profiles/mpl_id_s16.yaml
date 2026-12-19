@@ -97,3 +97,46 @@ postgame_items:
   red_cols_x: [0.60521, 0.63854, 0.67240]
   row_ys: [0.20000, 0.34537, 0.49167, 0.63704, 0.78241]
   subrow_dy: 0.05833
+
+# Damage page reader geometry & thresholds (T-0302; inherited by mpl_id_s16_gf.yaml).
+# Verified across 7 MPL dev games (RS white/teal + PO/GF blue):
+# - Portrait NCC between scoreboard & damage page: min same-row=0.996 vs max other-row=0.515 (margin=0.481).
+# - Per-side bar ratio error across 140 bars (b >= 0.28): max=3.06% vs 15% tolerance.
+# - Center column order on MPL is Gold (ignored), Tower, Lord, Turtle, Orange, Purple.
+postgame_damage:
+  style: mpl_mirrored
+  bar_style: light_track
+  bar_scale_scope: per_side
+  bar_ratio_tol: 0.15
+  min_bar_check_frac: 0.28
+  min_portrait_ncc: 0.78
+  min_portrait_margin: 0.15
+  dealt_row_ys: [0.22685, 0.37222, 0.51852, 0.66389, 0.80926]
+  taken_row_ys: [0.27963, 0.42500, 0.57130, 0.71667, 0.86204]
+  dmg_box_h: 0.02778
+  blue_dmg_x: [0.20729, 0.26563]
+  red_dmg_x: [0.73438, 0.79375]
+  blue_bar_x: [0.20677, 0.37240]
+  red_bar_x: [0.62813, 0.79323]
+  level_row_ys: [0.19815, 0.34352, 0.48981, 0.63519, 0.78056]
+  level_box_h: 0.02963
+  blue_level_x: [0.01771, 0.03646]
+  red_level_x: [0.96354, 0.98229]
+  portrait_row_ys: [0.205, 0.351, 0.497, 0.642, 0.788]
+  portrait_h: 0.068
+  blue_portrait_x: [0.028, 0.110]
+  red_portrait_x: [0.890, 0.972]
+  ign_row_ys: [0.290, 0.436, 0.582, 0.728, 0.874]
+  ign_box_h: 0.024
+  blue_ign_x: [0.042, 0.120]
+  red_ign_x: [0.880, 0.958]
+  center_condensed: true
+  center_stat_h: 0.06111
+  center_blue_x: [0.41146, 0.44479]
+  center_red_x: [0.55521, 0.58854]
+  center_stats_y:
+    towers: 0.39259
+    lords: 0.48519
+    turtles: 0.57778
+    orange_buffs: 0.67037
+    purple_buffs: 0.76296

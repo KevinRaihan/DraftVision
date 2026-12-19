@@ -109,3 +109,46 @@ postgame_items:
   red_cols_x: [0.57969, 0.61458, 0.64948]
   row_ys: [0.19074, 0.35741, 0.52407, 0.69074, 0.85741]
   subrow_dy: 0.06296
+
+# Damage page reader geometry & thresholds (T-0302).
+# Verified across 3 M6 dev games (m6_dev, m6_ko_rrq_vms_g2, m6_ko_srg_fnop_g1):
+# - Portrait NCC between scoreboard & damage page: min same-row=0.996 vs max other-row=0.550 (margin=0.447).
+# - All-10 bar ratio error across 60 bars (b >= 0.22): max=4.69% vs 15% tolerance.
+# - Center column order on M6 is Gold (ignored), Tower, Turtle, Lord, Orange, Purple.
+postgame_damage:
+  style: m6_mirrored
+  bar_style: dark_bg
+  bar_scale_scope: all_players
+  bar_ratio_tol: 0.15
+  min_bar_check_frac: 0.22
+  min_portrait_ncc: 0.78
+  min_portrait_margin: 0.15
+  dealt_row_ys: [0.22870, 0.39537, 0.56204, 0.72870, 0.89537]
+  taken_row_ys: [0.27500, 0.44167, 0.60833, 0.77500, 0.94167]
+  dmg_box_h: 0.03704
+  blue_dmg_x: [0.14479, 0.20417]
+  red_dmg_x: [0.79583, 0.85521]
+  blue_bar_x: [0.14375, 0.38802]
+  red_bar_x: [0.61198, 0.85625]
+  level_row_ys: [0.27222, 0.43889, 0.60556, 0.77222, 0.93889]
+  level_box_h: 0.03519
+  blue_level_x: [0.04583, 0.07708]
+  red_level_x: [0.92292, 0.95417]
+  portrait_row_ys: [0.186, 0.353, 0.520, 0.687, 0.854]
+  portrait_h: 0.086
+  blue_portrait_x: [0.026, 0.074]
+  red_portrait_x: [0.926, 0.974]
+  ign_row_ys: [0.188, 0.355, 0.522, 0.689, 0.856]
+  ign_box_h: 0.038
+  blue_ign_x: [0.165, 0.275]
+  red_ign_x: [0.725, 0.835]
+  center_condensed: false
+  center_stat_h: 0.05000
+  center_blue_x: [0.46094, 0.49219]
+  center_red_x: [0.50781, 0.53906]
+  center_stats_y:
+    towers: 0.43333
+    turtles: 0.52963
+    lords: 0.62593
+    orange_buffs: 0.72222
+    purple_buffs: 0.81667
