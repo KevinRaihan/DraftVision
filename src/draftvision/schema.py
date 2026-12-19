@@ -11,8 +11,8 @@ from typing import Callable, Iterable, Optional, Sequence, Set, Tuple
 
 from draftvision.catalog.spells import CANONICAL_SPELL_NAMES
 
-SCHEMA_VERSION = "0.9.0"
-SCHEMA_USER_VERSION = 9
+SCHEMA_VERSION = "0.10.0"
+SCHEMA_USER_VERSION = 10
 
 
 class SchemaVersionError(RuntimeError):
@@ -127,6 +127,34 @@ CREATE TABLE IF NOT EXISTS vod_item_purchases (
 );
 """
 
+POSTGAME_SCREEN_STATES: Tuple[str, ...] = ("read", "shown_unread", "not_shown")
+
+_VOD_PLAYER_POSTGAME_DDL = """
+CREATE TABLE IF NOT EXISTS vod_player_postgame (
+    match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
+    side TEXT NOT NULL CHECK (side IN ('blue', 'red')),
+    slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 4),
+    hero TEXT,
+    kills INTEGER CHECK (kills >= 0 OR kills IS NULL),
+    deaths INTEGER CHECK (deaths >= 0 OR deaths IS NULL),
+    assists INTEGER CHECK (assists >= 0 OR assists IS NULL),
+    gold INTEGER CHECK (gold >= 0 OR gold IS NULL),
+    gpm REAL CHECK (gpm >= 0 OR gpm IS NULL),
+    hero_damage INTEGER CHECK (hero_damage >= 0 OR hero_damage IS NULL),
+    damage_taken INTEGER CHECK (damage_taken >= 0 OR damage_taken IS NULL),
+    turret_damage INTEGER CHECK (turret_damage >= 0 OR turret_damage IS NULL),
+    teamfight_participation INTEGER CHECK (teamfight_participation BETWEEN 0 AND 100 OR teamfight_participation IS NULL),
+    mvp_score REAL CHECK (mvp_score >= 0 OR mvp_score IS NULL),
+    is_mvp INTEGER CHECK (is_mvp IN (0, 1) OR is_mvp IS NULL),
+    final_items_json TEXT,
+    reconciled_with_hud INTEGER CHECK (reconciled_with_hud IN (0, 1) OR reconciled_with_hud IS NULL),
+    confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
+    field_confidences_json TEXT,
+    level INTEGER CHECK (level BETWEEN 1 AND 15 OR level IS NULL),
+    PRIMARY KEY (match_id, side, slot)
+);
+"""
+
 DDL = f"""
 CREATE TABLE IF NOT EXISTS vod_matches (
     match_id TEXT PRIMARY KEY,
@@ -154,6 +182,19 @@ CREATE TABLE IF NOT EXISTS vod_matches (
     side_inferred_from_vod INTEGER CHECK (side_inferred_from_vod IN (0, 1) OR side_inferred_from_vod IS NULL),
     git_commit TEXT,
     git_dirty INTEGER CHECK (git_dirty IN (0, 1) OR git_dirty IS NULL),
+    pg_scoreboard_state TEXT CHECK (pg_scoreboard_state IN ({_sql_in(POSTGAME_SCREEN_STATES)}) OR pg_scoreboard_state IS NULL),
+    pg_damage_state TEXT CHECK (pg_damage_state IN ({_sql_in(POSTGAME_SCREEN_STATES)}) OR pg_damage_state IS NULL),
+    pg_mvp_state TEXT CHECK (pg_mvp_state IN ({_sql_in(POSTGAME_SCREEN_STATES)}) OR pg_mvp_state IS NULL),
+    pg_blue_towers INTEGER CHECK (pg_blue_towers >= 0 OR pg_blue_towers IS NULL),
+    pg_red_towers INTEGER CHECK (pg_red_towers >= 0 OR pg_red_towers IS NULL),
+    pg_blue_turtles INTEGER CHECK (pg_blue_turtles >= 0 OR pg_blue_turtles IS NULL),
+    pg_red_turtles INTEGER CHECK (pg_red_turtles >= 0 OR pg_red_turtles IS NULL),
+    pg_blue_lords INTEGER CHECK (pg_blue_lords >= 0 OR pg_blue_lords IS NULL),
+    pg_red_lords INTEGER CHECK (pg_red_lords >= 0 OR pg_red_lords IS NULL),
+    pg_blue_orange_buffs INTEGER CHECK (pg_blue_orange_buffs >= 0 OR pg_blue_orange_buffs IS NULL),
+    pg_red_orange_buffs INTEGER CHECK (pg_red_orange_buffs >= 0 OR pg_red_orange_buffs IS NULL),
+    pg_blue_purple_buffs INTEGER CHECK (pg_blue_purple_buffs >= 0 OR pg_blue_purple_buffs IS NULL),
+    pg_red_purple_buffs INTEGER CHECK (pg_red_purple_buffs >= 0 OR pg_red_purple_buffs IS NULL),
     schema_version TEXT NOT NULL DEFAULT '{SCHEMA_VERSION}',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
@@ -266,28 +307,7 @@ CREATE TABLE IF NOT EXISTS vod_spell_events (
     CHECK (t_cast_max_s IS NULL OR game_clock_s IS NULL OR t_cast_max_s <= game_clock_s + 1.0)
 );
 
-CREATE TABLE IF NOT EXISTS vod_player_postgame (
-    match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
-    side TEXT NOT NULL CHECK (side IN ('blue', 'red')),
-    slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 4),
-    hero TEXT,
-    kills INTEGER CHECK (kills >= 0 OR kills IS NULL),
-    deaths INTEGER CHECK (deaths >= 0 OR deaths IS NULL),
-    assists INTEGER CHECK (assists >= 0 OR assists IS NULL),
-    gold INTEGER CHECK (gold >= 0 OR gold IS NULL),
-    gpm REAL CHECK (gpm >= 0 OR gpm IS NULL),
-    hero_damage INTEGER CHECK (hero_damage >= 0 OR hero_damage IS NULL),
-    damage_taken INTEGER CHECK (damage_taken >= 0 OR damage_taken IS NULL),
-    turret_damage INTEGER CHECK (turret_damage >= 0 OR turret_damage IS NULL),
-    teamfight_participation REAL CHECK (teamfight_participation BETWEEN 0.0 AND 1.0 OR teamfight_participation IS NULL),
-    mvp_score REAL CHECK (mvp_score >= 0 OR mvp_score IS NULL),
-    is_mvp INTEGER CHECK (is_mvp IN (0, 1) OR is_mvp IS NULL),
-    final_items_json TEXT,
-    reconciled_with_hud INTEGER CHECK (reconciled_with_hud IN (0, 1) OR reconciled_with_hud IS NULL),
-    confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
-    field_confidences_json TEXT,
-    PRIMARY KEY (match_id, side, slot)
-);
+{_VOD_PLAYER_POSTGAME_DDL}
 
 CREATE TABLE IF NOT EXISTS vod_minimap_tracks (
     match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
@@ -516,14 +536,95 @@ def get_code_provenance(repo_root: Optional[Path] = None) -> Tuple[Optional[str]
         return (None, None)
 
 
+def _migrate_v9_to_v10(conn: sqlite3.Connection) -> None:
+    """Atomically upgrade `vod_player_postgame` to v10: add `level` (1..15) and integer percent `teamfight_participation` (0..100) (T-0300)."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vod_player_postgame'"
+    ).fetchone()
+    if row is None:
+        return
+    table_sql = str(row[0] or "")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(vod_player_postgame)")}
+    needs_rebuild = ("level" not in cols) or ("BETWEEN 0.0 AND 1.0" in table_sql)
+    if not needs_rebuild:
+        return
+    prev_iso = conn.isolation_level
+    conn.isolation_level = None
+    try:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("ALTER TABLE vod_player_postgame RENAME TO _vod_player_postgame_v9_old")
+        conn.execute(_VOD_PLAYER_POSTGAME_DDL)
+        old_cols = [
+            c
+            for c in (
+                "match_id",
+                "side",
+                "slot",
+                "hero",
+                "level",
+                "kills",
+                "deaths",
+                "assists",
+                "gold",
+                "gpm",
+                "hero_damage",
+                "damage_taken",
+                "turret_damage",
+                "teamfight_participation",
+                "mvp_score",
+                "is_mvp",
+                "final_items_json",
+                "reconciled_with_hud",
+                "confidence",
+                "field_confidences_json",
+            )
+            if c in cols
+        ]
+        col_list = ", ".join(old_cols)
+        conn.execute(
+            f"INSERT INTO vod_player_postgame ({col_list}) SELECT {col_list} FROM _vod_player_postgame_v9_old"
+        )
+        conn.execute("DROP TABLE _vod_player_postgame_v9_old")
+        conn.execute(
+            "UPDATE vod_matches SET schema_version = ? WHERE schema_version IN ('0.8.0', '0.9.0')",
+            (SCHEMA_VERSION,),
+        )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.isolation_level = prev_iso
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
 def _ensure_vod_matches_columns(conn: sqlite3.Connection) -> None:
-    """Idempotently add newer nullable columns to `vod_matches` on existing v9 DBs (T-0275, T-0273)."""
+    """Idempotently add newer nullable columns to `vod_matches` on existing DBs (T-0275, T-0273, T-0300)."""
     cols = {row[1] for row in conn.execute("PRAGMA table_info(vod_matches)")}
+    pg_states_sql = _sql_in(POSTGAME_SCREEN_STATES)
     for col_name, col_ddl in (
         ("blue_team_name", "TEXT"),
         ("red_team_name", "TEXT"),
         ("git_commit", "TEXT"),
         ("git_dirty", "INTEGER CHECK (git_dirty IN (0, 1) OR git_dirty IS NULL)"),
+        ("pg_scoreboard_state", f"TEXT CHECK (pg_scoreboard_state IN ({pg_states_sql}) OR pg_scoreboard_state IS NULL)"),
+        ("pg_damage_state", f"TEXT CHECK (pg_damage_state IN ({pg_states_sql}) OR pg_damage_state IS NULL)"),
+        ("pg_mvp_state", f"TEXT CHECK (pg_mvp_state IN ({pg_states_sql}) OR pg_mvp_state IS NULL)"),
+        ("pg_blue_towers", "INTEGER CHECK (pg_blue_towers >= 0 OR pg_blue_towers IS NULL)"),
+        ("pg_red_towers", "INTEGER CHECK (pg_red_towers >= 0 OR pg_red_towers IS NULL)"),
+        ("pg_blue_turtles", "INTEGER CHECK (pg_blue_turtles >= 0 OR pg_blue_turtles IS NULL)"),
+        ("pg_red_turtles", "INTEGER CHECK (pg_red_turtles >= 0 OR pg_red_turtles IS NULL)"),
+        ("pg_blue_lords", "INTEGER CHECK (pg_blue_lords >= 0 OR pg_blue_lords IS NULL)"),
+        ("pg_red_lords", "INTEGER CHECK (pg_red_lords >= 0 OR pg_red_lords IS NULL)"),
+        ("pg_blue_orange_buffs", "INTEGER CHECK (pg_blue_orange_buffs >= 0 OR pg_blue_orange_buffs IS NULL)"),
+        ("pg_red_orange_buffs", "INTEGER CHECK (pg_red_orange_buffs >= 0 OR pg_red_orange_buffs IS NULL)"),
+        ("pg_blue_purple_buffs", "INTEGER CHECK (pg_blue_purple_buffs >= 0 OR pg_blue_purple_buffs IS NULL)"),
+        ("pg_red_purple_buffs", "INTEGER CHECK (pg_red_purple_buffs >= 0 OR pg_red_purple_buffs IS NULL)"),
     ):
         if col_name not in cols:
             conn.execute(f"ALTER TABLE vod_matches ADD COLUMN {col_name} {col_ddl}")
@@ -552,14 +653,14 @@ def open_db(path: Path | str) -> sqlite3.Connection:
     )
 
     if existing_tables and "vod_matches" in existing_tables and (
-        user_ver == 7 or (user_ver in (8, SCHEMA_USER_VERSION) and has_leftover_old)
+        user_ver == 7 or (user_ver in (8, 9, SCHEMA_USER_VERSION) and has_leftover_old)
     ):
         try:
             _migrate_v7_to_v8(conn, existing_tables, path)
         except Exception:
             conn.close()
             raise
-    elif existing_tables and user_ver not in (8, SCHEMA_USER_VERSION):
+    elif existing_tables and user_ver not in (8, 9, SCHEMA_USER_VERSION):
         conn.close()
         raise SchemaVersionError(
             f"Incompatible DraftVision database schema (user_version={user_ver}, "
@@ -569,6 +670,8 @@ def open_db(path: Path | str) -> sqlite3.Connection:
 
     if existing_tables and "vod_players" in existing_tables:
         _migrate_v8_to_v9(conn)
+    if existing_tables and "vod_player_postgame" in existing_tables:
+        _migrate_v9_to_v10(conn)
 
     conn.executescript(DDL)
     _ensure_vod_matches_columns(conn)

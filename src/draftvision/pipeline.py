@@ -78,6 +78,11 @@ from draftvision.ocr.postgame import (
     reconcile_postgame_with_hud,
     save_postgame_to_db,
 )
+from draftvision.ocr.postgame_screens import (
+    PostgameWindowScan,
+    classify_postgame_frame,
+    scan_postgame_window,
+)
 from draftvision.ocr.smoother import smooth_hud_series
 from draftvision.profiles import (
     LayoutProfile,
@@ -126,6 +131,9 @@ class MatchAnalysisSummary:
     heroes_unseen: Optional[List[str]] = None
     git_commit: Optional[str] = None
     git_dirty: Optional[int] = None
+    pg_scoreboard_state: Optional[str] = None
+    pg_damage_state: Optional[str] = None
+    pg_mvp_state: Optional[str] = None
     error: Optional[str] = None
 
     def as_dict(self) -> Dict:
@@ -842,6 +850,8 @@ def analyze_match(
     top_bar_red_tags: List[Tuple[str, float]] = []
     top_bar_tag_samples = 0
     last_top_bar_tag_try_s = -999.0
+    game_ended_at_vod_s: Optional[float] = None
+    first_postgame_vod_s: Optional[float] = None
 
     def _collect_draft_pools() -> Tuple[List[str], List[str]]:
         b_pool: List[str] = []
@@ -1118,6 +1128,7 @@ def analyze_match(
         nonlocal last_slot_map_try_s, slot_map_attempts, last_hud_portrait_try_s, hud_portrait_attempts
         nonlocal draft_players, lineup_result, slot_map
         nonlocal top_bar_tag_samples, last_top_bar_tag_try_s
+        nonlocal game_ended_at_vod_s, first_postgame_vod_s
 
         assert profile is not None and hud_reader is not None
         obs = observe_frame(
@@ -1133,6 +1144,54 @@ def analyze_match(
             if spell_tracker is not None:
                 spell_tracker.reset_game(game_index=dec.game_index)
             last_game_index = dec.game_index
+
+        # T-0300 Replay Guard: once the game reaches its end boundary (POST_GAME or an end-of-game
+        # screen after live play), no frame at or after that boundary may add rows to vod_hud_frames,
+        # vod_events, vod_spell_events, vod_item_purchases, or vod_minimap_tracks.
+        if valid_gameplay_frames > 0:
+            if dec.scene == "POST_GAME":
+                if first_postgame_vod_s is None:
+                    first_postgame_vod_s = v_time_s
+                if game_ended_at_vod_s is None:
+                    game_ended_at_vod_s = v_time_s
+            elif game_ended_at_vod_s is None and not dec.is_valid and profile.postgame_screens:
+                pg_probe = classify_postgame_frame(img_bgr, profile, rapid.read_line, vod_time_s=v_time_s)
+                if pg_probe.screen_type != "other":
+                    game_ended_at_vod_s = v_time_s
+
+        if game_ended_at_vod_s is not None and v_time_s >= game_ended_at_vod_s:
+            if tail_draft_frames:
+                _flush_pending_draft_frames()
+            if (
+                dec.scene == "POST_GAME"
+                and enable_postgame
+                and best_postgame_filled < 40
+                and (v_time_s - last_postgame_try_s) >= 3.0
+            ):
+                if "postgame" in profile.groups and "stats_table" in profile.groups["postgame"]:
+                    last_postgame_try_s = v_time_s
+                    b_pool_pg, r_pool_pg = _collect_draft_pools()
+                    cand_pg = _run_vision_checked(
+                        "postgame",
+                        img_bgr,
+                        v_time_s,
+                        lambda ve: parse_postgame_frame(
+                            img_bgr,
+                            profile,
+                            vision_engine=ve,
+                            rapid_engine=rapid,
+                            resolver=resolver,
+                            portrait_matcher=portrait_matcher,
+                            blue_draft_pool=b_pool_pg or None,
+                            red_draft_pool=r_pool_pg or None,
+                        ),
+                    )
+                    if cand_pg is not None:
+                        cand_filled = count_postgame_core_values(cand_pg)
+                        if cand_filled >= 4 and cand_filled > best_postgame_filled:
+                            postgame_result = cand_pg
+                            best_postgame_filled = cand_filled
+            return obs, dec, False
 
         hud_reading = hud_reader.read_frame(img_bgr, dec)
         raw_hud_frames.append(hud_reading)
@@ -1521,6 +1580,8 @@ def analyze_match(
                     top_bar_red_tags.clear()
                     top_bar_tag_samples = 0
                     last_top_bar_tag_try_s = -999.0
+                    game_ended_at_vod_s = None
+                    first_postgame_vod_s = None
                     _init_trackers(profile)
                     _replay_pre_profile_buffer(saved_pre_profile_buffer)
                     for c_idx, c_vod_s, c_img in replay_frames:
@@ -1548,6 +1609,8 @@ def analyze_match(
                 for f in raw_hud_frames
                 if f.scene == "POST_GAME" and f.vod_time_s > last_live_f.vod_time_s
             ]
+            if first_postgame_vod_s is not None and first_postgame_vod_s > last_live_f.vod_time_s:
+                later_pg_s.append(first_postgame_vod_s)
             max_span_s = min(20.0, max(12.0, (1.5 / max(fps, 0.05))))
             probe_end_s = min(min(later_pg_s), last_live_f.vod_time_s + max_span_s) if later_pg_s else (last_live_f.vod_time_s + max_span_s)
             if duration_s is not None:
@@ -1619,6 +1682,34 @@ def analyze_match(
                     raw_hud_frames.extend(new_tail)
                     raw_hud_frames.sort(key=lambda f: f.vod_time_s)
                     valid_gameplay_frames += len(new_tail)
+
+    # T-0300: Sample the end-of-game window at >= 1 fps for cheap layout classification only
+    # (never touches vod_hud_frames, vod_events, vod_spell_events, vod_item_purchases, or vod_minimap_tracks).
+    postgame_scan: Optional[PostgameWindowScan] = None
+    if (
+        enable_postgame
+        and vision_incomplete_error is None
+        and profile is not None
+        and profile.postgame_screens
+        and (valid_gameplay_frames > 0 or postgame_result is not None)
+        and Path(vod).is_file()
+        and Path(vod).stat().st_size > 0
+    ):
+        live_ts = [f.vod_time_s for f in raw_hud_frames if f.is_valid]
+        pg_win_start = max(live_ts) if live_ts else float(start_s)
+        pg_win_end = (start_s + duration_s) if duration_s is not None else None
+        postgame_scan = scan_postgame_window(
+            vod,
+            profile,
+            window_start_s=pg_win_start,
+            text_reader=rapid.read_line,
+            scan_fps=1.0,
+            max_end_s=pg_win_end,
+            sampled_to_eof=(duration_s is None),
+            scoreboard_read=(postgame_result is not None),
+            damage_read=False,
+            mvp_read=False,
+        )
 
     vision_empty_reads = vision_proxy.empty_reads if vision_proxy is not None else 0
     if vision_proxy is not None:
@@ -1789,8 +1880,21 @@ def analyze_match(
         try:
             ensure_match_row(conn, match_id, source_url=vod, profile_name=profile.name)
             conn.execute(
-                "UPDATE vod_matches SET profile_name = ?, git_commit = ?, git_dirty = ? WHERE match_id = ?",
-                (profile.name, git_commit, git_dirty, match_id),
+                """
+                UPDATE vod_matches
+                SET profile_name = ?, git_commit = ?, git_dirty = ?,
+                    pg_scoreboard_state = ?, pg_damage_state = ?, pg_mvp_state = ?
+                WHERE match_id = ?
+                """,
+                (
+                    profile.name,
+                    git_commit,
+                    git_dirty,
+                    postgame_scan.pg_scoreboard_state if postgame_scan is not None else None,
+                    postgame_scan.pg_damage_state if postgame_scan is not None else None,
+                    postgame_scan.pg_mvp_state if postgame_scan is not None else None,
+                    match_id,
+                ),
             )
             conn.commit()
             agg_draft = None
@@ -2037,5 +2141,8 @@ def analyze_match(
         heroes_unseen=heroes_unseen,
         git_commit=git_commit,
         git_dirty=git_dirty,
+        pg_scoreboard_state=postgame_scan.pg_scoreboard_state if postgame_scan is not None else None,
+        pg_damage_state=postgame_scan.pg_damage_state if postgame_scan is not None else None,
+        pg_mvp_state=postgame_scan.pg_mvp_state if postgame_scan is not None else None,
         error=None,
     )

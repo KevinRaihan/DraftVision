@@ -53,3 +53,25 @@ rois:
 
   postgame:
     stats_table: [0.0781, 0.1667, 0.8438, 0.6852]
+
+# End-of-game screen classification anchors (T-0300; inherited by mpl_id_s16_gf.yaml).
+# Thresholds verified across MPL S16 dev set (RS white/teal + GF blue):
+# p2 outer-col gradient ratios top/mid <= 0.45, bot/mid <= 0.27 vs p1 top/mid >= 0.83, bot/mid >= 0.74
+# (margins >= 0.17 / 0.23 on each side).
+postgame_screens:
+  style: mpl_mirrored
+  p2_col0_top_max: 0.62
+  p2_col0_bot_max: 0.50
+  anchors:
+    stats_header: [0.440, 0.140, 0.120, 0.048]
+    row_metric_boxes:
+      - [0.200, 0.252, 0.090, 0.030]  # high-contrast "GOLD" (scoreboard) or "DMG. TAKEN" (damage)
+      - [0.200, 0.398, 0.090, 0.030]
+      - [0.200, 0.195, 0.090, 0.032]  # fallback "KDA" or "DMG. DEALT"
+      - [0.200, 0.340, 0.090, 0.032]
+    mvp_full_banner: [0.060, 0.000, 0.240, 0.070]
+    mvp_strip_banner: [0.220, 0.825, 0.200, 0.065]
+    blue_item_grid_x: [0.295, 0.400]
+    red_item_grid_x: [0.600, 0.705]
+    row_ys: [0.195, 0.342, 0.489, 0.636, 0.783]
+    row_h: 0.118

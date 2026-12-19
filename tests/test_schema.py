@@ -235,7 +235,7 @@ def test_t0146_migrates_v7_db_from_03729fe_to_v8_preserving_rows(tmp_path):
     raw.close()
 
     conn = open_db(v7_db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_USER_VERSION == 9
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_USER_VERSION == 10
     assert conn.execute("SELECT schema_version FROM vod_matches WHERE match_id='m1'").fetchone()[0] == SCHEMA_VERSION
     assert conn.execute("SELECT dedup_key FROM vod_item_purchases WHERE match_id='m1'").fetchall()[0][0] == "keep:item"
     assert conn.execute("SELECT dedup_key FROM vod_events WHERE match_id='m1'").fetchall()[0][0] == "keep:kill"
@@ -278,7 +278,7 @@ def test_t0146_migrates_v7_db_from_03729fe_to_v8_preserving_rows(tmp_path):
             check=True,
         )
         migrated = open_db(db_03729fe)
-        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_USER_VERSION
         migrated.execute(
             "INSERT INTO vod_item_purchases (match_id, side, hud_slot, equip_id, item_name, action, source, vod_time_s, confidence, dedup_key) "
             "VALUES ('m0', 'blue', 0, 1, 'X', 'unknown', 'toast', 1.0, 0.9, 'k0')"
@@ -325,7 +325,7 @@ def test_t0150_migration_is_atomic_under_hard_kill_and_handles_leftover_old_tabl
         raw.close()
 
     # 1. Hard-kill via os._exit(9) at DDL/copy/drop/version steps -> SQLite rolls back every step atomically.
-    for trigger in ("INSERT INTO vod_events", "DROP TABLE _vod_events", "DROP TABLE _vod_item", "PRAGMA user_version = 9"):
+    for trigger in ("INSERT INTO vod_events", "DROP TABLE _vod_events", "DROP TABLE _vod_item", f"PRAGMA user_version = {SCHEMA_USER_VERSION}"):
         db_path = tmp_path / f"kill_{trigger.replace(' ', '_')}.db"
         _make_v7(db_path)
         killer = (
@@ -352,7 +352,7 @@ def test_t0150_migration_is_atomic_under_hard_kill_and_handles_leftover_old_tabl
 
         # Next open completes upgrade cleanly to v8 with every row preserved!
         upgraded = open_db(db_path)
-        assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert upgraded.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_USER_VERSION
         assert upgraded.execute("SELECT COUNT(*) FROM vod_events").fetchone()[0] == 25
         assert upgraded.execute("SELECT COUNT(*) FROM vod_item_purchases").fetchone()[0] == 10
         upgraded.close()
@@ -368,7 +368,7 @@ def test_t0150_migration_is_atomic_under_hard_kill_and_handles_leftover_old_tabl
     raw.close()
 
     recovered = open_db(damaged)
-    assert recovered.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert recovered.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_USER_VERSION
     assert recovered.execute("SELECT COUNT(*) FROM vod_events").fetchone()[0] == 25
     assert recovered.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='_vod_events_v7_old'").fetchall() == []
     recovered.execute(
@@ -390,3 +390,90 @@ def test_t0150_migration_is_atomic_under_hard_kill_and_handles_leftover_old_tabl
 
     with pytest.raises(SchemaVersionError, match="Interrupted migration"):
         open_db(conflict)
+
+
+def test_t0300_v9_to_v10_schema_migration_and_postgame_constraints(tmp_path):
+    """T-0300 (rule 25): v9 DB upgrades cleanly to v10 with all 13 vod_matches columns, level 1..15, and TP% 0..100."""
+    db_path = tmp_path / "v9_upgrade.db"
+    conn = open_db(db_path)
+    conn.execute("INSERT INTO vod_matches (match_id, schema_version) VALUES ('sol_g1', '0.9.0')")
+    conn.execute(
+        "INSERT INTO vod_player_postgame (match_id, side, slot, hero, kills, deaths, assists, gold) "
+        "VALUES ('sol_g1', 'blue', 0, 'Starblade', 4, 1, 7, 10200)"
+    )
+    conn.commit()
+    # Downgrade vod_player_postgame to v9 shape (no level, old 0..1 TP% check) & user_version=9.
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("DROP TABLE vod_player_postgame")
+    conn.execute(
+        """
+        CREATE TABLE vod_player_postgame (
+            match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
+            side TEXT NOT NULL CHECK (side IN ('blue', 'red')),
+            slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 4),
+            hero TEXT,
+            kills INTEGER CHECK (kills >= 0 OR kills IS NULL),
+            deaths INTEGER CHECK (deaths >= 0 OR deaths IS NULL),
+            assists INTEGER CHECK (assists >= 0 OR assists IS NULL),
+            gold INTEGER CHECK (gold >= 0 OR gold IS NULL),
+            gpm REAL CHECK (gpm >= 0 OR gpm IS NULL),
+            hero_damage INTEGER CHECK (hero_damage >= 0 OR hero_damage IS NULL),
+            damage_taken INTEGER CHECK (damage_taken >= 0 OR damage_taken IS NULL),
+            turret_damage INTEGER CHECK (turret_damage >= 0 OR turret_damage IS NULL),
+            teamfight_participation REAL CHECK (teamfight_participation BETWEEN 0.0 AND 1.0 OR teamfight_participation IS NULL),
+            mvp_score REAL CHECK (mvp_score >= 0 OR mvp_score IS NULL),
+            is_mvp INTEGER CHECK (is_mvp IN (0, 1) OR is_mvp IS NULL),
+            final_items_json TEXT,
+            reconciled_with_hud INTEGER CHECK (reconciled_with_hud IN (0, 1) OR reconciled_with_hud IS NULL),
+            confidence REAL CHECK (confidence BETWEEN 0.0 AND 1.0 OR confidence IS NULL),
+            field_confidences_json TEXT,
+            PRIMARY KEY (match_id, side, slot)
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO vod_player_postgame (match_id, side, slot, hero, kills, deaths, assists, gold) "
+        "VALUES ('sol_g1', 'blue', 0, 'Starblade', 4, 1, 7, 10200)"
+    )
+    conn.execute("PRAGMA user_version = 9")
+    conn.commit()
+    conn.close()
+
+    upgraded = open_db(db_path)
+    assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 10
+    m_cols = {r[1] for r in upgraded.execute("PRAGMA table_info(vod_matches)")}
+    for col in (
+        "pg_scoreboard_state",
+        "pg_damage_state",
+        "pg_mvp_state",
+        "pg_blue_towers",
+        "pg_red_towers",
+        "pg_blue_turtles",
+        "pg_red_turtles",
+        "pg_blue_lords",
+        "pg_red_lords",
+        "pg_blue_orange_buffs",
+        "pg_red_orange_buffs",
+        "pg_blue_purple_buffs",
+        "pg_red_purple_buffs",
+    ):
+        assert col in m_cols
+
+    # Existing row preserved and accepts level 1..15 and integer TP% 0..100.
+    upgraded.execute(
+        "UPDATE vod_player_postgame SET level = 15, teamfight_participation = 78 WHERE match_id = 'sol_g1' AND side = 'blue' AND slot = 0"
+    )
+    upgraded.execute(
+        "UPDATE vod_matches SET pg_scoreboard_state = 'read', pg_damage_state = 'shown_unread', pg_mvp_state = 'not_shown', "
+        "pg_blue_towers = 7, pg_red_orange_buffs = 9 WHERE match_id = 'sol_g1'"
+    )
+    upgraded.commit()
+
+    # Invalid values rejected by CHECK constraints.
+    with pytest.raises(sqlite3.IntegrityError):
+        upgraded.execute("UPDATE vod_player_postgame SET level = 16 WHERE match_id = 'sol_g1'")
+    with pytest.raises(sqlite3.IntegrityError):
+        upgraded.execute("UPDATE vod_player_postgame SET teamfight_participation = 105 WHERE match_id = 'sol_g1'")
+    with pytest.raises(sqlite3.IntegrityError):
+        upgraded.execute("UPDATE vod_matches SET pg_mvp_state = 'guessed' WHERE match_id = 'sol_g1'")
+    upgraded.close()

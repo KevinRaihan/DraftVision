@@ -228,8 +228,9 @@ def test_v8_database_gains_ign_source_and_keeps_rows(tmp_path):
     conn.execute("PRAGMA user_version = 8")
     conn.commit()
     conn.close()
+    from draftvision.schema import SCHEMA_USER_VERSION
     reopened = open_db(db)
-    assert reopened.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert reopened.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_USER_VERSION
     row = reopened.execute("SELECT ign, ign_source FROM vod_players WHERE match_id='m'").fetchone()
     assert tuple(row) == ("Qx9", None)
     reopened.close()
@@ -263,8 +264,9 @@ def test_kill_during_ign_source_migration_rolls_back_and_reopens_clean(tmp_path)
     assert raw.execute("PRAGMA user_version").fetchone()[0] == 8
     assert raw.execute("SELECT COUNT(*) FROM vod_players").fetchone()[0] == 1
     raw.close()
+    from draftvision.schema import SCHEMA_USER_VERSION
     reopened = open_db(db)
-    assert reopened.execute("PRAGMA user_version").fetchone()[0] == 9
+    assert reopened.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_USER_VERSION
     assert reopened.execute("SELECT ign FROM vod_players").fetchone()[0] == "Qx9"
     reopened.close()
 

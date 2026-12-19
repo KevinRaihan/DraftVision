@@ -381,3 +381,110 @@ def test_t0177_aligns_players_when_draft_order_differs_from_results_screen_order
     assert summary.fields["player_names"].right == 10
     assert summary.wrong_player_rows == 0
     assert summary.total_invented == 0
+
+
+def test_t0300_accuracy_scores_postgame_screens_items_damage_level_and_mvp(tmp_path):
+    """T-0300: accuracy.py scores pg_screens, pg_items, pg_item_empty, pg_damage, pg_team_stats, pg_level, pg_mvp, pg_mvp_stats."""
+    labels_dir = tmp_path / "labels"
+    dbs_dir = tmp_path / "dbs"
+    labels_dir.mkdir()
+    dbs_dir.mkdir()
+
+    lbl = {
+        "match_id": "cup_pg_v10",
+        "profile": "mpl_id_s16",
+        "screens": {"scoreboard": "shown", "damage": "not_shown", "mvp": "shown"},
+        "postgame_team_stats": {
+            "blue": {"towers": 8, "turtles": 2, "lords": 1, "orange_buffs": 9, "purple_buffs": 10},
+            "red": {"towers": 3, "turtles": 1, "lords": 0, "orange_buffs": 6, "purple_buffs": 5},
+        },
+        "postgame_players": [
+            {
+                "side": "blue",
+                "slot": 0,
+                "hero": "Terizla",
+                "level": 15,
+                "hero_damage": 51200,
+                "damage_taken": 120400,
+                "is_mvp": 1,
+                "gpm": 680,
+                "teamfight_participation": 74,
+                "items": [
+                    {"slot": 0, "state": "item", "name": "Tough Boots", "base_name": "Tough Boots"},
+                    {"slot": 1, "state": "item", "name": "War Axe"},
+                    {"slot": 2, "state": "empty"},
+                ],
+            },
+            {
+                "side": "red",
+                "slot": 0,
+                "hero": "Yu Zhong",
+                "level": 14,
+                "hero_damage": 41000,
+                "damage_taken": 98000,
+                "is_mvp": 0,
+                "items": [
+                    {"slot": 0, "state": "item", "name": "Dominance Ice"},
+                    {"slot": 1, "state": "empty"},
+                ],
+            },
+        ],
+    }
+    (labels_dir / "cup_pg_v10.json").write_text(json.dumps(lbl), encoding="utf-8")
+
+    db_path = dbs_dir / "cup_pg_v10.db"
+    conn = open_db(db_path)
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO vod_matches (
+                match_id, profile_name,
+                pg_scoreboard_state, pg_damage_state, pg_mvp_state,
+                pg_blue_towers, pg_blue_turtles, pg_blue_lords, pg_blue_orange_buffs, pg_blue_purple_buffs,
+                pg_red_towers, pg_red_turtles, pg_red_lords, pg_red_orange_buffs, pg_red_purple_buffs
+            ) VALUES (
+                'cup_pg_v10', 'mpl_id_s16',
+                'read', 'not_shown', 'read',
+                8, 2, 1, 9, NULL,
+                4, 1, 0, 6, 5
+            )
+            """
+        )
+        items_b0 = json.dumps(
+            [
+                {"slot": 0, "state": "item", "name": "Tough Boots", "base_name": "Tough Boots"},
+                {"slot": 1, "state": "unread"},
+                {"slot": 2, "state": "empty"},
+            ]
+        )
+        items_r0 = json.dumps(
+            [
+                {"slot": 0, "state": "item", "name": "Antique Cuirass"},  # wrong item
+                {"slot": 1, "state": "item", "name": "Oracle"},  # item where empty expected
+            ]
+        )
+        conn.execute(
+            """
+            INSERT INTO vod_player_postgame (
+                match_id, side, slot, hero, kills, deaths, assists, gold,
+                gpm, hero_damage, damage_taken, teamfight_participation, is_mvp,
+                final_items_json, confidence, level
+            ) VALUES
+                ('cup_pg_v10', 'blue', 0, 'Terizla', 4, 1, 7, 10200, 680.0, 51200, 120400, 74, 1, ?, 0.95, 15),
+                ('cup_pg_v10', 'red', 0, 'Yu Zhong', 2, 4, 3, 7900, NULL, 41000, 99999, NULL, 0, ?, 0.95, 13)
+            """,
+            (items_b0, items_r0),
+        )
+    conn.close()
+
+    summary = evaluate_accuracy_dir(labels_dir, dbs_dir)
+    assert summary.fields["pg_screens"].right == 3 and summary.fields["pg_screens"].wrong == 0
+    assert summary.fields["pg_team_stats"].right == 8
+    assert summary.fields["pg_team_stats"].wrong == 1  # red towers 4 vs 3
+    assert summary.fields["pg_team_stats"].null == 1  # blue purple_buffs NULL
+    assert summary.fields["pg_level"].right == 1 and summary.fields["pg_level"].wrong == 1
+    assert summary.fields["pg_damage"].right == 3 and summary.fields["pg_damage"].wrong == 1
+    assert summary.fields["pg_mvp"].right == 2 and summary.fields["pg_mvp"].wrong == 0
+    assert summary.fields["pg_mvp_stats"].right == 2 and summary.fields["pg_mvp_stats"].wrong == 0
+    assert summary.fields["pg_items"].right == 1 and summary.fields["pg_items"].null == 1 and summary.fields["pg_items"].wrong == 1
+    assert summary.fields["pg_item_empty"].right == 1 and summary.fields["pg_item_empty"].wrong == 1

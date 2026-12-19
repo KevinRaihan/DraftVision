@@ -70,3 +70,19 @@ rois:
     blue_team_name: [0.0800, 0.0250, 0.1600, 0.0700]
     red_team_name: [0.7600, 0.0250, 0.1600, 0.0700]
     stats_table: [0.0200, 0.1650, 0.9600, 0.8100]
+
+# End-of-game screen classification anchors (T-0300).
+# Threshold verified across M6 dev set (m6_dev, m6_ko_rrq_vms_g2, m6_ko_srg_fnop_g1):
+# p2 outer emblem block tan fraction >= 0.68 vs p1 item grid <= 0.15 (margin >= 0.25 each side).
+postgame_screens:
+  style: m6_mirrored
+  p2_tan_block_min: 0.42
+  anchors:
+    stats_header: [0.450, 0.032, 0.100, 0.035]
+    damage_legend: [0.380, 0.145, 0.240, 0.060]
+    mvp_equip_label: [0.370, 0.925, 0.120, 0.045]
+    mvp_total_dmg_label: [0.240, 0.660, 0.130, 0.045]
+    blue_p2_col_x: [0.318, 0.365]
+    red_p2_col_x: [0.635, 0.682]
+    row_ys: [0.185, 0.340, 0.495, 0.650, 0.805]
+    row_h: 0.125

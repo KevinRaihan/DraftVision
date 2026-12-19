@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import yaml
@@ -59,6 +59,7 @@ class LayoutProfile:
     hud_layout: str = "side_strips"
     postgame_layout: str = "standard_table"
     postgame_bands: Dict[str, Tuple[float, float]] = field(default_factory=dict)
+    postgame_screens: Dict[str, Any] = field(default_factory=dict)
     match_patterns: Tuple[str, ...] = ()
     inherits: Optional[str] = None
 
@@ -73,6 +74,16 @@ class LayoutProfile:
     def top_bar_signature(self) -> Tuple[Tuple[str, ROI], ...]:
         top = self.groups.get("top_bar") or {}
         return tuple(sorted(top.items()))
+
+
+def _deep_merge_dicts(base: Dict[str, Any], overrides: Dict[str, Any]) -> Dict[str, Any]:
+    merged: Dict[str, Any] = dict(base)
+    for k, v in overrides.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_dicts(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
 
 
 def _deep_merge_rois(
@@ -171,6 +182,12 @@ def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> Layo
                 raise ValueError(f"postgame_bands.{k} out of range [0, 1] in {profile_path}: {pair!r}")
             postgame_bands[str(k)] = (lo, hi)
 
+    raw_pg_screens = raw.get("postgame_screens")
+    postgame_screens: Dict[str, Any] = _deep_merge_dicts(
+        parent.postgame_screens if parent else {},
+        raw_pg_screens if isinstance(raw_pg_screens, dict) else {},
+    )
+
     raw_patterns = raw.get("match_patterns")
     patterns = tuple(str(p) for p in raw_patterns) if isinstance(raw_patterns, list) else ()
 
@@ -187,6 +204,7 @@ def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> Layo
         hud_layout=hud_layout,
         postgame_layout=postgame_layout,
         postgame_bands=postgame_bands,
+        postgame_screens=postgame_screens,
         match_patterns=patterns,
         inherits=str(inherits_rel) if inherits_rel else None,
     )

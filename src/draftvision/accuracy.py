@@ -30,6 +30,14 @@ FIELD_ORDER: Tuple[str, ...] = (
     "draft_bans",
     "player_names",
     "outside_play_window",
+    "pg_screens",
+    "pg_items",
+    "pg_item_empty",
+    "pg_damage",
+    "pg_team_stats",
+    "pg_level",
+    "pg_mvp",
+    "pg_mvp_stats",
 )
 
 
@@ -362,7 +370,7 @@ def evaluate_game_accuracy(
     )
 
     m_row = conn.execute(
-        "SELECT profile_name, blue_team, red_team, winner_side FROM vod_matches WHERE match_id = ?",
+        "SELECT * FROM vod_matches WHERE match_id = ?",
         (stored_match_id,),
     ).fetchone()
     if m_row is None:
@@ -506,7 +514,7 @@ def evaluate_game_accuracy(
                 used_stored_keys.add((side, s_sl))
 
     # 4. Results screen (postgame)
-    if results_truth is None:
+    if "results_screen" in label and results_truth is None:
         if stored_pg:
             rep.fields["results_fields_all"].invented += len(stored_pg)
             rep.issues.append(
@@ -619,11 +627,12 @@ def evaluate_game_accuracy(
                     f"player_name.{side}[{t_slot}]: INVENTED/UNPRINTED stored={s_ign!r} (printed={sorted(printed_names)})"
                 )
 
-    # Any stored player name on an unaligned slot counts as invented.
-    for key, p_row in stored_players.items():
-        if key not in used_stored_keys and p_row["ign"] is not None:
-            rep.fields["player_names"].invented += 1
-            rep.issues.append(f"player_name.{key[0]}[{key[1]}]: unexpected stored ign={p_row['ign']!r}")
+    # Any stored player name on an unaligned slot counts as invented (only when players are labelled).
+    if expected_players:
+        for key, p_row in stored_players.items():
+            if key not in used_stored_keys and p_row["ign"] is not None:
+                rep.fields["player_names"].invented += 1
+                rep.issues.append(f"player_name.{key[0]}[{key[1]}]: unexpected stored ign={p_row['ign']!r}")
 
     # 6. Draft picks and bans
     draft_truth = label.get("draft")
@@ -631,7 +640,7 @@ def evaluate_game_accuracy(
         "SELECT event_type, side, actor_hero FROM vod_events WHERE match_id = ? AND event_type IN ('DRAFT_PICK', 'DRAFT_BAN')",
         (stored_match_id,),
     ).fetchall()
-    if draft_truth is None:
+    if "draft" in label and draft_truth is None:
         n_inv_picks = sum(1 for r in draft_events if r["event_type"] == "DRAFT_PICK")
         n_inv_bans = sum(1 for r in draft_events if r["event_type"] == "DRAFT_BAN")
         if n_inv_picks:
@@ -726,6 +735,208 @@ def evaluate_game_accuracy(
                 f"hud={bad_hud} events={bad_ev} spells={bad_sp} items={bad_it}"
             )
 
+    # 8. Postgame sprint fields (T-0300..T-0303): screens, final items, damage, team stats, level, MVP
+    match_cols = {r[1] for r in conn.execute("PRAGMA table_info(vod_matches)")}
+    pg_cols = {r[1] for r in conn.execute("PRAGMA table_info(vod_player_postgame)")}
+
+    screens_truth = label.get("screens")
+    if isinstance(screens_truth, dict) and m_row is not None:
+        fc_sc = rep.fields["pg_screens"]
+        for scr_key, col in (
+            ("scoreboard", "pg_scoreboard_state"),
+            ("damage", "pg_damage_state"),
+            ("mvp", "pg_mvp_state"),
+        ):
+            if scr_key not in screens_truth:
+                continue
+            exp_s = str(screens_truth[scr_key]).lower()
+            got_s = m_row[col] if col in match_cols else None
+            if exp_s == "shown":
+                if got_s in ("read", "shown_unread"):
+                    fc_sc.right += 1
+                elif got_s is None:
+                    fc_sc.null += 1
+                else:
+                    fc_sc.wrong += 1
+                    rep.issues.append(f"pg_screens.{scr_key}: expected shown, got {got_s!r}")
+            elif exp_s == "not_shown":
+                if got_s == "not_shown":
+                    fc_sc.right += 1
+                elif got_s is None:
+                    fc_sc.null += 1
+                else:
+                    fc_sc.invented += 1
+                    rep.issues.append(f"pg_screens.{scr_key}: expected not_shown, got {got_s!r}")
+            elif exp_s == "unknown":
+                if got_s is None:
+                    fc_sc.right += 1
+                elif got_s == "not_shown":
+                    fc_sc.wrong += 1
+                    rep.issues.append(f"pg_screens.{scr_key}: expected unknown(NULL), got 'not_shown'")
+                else:
+                    fc_sc.invented += 1
+                    rep.issues.append(f"pg_screens.{scr_key}: expected unknown(NULL), got {got_s!r}")
+
+    team_stats_truth = label.get("postgame_team_stats")
+    if isinstance(team_stats_truth, dict) and m_row is not None:
+        fc_ts = rep.fields["pg_team_stats"]
+        for side in ("blue", "red"):
+            side_t = team_stats_truth.get(side)
+            if not isinstance(side_t, dict):
+                continue
+            for stat_k in ("towers", "turtles", "lords", "orange_buffs", "purple_buffs"):
+                if stat_k not in side_t or side_t[stat_k] is None:
+                    continue
+                col = f"pg_{side}_{stat_k}"
+                exp_v = int(side_t[stat_k])
+                got_v = m_row[col] if col in match_cols else None
+                if got_v is None:
+                    fc_ts.null += 1
+                elif int(got_v) == exp_v:
+                    fc_ts.right += 1
+                else:
+                    fc_ts.wrong += 1
+                    rep.issues.append(f"pg_team_stats.{side}.{stat_k}: expected {exp_v}, got {got_v}")
+
+    pg_players_truth = label.get("postgame_players")
+    if isinstance(pg_players_truth, list) and pg_players_truth:
+        stored_pg_rows = list(
+            conn.execute(
+                "SELECT * FROM vod_player_postgame WHERE match_id = ?",
+                (stored_match_id,),
+            )
+        )
+        by_hero: Dict[Tuple[str, str], sqlite3.Row] = {}
+        by_slot: Dict[Tuple[str, int], sqlite3.Row] = {}
+        for pg_r in stored_pg_rows:
+            s = str(pg_r["side"]).lower()
+            by_slot[(s, int(pg_r["slot"]))] = pg_r
+            if pg_r["hero"]:
+                by_hero[(s, normalise_hero_key(str(pg_r["hero"])))] = pg_r
+
+        for entry in pg_players_truth:
+            side = str(entry["side"]).lower()
+            slot_val = entry.get("slot")
+            hero_val = entry.get("hero")
+            srow = None
+            if hero_val:
+                srow = by_hero.get((side, normalise_hero_key(str(hero_val))))
+            if srow is None and slot_val is not None:
+                srow = by_slot.get((side, int(slot_val)))
+
+            # Level
+            if entry.get("level") is not None:
+                fc_lv = rep.fields["pg_level"]
+                got_lv = srow["level"] if (srow is not None and "level" in pg_cols) else None
+                if got_lv is None:
+                    fc_lv.null += 1
+                elif int(got_lv) == int(entry["level"]):
+                    fc_lv.right += 1
+                else:
+                    fc_lv.wrong += 1
+                    rep.issues.append(f"pg_level {side}/{hero_val or slot_val}: expected {entry['level']}, got {got_lv}")
+
+            # Hero damage & damage taken
+            for dk in ("hero_damage", "damage_taken"):
+                if entry.get(dk) is not None:
+                    fc_dm = rep.fields["pg_damage"]
+                    got_d = srow[dk] if (srow is not None and dk in pg_cols) else None
+                    if got_d is None:
+                        fc_dm.null += 1
+                    elif int(got_d) == int(entry[dk]):
+                        fc_dm.right += 1
+                    else:
+                        fc_dm.wrong += 1
+                        rep.issues.append(f"pg_damage.{dk} {side}/{hero_val or slot_val}: expected {entry[dk]}, got {got_d}")
+
+            # MVP flag & card stats (GPM, TP%)
+            if entry.get("is_mvp") is not None:
+                fc_mv = rep.fields["pg_mvp"]
+                got_m = srow["is_mvp"] if (srow is not None and "is_mvp" in pg_cols) else None
+                if got_m is None:
+                    fc_mv.null += 1
+                elif int(got_m) == int(entry["is_mvp"]):
+                    fc_mv.right += 1
+                else:
+                    fc_mv.wrong += 1
+                    rep.issues.append(f"pg_mvp {side}/{hero_val or slot_val}: expected {entry['is_mvp']}, got {got_m}")
+
+            for mk in ("gpm", "teamfight_participation"):
+                if entry.get(mk) is not None:
+                    fc_ms = rep.fields["pg_mvp_stats"]
+                    got_v = srow[mk] if (srow is not None and mk in pg_cols) else None
+                    if got_v is None:
+                        fc_ms.null += 1
+                    elif abs(float(got_v) - float(entry[mk])) <= 0.5:
+                        fc_ms.right += 1
+                    else:
+                        fc_ms.wrong += 1
+                        rep.issues.append(f"pg_mvp_stats.{mk} {side}/{hero_val or slot_val}: expected {entry[mk]}, got {got_v}")
+
+            # Final 6 item slots
+            exp_items = entry.get("items")
+            if isinstance(exp_items, list):
+                fc_it = rep.fields["pg_items"]
+                fc_em = rep.fields["pg_item_empty"]
+                raw_json = srow["final_items_json"] if (srow is not None and "final_items_json" in pg_cols) else None
+                got_items: Dict[int, Dict[str, Any]] = {}
+                if raw_json:
+                    try:
+                        parsed = json.loads(str(raw_json))
+                        if isinstance(parsed, list):
+                            for it_obj in parsed:
+                                if isinstance(it_obj, dict) and "slot" in it_obj:
+                                    got_items[int(it_obj["slot"])] = it_obj
+                    except json.JSONDecodeError:
+                        pass
+                for ei in exp_items:
+                    islot = int(ei["slot"])
+                    estate = str(ei["state"]).lower()
+                    gi = got_items.get(islot)
+                    gstate = str(gi.get("state") or "unread").lower() if gi else "unread"
+                    if estate == "empty":
+                        if gstate == "empty":
+                            fc_em.right += 1
+                        elif gstate == "unread":
+                            fc_em.null += 1
+                        else:
+                            fc_em.wrong += 1
+                            rep.issues.append(
+                                f"pg_item_empty {side}/{hero_val or slot_val} slot {islot}: expected empty, got {gi}"
+                            )
+                    elif estate == "item":
+                        if gstate == "unread":
+                            fc_it.null += 1
+                        elif gstate == "empty":
+                            fc_em.wrong += 1
+                            fc_it.wrong += 1
+                            rep.issues.append(
+                                f"pg_item_empty {side}/{hero_val or slot_val} slot {islot}: expected item {ei.get('name')}, got empty"
+                            )
+                        else:
+                            exp_names = {
+                                str(x).strip().lower()
+                                for x in (ei.get("name"), ei.get("base_name"))
+                                if x
+                            }
+                            got_name = str(gi.get("name") or "").strip().lower() if gi else ""
+                            exp_id = ei.get("equip_id")
+                            got_id = gi.get("equip_id") if gi else None
+                            exp_base = ei.get("base_equip_id")
+                            got_base = gi.get("base_equip_id") if gi else None
+                            matched_item = bool(
+                                (exp_id is not None and got_id is not None and int(exp_id) == int(got_id))
+                                or (exp_base is not None and got_base is not None and int(exp_base) == int(got_base))
+                                or (bool(got_name) and got_name in exp_names)
+                            )
+                            if matched_item:
+                                fc_it.right += 1
+                            else:
+                                fc_it.wrong += 1
+                                rep.issues.append(
+                                    f"pg_items {side}/{hero_val or slot_val} slot {islot}: expected {ei.get('name')}, got {gi}"
+                                )
+
     return rep
 
 
@@ -798,6 +1009,14 @@ def evaluate_accuracy_dir(
         "draft_bans",
         "player_names",
         "outside_play_window",
+        "pg_screens",
+        "pg_items",
+        "pg_item_empty",
+        "pg_damage",
+        "pg_team_stats",
+        "pg_level",
+        "pg_mvp",
+        "pg_mvp_stats",
     )
     total_invented = sum(totals[k].invented for k in leaf_invented_keys)
     evaluated = sum(1 for g in game_reports if not g.missing_db)
