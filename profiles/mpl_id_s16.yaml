@@ -140,3 +140,14 @@ postgame_damage:
     turtles: 0.57778
     orange_buffs: 0.67037
     purple_buffs: 0.76296
+
+# MVP card reader geometry & thresholds (T-0303; inherited by mpl_id_s16_gf.yaml).
+# Verified across 7 MPL dev games (RS + PO/GF radar cards):
+# - GPM vs gold / (game_clock_s / 60) max error across dev set = 0.24% vs 3.0% tolerance.
+postgame_mvp:
+  style: mpl_card
+  gpm_ratio_tol: 0.03
+  name_bar: [0.430, 0.845, 0.180, 0.055]
+  stat_panel: [0.650, 0.230, 0.350, 0.710]
+  strip_name: [0.040, 0.825, 0.180, 0.065]
+  strip_stats: [0.220, 0.885, 0.420, 0.105]

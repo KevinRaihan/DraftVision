@@ -152,3 +152,14 @@ postgame_damage:
     lords: 0.62593
     orange_buffs: 0.72222
     purple_buffs: 0.81667
+
+# MVP card reader geometry & thresholds (T-0303).
+# Verified across 3 M6 dev games (m6_dev, m6_ko_rrq_vms_g2, m6_ko_srg_fnop_g1):
+# - GPM vs gold / (game_clock_s / 60) max error = 0.33% vs 3.0% tolerance.
+# - TOTAL DMG rounded K matches damage-page hero_damage within 0.0K (tol 0.25K).
+postgame_mvp:
+  style: m6_card
+  gpm_ratio_tol: 0.03
+  rounded_dmg_k_tol: 0.25
+  stat_bar: [0.030, 0.650, 0.930, 0.160]
+  hero_banner: [0.340, 0.020, 0.320, 0.115]

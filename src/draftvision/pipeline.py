@@ -88,6 +88,10 @@ from draftvision.ocr.postgame_items import (
     build_default_item_matcher,
     read_scoreboard_final_items,
 )
+from draftvision.ocr.postgame_mvp import (
+    ScoreboardPlayerCandidate,
+    read_mvp_card,
+)
 from draftvision.ocr.postgame_screens import (
     PostgameWindowScan,
     classify_postgame_frame,
@@ -2148,6 +2152,91 @@ def analyze_match(
                                 """,
                                 (lv_val, match_id, lv_side, target_slot),
                             )
+
+            # T-0303: Read MVP card, confirm unique scoreboard row match, and persist is_mvp/gpm/TP%.
+            if (
+                postgame_scan is not None
+                and postgame_result is not None
+                and profile is not None
+                and profile.postgame_mvp
+            ):
+                mvp_frames = postgame_scan.best_frames.get("mvp") or []
+                if mvp_frames:
+                    mvp_cands = [
+                        ScoreboardPlayerCandidate(
+                            side=str(cr[0]),
+                            slot=int(cr[1]),
+                            ign=cr[2],
+                            hero=cr[3],
+                            kills=cr[4],
+                            deaths=cr[5],
+                            assists=cr[6],
+                            gold=cr[7],
+                            hero_damage=cr[8],
+                        )
+                        for cr in conn.execute(
+                            """
+                            SELECT pg.side, pg.slot, pl.ign, COALESCE(pg.hero, pl.hero),
+                                   pg.kills, pg.deaths, pg.assists, pg.gold, pg.hero_damage
+                            FROM vod_player_postgame pg
+                            LEFT JOIN vod_players pl
+                              ON pl.match_id = pg.match_id AND pl.side = pg.side AND pl.slot = pg.slot
+                            WHERE pg.match_id = ?
+                            """,
+                            (match_id,),
+                        ).fetchall()
+                    ]
+                    valid_clks = [f.game_clock_s for f in raw_hud_frames if f.is_valid and f.game_clock_s is not None]
+                    game_dur_s = float(max(valid_clks)) if valid_clks else None
+                    # Optional Vision box detector for M6 large stylized KDA slashes (closed cleanly after).
+                    mvp_vision_engine: Optional[AppleVisionEngine] = None
+                    mvp_vision_fn = None
+                    if str(profile.postgame_mvp.get("style") or "").lower() == "m6_card":
+                        try:
+                            mvp_vision_engine = AppleVisionEngine()
+                            mvp_vision_fn = mvp_vision_engine.read_boxes
+                        except Exception:
+                            mvp_vision_engine = None
+                            mvp_vision_fn = None
+                    try:
+                        mvp_res = read_mvp_card(
+                            mvp_frames,
+                            profile,
+                            rapid.detect_and_read,
+                            mvp_cands,
+                            game_duration_s=game_dur_s,
+                            read_line=rapid.read_line,
+                            vision_detect=mvp_vision_fn,
+                        )
+                    finally:
+                        if mvp_vision_engine is not None:
+                            mvp_vision_engine.close()
+                    for qa_msg in mvp_res.qa_warnings:
+                        logger.info("QA [%s]: %s", match_id, qa_msg)
+                    if mvp_res.is_matched:
+                        conn.execute(
+                            "UPDATE vod_player_postgame SET is_mvp = 0 WHERE match_id = ?",
+                            (match_id,),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE vod_player_postgame
+                            SET is_mvp = 1, gpm = ?, teamfight_participation = ?
+                            WHERE match_id = ? AND side = ? AND slot = ?
+                            """,
+                            (
+                                mvp_res.gpm,
+                                mvp_res.teamfight_participation,
+                                match_id,
+                                mvp_res.matched_side,
+                                mvp_res.matched_slot,
+                            ),
+                        )
+                        postgame_scan.pg_mvp_state = "read"
+                        conn.execute(
+                            "UPDATE vod_matches SET pg_mvp_state = 'read' WHERE match_id = ?",
+                            (match_id,),
+                        )
 
             # T-0248: Confirm team tags across screens (draft, top_bar, lineup, postgame) or a
             # per-competition team list built read-only from DraftPicks DB; unconfirmed tags store NULL.
