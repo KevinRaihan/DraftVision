@@ -86,3 +86,26 @@ postgame_screens:
     red_p2_col_x: [0.635, 0.682]
     row_ys: [0.185, 0.340, 0.495, 0.650, 0.805]
     row_h: 0.125
+
+# Final 6-slot item grid on scoreboard Page 1 (T-0301).
+# Coordinates verified pixel-exact on 1920x1080 across M6 knockout dev set (60x60 square icons):
+# blue x=[613,680,747], red x=[1113,1180,1247], row y=[206,386,566,746,926], subrow dy=68.
+# Empty vs filled interior Sobel edge energy on 2 M6 item dev games (120 slots):
+# max empty = 18.0 (dark empty box), min filled = 101.0 -> empty_edge_max=38.0, filled_edge_min=62.0 (margin >= 20 / 39).
+postgame_items:
+  ref_layout: m6_world
+  empty_style: dark_box
+  empty_edge_max: 38.0
+  empty_luma_max: 72.0
+  filled_edge_min: 62.0
+  min_score: 0.72
+  min_margin: 0.04
+  boots_variant_margin: 0.12
+  interior_trim_frac: 0.10
+  catalog_pad_fracs: [0.04, 0.10, 0.16]
+  icon_w: 0.03125
+  icon_h: 0.05556
+  blue_cols_x: [0.31927, 0.35417, 0.38906]
+  red_cols_x: [0.57969, 0.61458, 0.64948]
+  row_ys: [0.19074, 0.35741, 0.52407, 0.69074, 0.85741]
+  subrow_dy: 0.06296

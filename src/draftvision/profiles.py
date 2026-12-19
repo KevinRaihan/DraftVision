@@ -60,6 +60,7 @@ class LayoutProfile:
     postgame_layout: str = "standard_table"
     postgame_bands: Dict[str, Tuple[float, float]] = field(default_factory=dict)
     postgame_screens: Dict[str, Any] = field(default_factory=dict)
+    postgame_items: Dict[str, Any] = field(default_factory=dict)
     match_patterns: Tuple[str, ...] = ()
     inherits: Optional[str] = None
 
@@ -188,6 +189,12 @@ def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> Layo
         raw_pg_screens if isinstance(raw_pg_screens, dict) else {},
     )
 
+    raw_pg_items = raw.get("postgame_items")
+    postgame_items: Dict[str, Any] = _deep_merge_dicts(
+        parent.postgame_items if parent else {},
+        raw_pg_items if isinstance(raw_pg_items, dict) else {},
+    )
+
     raw_patterns = raw.get("match_patterns")
     patterns = tuple(str(p) for p in raw_patterns) if isinstance(raw_patterns, list) else ()
 
@@ -205,6 +212,7 @@ def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> Layo
         postgame_layout=postgame_layout,
         postgame_bands=postgame_bands,
         postgame_screens=postgame_screens,
+        postgame_items=postgame_items,
         match_patterns=patterns,
         inherits=str(inherits_rel) if inherits_rel else None,
     )

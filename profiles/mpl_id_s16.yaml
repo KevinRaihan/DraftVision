@@ -75,3 +75,25 @@ postgame_screens:
     red_item_grid_x: [0.600, 0.705]
     row_ys: [0.195, 0.342, 0.489, 0.636, 0.783]
     row_h: 0.118
+
+# Final 6-slot item grid on scoreboard Page 1 (T-0301; inherited by mpl_id_s16_gf.yaml).
+# Coordinates verified pixel-exact on 1920x1080 across MPL RS/PO/GF dev set (60x60 icons):
+# blue x=[569,633,698], red x=[1162,1226,1291], row y=[216,373,531,688,845], subrow dy=63.
+# Empty vs filled interior Sobel edge energy on 7 MPL dev games (420 slots):
+# max empty = 28.5, min filled = 86.1 -> empty_edge_max=40.0, filled_edge_min=62.0 (margin >= 11.5 / 24.1).
+postgame_items:
+  ref_layout: mpl_id_s16
+  empty_style: background_smooth
+  empty_edge_max: 40.0
+  filled_edge_min: 62.0
+  min_score: 0.72
+  min_margin: 0.04
+  boots_variant_margin: 0.12
+  interior_trim_frac: 0.10
+  catalog_pad_fracs: [0.04, 0.10, 0.16, 0.21]
+  icon_w: 0.03125
+  icon_h: 0.05556
+  blue_cols_x: [0.29635, 0.32969, 0.36354]
+  red_cols_x: [0.60521, 0.63854, 0.67240]
+  row_ys: [0.20000, 0.34537, 0.49167, 0.63704, 0.78241]
+  subrow_dy: 0.05833

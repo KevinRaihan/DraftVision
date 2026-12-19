@@ -78,6 +78,11 @@ from draftvision.ocr.postgame import (
     reconcile_postgame_with_hud,
     save_postgame_to_db,
 )
+from draftvision.ocr.postgame_items import (
+    ScoreboardItemsResult,
+    build_default_item_matcher,
+    read_scoreboard_final_items,
+)
 from draftvision.ocr.postgame_screens import (
     PostgameWindowScan,
     classify_postgame_frame,
@@ -1711,6 +1716,31 @@ def analyze_match(
             mvp_read=False,
         )
 
+    postgame_items_res: Optional[ScoreboardItemsResult] = None
+    if (
+        postgame_scan is not None
+        and postgame_result is not None
+        and profile is not None
+        and profile.postgame_items
+    ):
+        sb_item_frames = postgame_scan.best_frames.get("scoreboard") or []
+        if len(sb_item_frames) >= 2:
+            pg_item_matcher = build_default_item_matcher(
+                profile,
+                catalog_path=catalog_path,
+                catalog_icons_dir=items_dir,
+            )
+            if pg_item_matcher is not None:
+                gold_by_row = {(r.side, r.slot): r.gold for r in postgame_result.rows}
+                postgame_items_res = read_scoreboard_final_items(
+                    sb_item_frames,
+                    profile,
+                    pg_item_matcher,
+                    player_gold_by_row=gold_by_row,
+                )
+                for qa_msg in postgame_items_res.qa_warnings:
+                    logger.info("QA [%s]: %s", match_id, qa_msg)
+
     vision_empty_reads = vision_proxy.empty_reads if vision_proxy is not None else 0
     if vision_proxy is not None:
         vision_proxy.close()
@@ -1966,6 +1996,19 @@ def analyze_match(
             pg_slots = None
             if postgame_result is not None:
                 pg_slots = save_postgame_to_db(conn, match_id, postgame_result)
+                if postgame_items_res is not None and postgame_items_res.slots_by_row and pg_slots:
+                    for (item_side, visual_row), item_slots in postgame_items_res.slots_by_row.items():
+                        mapped = pg_slots.get((item_side, visual_row))
+                        target_slot = mapped[0] if mapped is not None else None
+                        if target_slot is not None:
+                            conn.execute(
+                                """
+                                UPDATE vod_player_postgame
+                                SET final_items_json = ?
+                                WHERE match_id = ? AND side = ? AND slot = ?
+                                """,
+                                (json.dumps(item_slots), match_id, item_side, target_slot),
+                            )
                 added_tail_kills = reconcile_final_kills_from_postgame(conn, match_id)
                 if added_tail_kills:
                     core_events = [*core_events, *added_tail_kills]

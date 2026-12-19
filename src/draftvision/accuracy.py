@@ -802,7 +802,13 @@ def evaluate_game_accuracy(
     if isinstance(pg_players_truth, list) and pg_players_truth:
         stored_pg_rows = list(
             conn.execute(
-                "SELECT * FROM vod_player_postgame WHERE match_id = ?",
+                """
+                SELECT pg.*, COALESCE(pg.hero, pl.hero) AS resolved_hero
+                FROM vod_player_postgame pg
+                LEFT JOIN vod_players pl
+                  ON pl.match_id = pg.match_id AND pl.side = pg.side AND pl.slot = pg.slot
+                WHERE pg.match_id = ?
+                """,
                 (stored_match_id,),
             )
         )
@@ -811,8 +817,9 @@ def evaluate_game_accuracy(
         for pg_r in stored_pg_rows:
             s = str(pg_r["side"]).lower()
             by_slot[(s, int(pg_r["slot"]))] = pg_r
-            if pg_r["hero"]:
-                by_hero[(s, normalise_hero_key(str(pg_r["hero"])))] = pg_r
+            rh = pg_r["resolved_hero"]
+            if rh:
+                by_hero[(s, normalise_hero_key(str(rh)))] = pg_r
 
         for entry in pg_players_truth:
             side = str(entry["side"]).lower()
