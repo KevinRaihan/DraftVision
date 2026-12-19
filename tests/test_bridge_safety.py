@@ -527,3 +527,154 @@ def test_t0254_export_refuses_nonexistent_mlbb_by_name_and_opens_draftpicks_read
     assert dp_calls, "Expected export_to_vod_db to connect to draftpicks_db"
     assert all(uri and "mode=ro" in db for db, uri in dp_calls)
 
+
+def test_t0304_export_to_vod_db_preserves_all_v10_columns_and_upgrades_v9_target(tmp_path: Path) -> None:
+    """T-0304: export_to_vod_db copies every v10 postgame column and migrates an existing v9 vod.db."""
+    from draftvision.bridge import export_to_vod_db
+
+    src_db = tmp_path / "src_v10.db"
+    c = open_db(src_db)
+    c.execute(
+        """
+        INSERT INTO vod_matches (
+            match_id, blue_team, red_team, winner_side,
+            pg_scoreboard_state, pg_damage_state, pg_mvp_state,
+            pg_blue_towers, pg_red_towers, pg_blue_turtles, pg_red_turtles,
+            pg_blue_lords, pg_red_lords, pg_blue_orange_buffs, pg_red_orange_buffs,
+            pg_blue_purple_buffs, pg_red_purple_buffs
+        ) VALUES (
+            'm_v10', 'SLW', 'LFX', 'blue',
+            'read', 'read', 'read',
+            9, 2, 3, 0,
+            2, 0, 12, 8,
+            11, 7
+        )
+        """
+    )
+    c.execute(
+        "INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence, hero, hero_confidence) VALUES ('m_v10', 'blue', 0, 'Zelmar', 0.95, 'Starblade', 0.95)"
+    )
+    items_json = json.dumps(
+        [
+            {"slot": 0, "state": "item", "equip_id": None, "base_equip_id": 2304, "name": "Tough Boots", "confidence": 0.96},
+            {"slot": 1, "state": "item", "equip_id": 2013, "base_equip_id": None, "name": "War Axe", "confidence": 0.99},
+            {"slot": 2, "state": "empty", "equip_id": None, "base_equip_id": None, "name": None, "confidence": 0.95},
+            {"slot": 3, "state": "unread", "equip_id": None, "base_equip_id": None, "name": None, "confidence": None},
+            {"slot": 4, "state": "empty", "equip_id": None, "base_equip_id": None, "name": None, "confidence": 0.95},
+            {"slot": 5, "state": "empty", "equip_id": None, "base_equip_id": None, "name": None, "confidence": 0.95},
+        ]
+    )
+    c.execute(
+        """
+        INSERT INTO vod_player_postgame (
+            match_id, side, slot, hero, level, kills, deaths, assists, gold,
+            gpm, hero_damage, damage_taken, turret_damage,
+            teamfight_participation, mvp_score, is_mvp, final_items_json, confidence
+        ) VALUES (
+            'm_v10', 'blue', 0, 'Starblade', 15, 7, 1, 9, 13450,
+            782.0, 68420, 41200, NULL,
+            84, NULL, 1, ?, 0.95
+        )
+        """,
+        (items_json,),
+    )
+    c.commit()
+    c.close()
+
+    # 1. Fresh vod.db receives every v10 match and player postgame column verbatim.
+    fresh_vod = tmp_path / "fresh_vod.db"
+    res = export_to_vod_db(src_db, fresh_vod)
+    assert res.refusal is None
+    assert res.matches_exported == 1
+
+    vconn = sqlite3.connect(str(fresh_vod))
+    vconn.row_factory = sqlite3.Row
+    m = vconn.execute("SELECT * FROM vod_matches WHERE match_id = 'm_v10'").fetchone()
+    assert m["pg_scoreboard_state"] == "read"
+    assert m["pg_damage_state"] == "read"
+    assert m["pg_mvp_state"] == "read"
+    assert (m["pg_blue_towers"], m["pg_red_towers"]) == (9, 2)
+    assert (m["pg_blue_turtles"], m["pg_red_turtles"]) == (3, 0)
+    assert (m["pg_blue_lords"], m["pg_red_lords"]) == (2, 0)
+    assert (m["pg_blue_orange_buffs"], m["pg_red_orange_buffs"]) == (12, 8)
+    assert (m["pg_blue_purple_buffs"], m["pg_red_purple_buffs"]) == (11, 7)
+
+    pg = vconn.execute("SELECT * FROM vod_player_postgame WHERE match_id = 'm_v10' AND side = 'blue' AND slot = 0").fetchone()
+    assert pg["level"] == 15
+    assert pg["hero_damage"] == 68420
+    assert pg["damage_taken"] == 41200
+    assert pg["turret_damage"] is None
+    assert pg["gpm"] == 782.0
+    assert pg["teamfight_participation"] == 84
+    assert pg["mvp_score"] is None
+    assert pg["is_mvp"] == 1
+    assert json.loads(pg["final_items_json"])[0]["base_equip_id"] == 2304
+    assert json.loads(pg["final_items_json"])[1]["equip_id"] == 2013
+    vconn.close()
+
+    # 2. Existing v9 vod.db (missing level & pg_* columns) upgrades cleanly and preserves older rows.
+    legacy_vod = tmp_path / "legacy_v9_vod.db"
+    lconn = open_db(legacy_vod)
+    for col in (
+        "pg_scoreboard_state",
+        "pg_damage_state",
+        "pg_mvp_state",
+        "pg_blue_towers",
+        "pg_red_towers",
+        "pg_blue_turtles",
+        "pg_red_turtles",
+        "pg_blue_lords",
+        "pg_red_lords",
+        "pg_blue_orange_buffs",
+        "pg_red_orange_buffs",
+        "pg_blue_purple_buffs",
+        "pg_red_purple_buffs",
+    ):
+        lconn.execute(f"ALTER TABLE vod_matches DROP COLUMN {col}")
+    lconn.execute("DROP TABLE vod_player_postgame")
+    lconn.executescript(
+        """
+        CREATE TABLE vod_player_postgame (
+            match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
+            side TEXT NOT NULL CHECK (side IN ('blue', 'red')),
+            slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 4),
+            hero TEXT,
+            kills INTEGER,
+            deaths INTEGER,
+            assists INTEGER,
+            gold INTEGER,
+            gpm REAL,
+            hero_damage INTEGER,
+            damage_taken INTEGER,
+            turret_damage INTEGER,
+            teamfight_participation REAL CHECK (teamfight_participation BETWEEN 0.0 AND 1.0 OR teamfight_participation IS NULL),
+            mvp_score REAL,
+            is_mvp INTEGER,
+            final_items_json TEXT,
+            reconciled_with_hud INTEGER DEFAULT 0,
+            confidence REAL,
+            field_confidences_json TEXT,
+            PRIMARY KEY (match_id, side, slot)
+        );
+        UPDATE vod_matches SET schema_version = '0.9.0';
+        INSERT INTO vod_matches (match_id, schema_version, blue_team, red_team, winner_side) VALUES ('m_old', '0.9.0', 'SLW', 'LFX', 'red');
+        INSERT INTO vod_players (match_id, side, slot, ign, ign_confidence, hero, hero_confidence) VALUES ('m_old', 'blue', 0, 'Kaelen', 0.9, 'Frostguard', 0.9);
+        INSERT INTO vod_player_postgame (match_id, side, slot, hero, kills, deaths, assists, confidence) VALUES ('m_old', 'blue', 0, 'Frostguard', 1, 4, 8, 0.9);
+        PRAGMA user_version = 9;
+        """
+    )
+    lconn.commit()
+    lconn.close()
+
+    res2 = export_to_vod_db(src_db, legacy_vod)
+    assert res2.refusal is None
+    lcheck = sqlite3.connect(str(legacy_vod))
+    lcheck.row_factory = sqlite3.Row
+    assert lcheck.execute("SELECT COUNT(*) FROM vod_matches").fetchone()[0] == 2
+    old_pg = lcheck.execute("SELECT level, kills FROM vod_player_postgame WHERE match_id = 'm_old'").fetchone()
+    assert old_pg["level"] is None and old_pg["kills"] == 1
+    new_pg = lcheck.execute("SELECT level, hero_damage, teamfight_participation, is_mvp FROM vod_player_postgame WHERE match_id = 'm_v10'").fetchone()
+    assert (new_pg["level"], new_pg["hero_damage"], new_pg["teamfight_participation"], new_pg["is_mvp"]) == (15, 68420, 84, 1)
+    lcheck.close()
+
+
