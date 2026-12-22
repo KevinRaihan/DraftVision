@@ -687,3 +687,184 @@ def test_t0274_vision_worker_restarts_on_error_and_resets_empty_streak_on_good_r
     assert eng_s.restarts == 0
     assert eng_s.consecutive_empty_reads == 2
 
+
+def test_t0313_hung_worker_times_out_kills_restarts_retries_once_and_returns_empty(tmp_path: Path) -> None:
+    """T-0313: a stuck Vision worker hits the per-request deadline, is killed & restarted, retried once, then returns []."""
+    import os
+    import sys
+    import time
+
+    import pytest
+
+    from draftvision.ocr.engines import AppleVisionEngine
+
+    pid_log = tmp_path / "worker_pids.txt"
+    fake_worker = tmp_path / "hung_worker.py"
+    fake_worker.write_text(
+        "import os, pickle, struct, sys, time\n"
+        f"with open({str(pid_log)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(f'{os.getpid()}\\n')\n"
+        "    f.flush()\n"
+        "hdr = sys.stdin.buffer.read(4)\n"
+        "if len(hdr) == 4:\n"
+        "    (n,) = struct.unpack('>I', hdr)\n"
+        "    sys.stdin.buffer.read(n)\n"
+        "# Simulate a hung VNRecognizeTextRequest (well past the 0.15s deadline).\n"
+        "time.sleep(2.0)\n"
+        "resp = pickle.dumps(('ok', [('STALE_LATE', 0.99, (0.0, 0.0, 20.0, 10.0))]), protocol=pickle.HIGHEST_PROTOCOL)\n"
+        "sys.stdout.buffer.write(struct.pack('>I', len(resp)) + resp)\n"
+        "sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+
+    eng = AppleVisionEngine(
+        use_worker=True,
+        request_timeout_s=0.15,
+        worker_cmd=[sys.executable, str(fake_worker)],
+    )
+    img = np.full((24, 60, 3), 120, dtype=np.uint8)
+    t0 = time.monotonic()
+    try:
+        boxes = eng.read_boxes(img)
+    finally:
+        eng.close(force_kill=True)
+    elapsed = time.monotonic() - t0
+
+    assert boxes == []
+    assert elapsed < 1.5, f"Expected timeout well under 1.5s, took {elapsed:.2f}s"
+    assert eng.timeouts == 2
+    assert eng.restarts == 2
+
+    pids = [int(line.strip()) for line in pid_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(pids) == 2 and len(set(pids)) == 2, f"Expected 2 distinct worker PIDs (1 initial + 1 retry), got {pids}"
+    for pid in pids:
+        with pytest.raises(OSError):
+            os.kill(pid, 0)
+
+
+def test_t0313_hung_worker_recovers_on_single_retry_after_restart(tmp_path: Path) -> None:
+    """T-0313: when the first worker hangs and is killed/restarted, the single retry succeeds and counts 1 timeout."""
+    import sys
+
+    from draftvision.ocr.engines import AppleVisionEngine
+
+    marker = tmp_path / "hung_once.flag"
+    fake_worker = tmp_path / "flaky_worker.py"
+    fake_worker.write_text(
+        "import os, pickle, struct, sys, time\n"
+        "from pathlib import Path\n"
+        f"marker = Path({str(marker)!r})\n"
+        "hdr = sys.stdin.buffer.read(4)\n"
+        "if len(hdr) == 4:\n"
+        "    (n,) = struct.unpack('>I', hdr)\n"
+        "    sys.stdin.buffer.read(n)\n"
+        "if not marker.exists():\n"
+        "    marker.write_text('hung', encoding='utf-8')\n"
+        "    time.sleep(2.0)\n"
+        "resp = pickle.dumps(('ok', [('Zelmar', 0.96, (2.0, 3.0, 44.0, 14.0))]), protocol=pickle.HIGHEST_PROTOCOL)\n"
+        "sys.stdout.buffer.write(struct.pack('>I', len(resp)) + resp)\n"
+        "sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+
+    eng = AppleVisionEngine(
+        use_worker=True,
+        request_timeout_s=0.15,
+        worker_cmd=[sys.executable, str(fake_worker)],
+    )
+    img = np.full((24, 60, 3), 120, dtype=np.uint8)
+    try:
+        boxes = eng.read_boxes(img)
+    finally:
+        eng.close(force_kill=True)
+
+    assert len(boxes) == 1 and boxes[0].text == "Zelmar"
+    assert eng.timeouts == 1
+    assert eng.restarts == 1
+
+
+def test_t0313_run_summary_and_batch_summary_count_vision_timeouts(tmp_path: Path, monkeypatch) -> None:
+    """T-0313: vision_timeouts are surfaced in MatchAnalysisSummary and summed into BatchRunSummary / manifest.json."""
+    import json
+    import sys
+
+    from draftvision.batch import run_batch
+    from draftvision.ocr.engines import AppleVisionEngine
+    from draftvision.pipeline import MatchAnalysisSummary
+    from draftvision.schema import open_db
+
+    # 1. Pipeline MatchAnalysisSummary reports vision_timeouts from a stuck Vision worker.
+    fake_worker = tmp_path / "silent_worker.py"
+    fake_worker.write_text(
+        "import struct, sys, time\n"
+        "hdr = sys.stdin.buffer.read(4)\n"
+        "if len(hdr) == 4:\n"
+        "    (n,) = struct.unpack('>I', hdr)\n"
+        "    sys.stdin.buffer.read(n)\n"
+        "time.sleep(2.0)\n",
+        encoding="utf-8",
+    )
+    hung_eng = AppleVisionEngine(
+        use_worker=True,
+        request_timeout_s=0.10,
+        worker_cmd=[sys.executable, str(fake_worker)],
+    )
+
+    try:
+        m_summary, _ = _run_synthetic_pipeline(
+            tmp_path,
+            monkeypatch,
+            surface="draft",
+            vision_engine=hung_eng,
+            rapid_engine=_FakeRapid(hits_per_table=0, see_lines=False),
+            db_name="m_timeout.db",
+        )
+    finally:
+        hung_eng.close(force_kill=True)
+    assert m_summary.vision_timeouts >= 2
+
+    # 2. BatchRunSummary sums vision_timeouts across games and persists them in manifest.json & summary.json.
+    list_csv = tmp_path / "matches.csv"
+    v1 = tmp_path / "g1.mp4"
+    v2 = tmp_path / "g2.mp4"
+    v1.write_bytes(b"fake")
+    v2.write_bytes(b"fake")
+    list_csv.write_text(f"match_id,source,profile\ng1,{v1},mpl_id_s16\ng2,{v2},mpl_id_s16\n", encoding="utf-8")
+
+    timeouts_by_id = {"g1": 2, "g2": 1}
+
+    def _fake_analyze(vod_path, *, db_path, match_id, **kw):
+        conn = open_db(db_path)
+        conn.execute("INSERT INTO vod_matches (match_id, profile_name) VALUES (?, 'mpl_id_s16')", (match_id,))
+        conn.commit()
+        conn.close()
+        return MatchAnalysisSummary(
+            match_id=match_id,
+            profile="mpl_id_s16",
+            frames_decoded=10,
+            valid_gameplay_frames=5,
+            draft_frames_parsed=1,
+            postgame_frames_parsed=1,
+            hud_slot_map_resolved=10,
+            core_events=0,
+            spell_events=0,
+            item_purchases=0,
+            minimap_tracks=0,
+            minimap_visible_tracks=0,
+            turret_events=0,
+            draftpicks_game_key=None,
+            qa_out=None,
+            elapsed_s=0.1,
+            vision_timeouts=timeouts_by_id[match_id],
+        )
+
+    out_dir = tmp_path / "batch_out"
+    b_summary = run_batch(list_csv, out_dir, runner_fn=_fake_analyze, free_bytes_fn=lambda _: 100 * (1024**3))
+    assert b_summary.vision_timeouts == 3
+    manifest_data = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest_data["games"]["g1"]["vision_timeouts"] == 2
+    assert manifest_data["games"]["g2"]["vision_timeouts"] == 1
+    summary_data = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary_data["vision_timeouts"] == 3
+
+

@@ -140,6 +140,7 @@ class MatchAnalysisSummary:
     unresolved_toasts: int = 0
     vision_empty_reads: int = 0
     vision_retries: int = 0
+    vision_timeouts: int = 0
     incomplete: bool = False
     minimap_analytics: Optional[Dict[str, object]] = None
     heroes_unseen: Optional[List[str]] = None
@@ -421,6 +422,10 @@ class _TrackedVisionEngine:
         self.empty_reads: int = 0
         self.consecutive_empty_reads: int = 0
         self.restarts: int = 0
+
+    @property
+    def timeouts(self) -> int:
+        return int(getattr(self._inner, "timeouts", 0))
 
     def restart(self) -> None:
         if hasattr(self._inner, "restart"):
@@ -1751,6 +1756,7 @@ def analyze_match(
                     logger.info("QA [%s]: %s", match_id, qa_msg)
 
     vision_empty_reads = vision_proxy.empty_reads if vision_proxy is not None else 0
+    vision_timeouts = vision_proxy.timeouts if vision_proxy is not None else 0
     if vision_proxy is not None:
         vision_proxy.close()
 
@@ -1788,6 +1794,7 @@ def analyze_match(
             elapsed_s=round(time.perf_counter() - t0, 2),
             vision_empty_reads=vision_empty_reads,
             vision_retries=vision_retries,
+            vision_timeouts=vision_timeouts,
             incomplete=True,
             error=vision_incomplete_error,
         )
@@ -1890,6 +1897,7 @@ def analyze_match(
             elapsed_s=round(time.perf_counter() - t0, 2),
             vision_empty_reads=vision_empty_reads,
             vision_retries=vision_retries,
+            vision_timeouts=vision_timeouts,
             incomplete=False,
             error=layout_error or "No layout profile resolved",
         )
@@ -2394,6 +2402,7 @@ def analyze_match(
         unresolved_toasts=item_detector.unresolved_toast_count if item_detector is not None else 0,
         vision_empty_reads=vision_empty_reads,
         vision_retries=vision_retries,
+        vision_timeouts=vision_timeouts,
         incomplete=False,
         minimap_analytics=minimap_analytics,
         heroes_unseen=heroes_unseen,

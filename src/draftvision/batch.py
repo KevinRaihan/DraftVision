@@ -86,6 +86,7 @@ class BatchGameResult:
     row_counts: Dict[str, int] = field(default_factory=dict)
     git_commit: Optional[str] = None
     git_dirty: Optional[int] = None
+    vision_timeouts: int = 0
 
     def as_dict(self) -> Dict:
         return asdict(self)
@@ -109,6 +110,7 @@ class BatchRunSummary:
     stopped_network_down: bool = False
     stop_reason: Optional[str] = None
     commits: Dict[str, int] = field(default_factory=dict)
+    vision_timeouts: int = 0
 
     def as_dict(self) -> Dict:
         return asdict(self)
@@ -380,12 +382,14 @@ def _build_summary(
     rows_per_table = {t: 0 for t in TABLE_NAMES}
     failed_games: List[Dict[str, Optional[str]]] = []
     commits: Dict[str, int] = {}
+    total_vision_timeouts = 0
 
     for entry in entries:
         rec = manifest.get(entry.match_id)
         if not rec or str(rec.get("status") or "") == "pending":
             pending += 1
             continue
+        total_vision_timeouts += int(rec.get("vision_timeouts") or 0)
         st = str(rec.get("status") or "")
         if st == "ok":
             ok += 1
@@ -425,6 +429,7 @@ def _build_summary(
         failed_games=failed_games,
         out_dir=str(out_dir),
         commits=dict(sorted(commits.items())),
+        vision_timeouts=total_vision_timeouts,
     )
 
 
@@ -783,6 +788,7 @@ def run_batch(
                         error=summary.error or "incomplete run",
                         db_path=None,
                         elapsed_s=round(time.perf_counter() - game_t0, 2),
+                        vision_timeouts=int(getattr(summary, "vision_timeouts", 0)),
                     ).as_dict()
                     if on_progress:
                         on_progress(f"[{idx}/{total_todo}] INCOMPLETE {entry.match_id}: {summary.error}")
@@ -797,6 +803,7 @@ def run_batch(
                         error=summary.error,
                         db_path=None,
                         elapsed_s=round(time.perf_counter() - game_t0, 2),
+                        vision_timeouts=int(getattr(summary, "vision_timeouts", 0)),
                     ).as_dict()
                     if on_progress:
                         on_progress(f"[{idx}/{total_todo}] FAILED {entry.match_id}: {summary.error}")
@@ -833,6 +840,7 @@ def run_batch(
                             row_counts=rc,
                             git_commit=eff_gc,
                             git_dirty=eff_gd,
+                            vision_timeouts=int(getattr(summary, "vision_timeouts", 0)),
                         ).as_dict()
                         if on_progress:
                             on_progress(

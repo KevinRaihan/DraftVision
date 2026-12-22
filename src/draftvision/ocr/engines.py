@@ -6,11 +6,13 @@ import atexit
 import os
 import pickle
 import re
+import select
 import struct
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -422,21 +424,30 @@ class AppleVisionEngine:
         confidence_threshold: float = 0.0,
         use_worker: bool = True,
         empty_restart_threshold: int = 12,
+        request_timeout_s: float = 30.0,
+        worker_cmd: Optional[Sequence[str]] = None,
     ) -> None:
         self.recognition_level = recognition_level
         self.unit = unit
         self.confidence_threshold = confidence_threshold
         self.use_worker = use_worker
         self.empty_restart_threshold = max(1, int(empty_restart_threshold))
+        self.request_timeout_s = max(0.05, float(request_timeout_s))
+        self._worker_cmd: Optional[List[str]] = list(worker_cmd) if worker_cmd is not None else None
         self.total_reads: int = 0
         self.empty_reads: int = 0
         self.consecutive_empty_reads: int = 0
         self.restarts: int = 0
+        self.timeouts: int = 0
         self._proc: Optional[subprocess.Popen[bytes]] = None
         atexit.register(self.close)
 
     def _should_use_worker(self) -> bool:
-        if not self.use_worker or sys.platform != "darwin" or os.environ.get("DRAFTVISION_CI_LINUX") == "1":
+        if not self.use_worker:
+            return False
+        if self._worker_cmd is not None:
+            return True
+        if sys.platform != "darwin" or os.environ.get("DRAFTVISION_CI_LINUX") == "1":
             return False
         # Allow unit tests that monkeypatch sys.modules["ocrmac"] to run in-process deterministically.
         mod = sys.modules.get("ocrmac")
@@ -447,15 +458,17 @@ class AppleVisionEngine:
     def _start_worker(self) -> subprocess.Popen[bytes]:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
+        cmd = self._worker_cmd or [sys.executable, "-m", "draftvision.ocr.vision_worker"]
         self._proc = subprocess.Popen(
-            [sys.executable, "-m", "draftvision.ocr.vision_worker"],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            bufsize=0,
         )
         return self._proc
 
-    def close(self) -> None:
+    def close(self, *, force_kill: bool = False) -> None:
         proc = self._proc
         self._proc = None
         if proc is None:
@@ -471,27 +484,52 @@ class AppleVisionEngine:
         except OSError:
             pass
         if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except Exception:
+            if force_kill:
                 try:
                     proc.kill()
                     proc.wait(timeout=1.0)
                 except Exception:
                     pass
+            else:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
 
-    def restart(self) -> None:
-        """Terminate and reset the Vision worker process so the next read gets a fresh Vision session (T-0247)."""
-        self.close()
+    def restart(self, *, force_kill: bool = False) -> None:
+        """Terminate and reset the Vision worker process so the next read gets a fresh Vision session (T-0247, T-0313)."""
+        self.close(force_kill=force_kill)
         self.consecutive_empty_reads = 0
         self.restarts += 1
 
     @staticmethod
-    def _read_exact(stream: Any, n: int) -> bytes:
+    def _read_exact(stream: Any, n: int, *, deadline: Optional[float] = None) -> bytes:
         buf = bytearray()
+        fd: Optional[int] = None
+        if deadline is not None and hasattr(stream, "fileno"):
+            try:
+                fd = int(stream.fileno())
+            except (OSError, ValueError):
+                fd = None
         while len(buf) < n:
-            chunk = stream.read(n - len(buf))
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("vision worker request timed out")
+                if fd is not None:
+                    ready, _, _ = select.select([fd], [], [], remaining)
+                    if not ready:
+                        raise TimeoutError("vision worker request timed out")
+                    chunk = os.read(fd, n - len(buf))
+                else:
+                    chunk = stream.read(n - len(buf))
+            else:
+                chunk = stream.read(n - len(buf))
             if not chunk:
                 return b""
             buf.extend(chunk)
@@ -512,21 +550,27 @@ class AppleVisionEngine:
         for attempt in range(2):
             proc = self._start_worker()
             assert proc.stdin is not None and proc.stdout is not None
+            deadline = time.monotonic() + self.request_timeout_s
             try:
                 proc.stdin.write(struct.pack(">I", len(payload)))
                 proc.stdin.write(payload)
                 proc.stdin.flush()
-                hdr = self._read_exact(proc.stdout, 4)
+                hdr = self._read_exact(proc.stdout, 4, deadline=deadline)
                 if not hdr:
                     raise EOFError("vision worker closed stdout")
                 (resp_len,) = struct.unpack(">I", hdr)
-                resp_bytes = self._read_exact(proc.stdout, resp_len)
+                resp_bytes = self._read_exact(proc.stdout, resp_len, deadline=deadline)
                 if not resp_bytes:
                     raise EOFError("vision worker truncated response")
                 status, data = pickle.loads(resp_bytes)
                 if status != "ok":
                     raise RuntimeError(f"vision worker error: {data}")
                 return [OCRBox(text=t, confidence=c, bbox=b) for t, c, b in data]
+            except TimeoutError:
+                self.timeouts += 1
+                self.restart(force_kill=True)
+                if attempt == 1:
+                    return []
             except Exception:
                 self.restart()
                 if attempt == 1:
