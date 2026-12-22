@@ -275,3 +275,26 @@ def test_t0301_catalog_existence_rejects_unknown_id() -> None:
     del matcher.catalog[9001]
     mpl_cfg = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16.yaml").postgame_items
     assert matcher.classify_slot_crop(blade, 0, mpl_cfg)["state"] == "unread"
+
+
+def test_t0315_single_concrete_frame_with_other_unread_stays_unread() -> None:
+    """T-0315 (M2 #1): an item seen in only 1 frame while the other frame is `unread` must stay `unread`."""
+    from draftvision.ocr.postgame_items import _unread_slot, _vote_slot_across_frames
+
+    cat = _synthetic_catalog()
+    item_frame = {
+        "slot": 0,
+        "state": "item",
+        "equip_id": 9001,
+        "base_equip_id": None,
+        "name": "Solar Edge",
+        "confidence": 0.96,
+    }
+    voted = _vote_slot_across_frames([item_frame, _unread_slot(0)], 0, cat)
+    assert voted["state"] == "unread"
+    assert voted["equip_id"] is None and voted["name"] is None
+
+    # Control: when both frames agree concretely, the item IS accepted.
+    voted_ok = _vote_slot_across_frames([item_frame, dict(item_frame)], 0, cat)
+    assert voted_ok["state"] == "item" and voted_ok["equip_id"] == 9001
+

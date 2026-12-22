@@ -575,3 +575,74 @@ def test_t0300_replay_guard_blocks_all_five_live_tables_after_game_end(tmp_path:
     assert conn.execute("SELECT COUNT(*) FROM vod_item_purchases").fetchone()[0] >= 1
     assert conn.execute("SELECT COUNT(*) FROM vod_minimap_tracks").fetchone()[0] >= 1
     conn.close()
+
+
+def test_t0315_v9_to_v10_migration_preserves_final_items_json(tmp_path: Path) -> None:
+    """T-0315 (M2 #5): migrating a v9 DB to v10 preserves existing `vod_player_postgame.final_items_json` verbatim."""
+    import json
+
+    db_path = tmp_path / "legacy_v9_items.db"
+    # Build a v10 DB first, then downgrade `vod_player_postgame` to real v9 (no `level`, 0..1 TP% check, user_version=9).
+    conn = open_db(db_path)
+    conn.execute("DROP TABLE vod_player_postgame")
+    conn.executescript(
+        """
+        CREATE TABLE vod_player_postgame (
+            match_id TEXT NOT NULL REFERENCES vod_matches(match_id) ON DELETE CASCADE,
+            side TEXT NOT NULL CHECK (side IN ('blue', 'red')),
+            slot INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 4),
+            hero TEXT,
+            kills INTEGER,
+            deaths INTEGER,
+            assists INTEGER,
+            gold INTEGER,
+            gpm REAL,
+            hero_damage INTEGER,
+            damage_taken INTEGER,
+            turret_damage INTEGER,
+            teamfight_participation REAL CHECK (teamfight_participation BETWEEN 0.0 AND 1.0 OR teamfight_participation IS NULL),
+            mvp_score REAL,
+            is_mvp INTEGER,
+            final_items_json TEXT,
+            reconciled_with_hud INTEGER DEFAULT 0,
+            confidence REAL,
+            field_confidences_json TEXT,
+            PRIMARY KEY (match_id, side, slot)
+        );
+        INSERT INTO vod_matches (match_id, schema_version, blue_team, red_team) VALUES ('m_v9_mig', '0.9.0', 'SLW', 'LFX');
+        """
+    )
+    items_payload = json.dumps(
+        [
+            {"slot": 0, "state": "item", "equip_id": 9001, "base_equip_id": None, "name": "Solar Edge", "confidence": 0.97},
+            {"slot": 1, "state": "empty", "equip_id": None, "base_equip_id": None, "name": None, "confidence": 0.95},
+            {"slot": 2, "state": "empty", "equip_id": None, "base_equip_id": None, "name": None, "confidence": 0.95},
+            {"slot": 3, "state": "empty", "equip_id": None, "base_equip_id": None, "name": None, "confidence": 0.95},
+            {"slot": 4, "state": "empty", "equip_id": None, "base_equip_id": None, "name": None, "confidence": 0.95},
+            {"slot": 5, "state": "empty", "equip_id": None, "base_equip_id": None, "name": None, "confidence": 0.95},
+        ]
+    )
+    conn.execute(
+        "INSERT INTO vod_player_postgame (match_id, side, slot, hero, kills, deaths, assists, final_items_json, confidence) "
+        "VALUES ('m_v9_mig', 'blue', 0, 'Starblade', 4, 1, 7, ?, 0.95)",
+        (items_payload,),
+    )
+    conn.execute("PRAGMA user_version = 9")
+    conn.commit()
+    conn.close()
+
+    # Opening triggers `_migrate_v9_to_v10`: user_version becomes 10, `level` exists, and `final_items_json` is preserved!
+    migrated = open_db(db_path)
+    try:
+        assert int(migrated.execute("PRAGMA user_version").fetchone()[0]) == 10
+        row = migrated.execute(
+            "SELECT level, kills, final_items_json FROM vod_player_postgame WHERE match_id = 'm_v9_mig' AND side = 'blue' AND slot = 0"
+        ).fetchone()
+        assert row is not None
+        assert row["level"] is None
+        assert row["kills"] == 4
+        assert row["final_items_json"] == items_payload
+        assert json.loads(row["final_items_json"])[0]["name"] == "Solar Edge"
+    finally:
+        migrated.close()
+

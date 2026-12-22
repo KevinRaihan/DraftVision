@@ -211,3 +211,23 @@ def test_t0303_multiframe_voting_and_mpl_m6_card_parsers() -> None:
     )
     assert res_m6.is_matched and res_m6.matched_slot == 1
     assert res_m6.gpm == 670.0 and res_m6.teamfight_participation is None
+
+
+def test_t0315_mvp_gpm_100_to_2500_bounds_checked_without_duration() -> None:
+    """T-0315 (M2 #4): GPM outside [100..2500] is NULLed even when game_duration_s is unavailable."""
+    from draftvision.ocr.postgame_mvp import validate_mvp_card_stats
+
+    cand = ScoreboardPlayerCandidate(side="blue", slot=0, ign="Zelmar", hero="Starblade", kills=5, deaths=1, assists=8, gold=None)
+    warns: list[str] = []
+
+    g_low, _ = validate_mvp_card_stats(MvpCardReading(gpm=99), cand, game_duration_s=None, gpm_ratio_tol=0.03, qa_warnings=warns)
+    g_high, _ = validate_mvp_card_stats(MvpCardReading(gpm=2501), cand, game_duration_s=None, gpm_ratio_tol=0.03, qa_warnings=warns)
+    g_lo_ok, _ = validate_mvp_card_stats(MvpCardReading(gpm=100), cand, game_duration_s=None, gpm_ratio_tol=0.03, qa_warnings=warns)
+    g_hi_ok, _ = validate_mvp_card_stats(MvpCardReading(gpm=2500), cand, game_duration_s=None, gpm_ratio_tol=0.03, qa_warnings=warns)
+
+    assert g_low is None
+    assert g_high is None
+    assert g_lo_ok == 100.0
+    assert g_hi_ok == 2500.0
+    assert sum("out of bounds [100..2500]" in w for w in warns) == 2
+

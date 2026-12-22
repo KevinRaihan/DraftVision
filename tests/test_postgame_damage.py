@@ -353,3 +353,71 @@ def test_t0314_page_vs_hud_diff_gt_2_nulls_only_that_page_field() -> None:
     assert sum("NULLed page field" in w for w in warns) == 3
     assert sum("logged only" in w for w in warns) == 2
 
+
+def test_t0315_portrait_runner_up_margin_rejects_ambiguous_match() -> None:
+    """T-0315 (M2 #2): portrait row binding must reject high-NCC matches whose margin over runner-up is < min_portrait_margin."""
+    prof = load_profile(REPO_ROOT / "profiles" / "mpl_id_s16.yaml")
+    cfg = prof.postgame_damage
+
+    sb_img = np.full((1080, 1920, 3), 235, dtype=np.uint8)
+    dm_img = np.full((1080, 1920, 3), 235, dtype=np.uint8)
+
+    base = _draw_portrait(0)
+    near_clone = base.copy()
+    # Perturb only a small corner so NCC(base, near_clone) > 0.90 (best_sc >= 0.78, but margin < 0.15).
+    near_clone[:16, :20] = (240, 240, 240)
+
+    _stamp_norm(sb_img, cfg["blue_portrait_x"][0], cfg["portrait_row_ys"][0], cfg["blue_portrait_x"][1], cfg["portrait_row_ys"][0] + cfg["portrait_h"], base)
+    _stamp_norm(sb_img, cfg["blue_portrait_x"][0], cfg["portrait_row_ys"][1], cfg["blue_portrait_x"][1], cfg["portrait_row_ys"][1] + cfg["portrait_h"], near_clone)
+    for j in range(2, 5):
+        _stamp_norm(sb_img, cfg["blue_portrait_x"][0], cfg["portrait_row_ys"][j], cfg["blue_portrait_x"][1], cfg["portrait_row_ys"][j] + cfg["portrait_h"], _draw_portrait(j))
+
+    # On damage page: row 0 shows `base` (ambiguous vs sb[0] and sb[1]), row 2 shows distinct portrait 2.
+    _stamp_norm(dm_img, cfg["blue_portrait_x"][0], cfg["portrait_row_ys"][0], cfg["blue_portrait_x"][1], cfg["portrait_row_ys"][0] + cfg["portrait_h"], base)
+    _stamp_norm(dm_img, cfg["blue_portrait_x"][0], cfg["portrait_row_ys"][2], cfg["blue_portrait_x"][1], cfg["portrait_row_ys"][2] + cfg["portrait_h"], _draw_portrait(2))
+
+    res = read_damage_page(
+        [(100.0, dm_img), (102.0, dm_img.copy())],
+        prof,
+        lambda _: (None, 0.0),
+        scoreboard_frames=[(80.0, sb_img)],
+    )
+    assert ("blue", 0) not in res.players_by_sb_row
+    assert ("blue", 1) not in res.players_by_sb_row
+    assert ("blue", 2) in res.players_by_sb_row
+
+
+def test_t0315_turtle_and_lord_bounds_reject_out_of_range_without_hud() -> None:
+    """T-0315 (M2 #3): `_TEAM_STAT_BOUNDS` rejects turtles > 3 and lords > 15 even when HUD counts are absent."""
+    prof = load_profile(REPO_ROOT / "profiles" / "m6_world.yaml")
+    cfg = prof.postgame_damage
+
+    f1 = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+    f2 = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+    tag_map: Dict[Tuple[int, int, int], Tuple[str, float]] = {
+        (61, 10, 10): ("4", 0.99),   # impossible blue turtles (> 3 -> None)
+        (62, 10, 10): ("3", 0.99),   # valid red turtles (<= 3 -> 3)
+        (63, 10, 10): ("16", 0.99),  # impossible blue lords (> 15 -> None)
+        (64, 10, 10): ("5", 0.99),   # valid red lords (<= 15 -> 5)
+    }
+    cy = cfg["center_stats_y"]
+    ch = cfg["center_stat_h"]
+    bx, rx = cfg["center_blue_x"], cfg["center_red_x"]
+    for fr in (f1, f2):
+        _stamp_tag(fr, bx[0], cy["turtles"], bx[1], cy["turtles"] + ch, (61, 10, 10))
+        _stamp_tag(fr, rx[0], cy["turtles"], rx[1], cy["turtles"] + ch, (62, 10, 10))
+        _stamp_tag(fr, bx[0], cy["lords"], bx[1], cy["lords"] + ch, (63, 10, 10))
+        _stamp_tag(fr, rx[0], cy["lords"], rx[1], cy["lords"] + ch, (64, 10, 10))
+
+    res = read_damage_page(
+        [(100.0, f1), (102.0, f2)],
+        prof,
+        _tag_reader(tag_map),
+        hud_final_counts=None,
+    )
+    assert res.team_stats["pg_blue_turtles"] is None
+    assert res.team_stats["pg_red_turtles"] == 3
+    assert res.team_stats["pg_blue_lords"] is None
+    assert res.team_stats["pg_red_lords"] == 5
+
+
