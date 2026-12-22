@@ -125,6 +125,12 @@ def _in_band(rx: float, band: Optional[Tuple[float, float]]) -> bool:
 
 _EDGE_SINGLE_LETTER_RE = re.compile(r"^[^A-Za-z0-9]*[A-Za-z][^A-Za-z0-9]*$")
 _EDGE_DIGIT_CODE_RE = re.compile(r"^(?:\d{1,3}|[A-Za-z]{1,2}\d+|\d+[A-Za-z]{1,2})$")
+_MULT_X_RE = re.compile(r"(?<=[A-Za-z0-9])\u00d7|\u00d7(?=[A-Za-z0-9])")
+
+
+def _normalize_ign_glyphs(text: str) -> str:
+    """Normalize visual OCR lookalike glyphs inside IGNs (e.g. '×' adjacent to alnum -> 'x', T-0309)."""
+    return _MULT_X_RE.sub("x", text)
 
 
 def _is_edge_role_noise_token(tok: str) -> bool:
@@ -142,7 +148,7 @@ def _is_edge_role_noise_token(tok: str) -> bool:
 
 def _clean_card_label(text: str) -> str:
     """Strip role-icon symbols, digit/code artifacts, and level OCR noise around post-game hero/IGN labels."""
-    s = text.strip()
+    s = _normalize_ign_glyphs(text.strip())
     s = re.sub(r"^[^A-Za-z0-9]+\s*", "", s)
     s = re.sub(r"\s*[^A-Za-z0-9]+$", "", s)
     # Strip isolated leading/trailing role-badge or level artifacts (e.g. 'F1 ZARO', '1Z Dorin', 'V. Morv', 'Corven e'),
@@ -1418,8 +1424,8 @@ _LOOKALIKE_TRANS = str.maketrans({"1": "i", "l": "i", "0": "o"})
 
 
 def _fold_ign_lookalike(text: str) -> str:
-    """Fold case, spaces, punctuation, and 1/I/l, 0/O lookalikes for cross-screen agreement (T-0198)."""
-    norm = re.sub(r"[^a-z0-9]+", "", text.lower())
+    """Fold case, spaces, punctuation, and 1/I/l, 0/O lookalikes for cross-screen agreement (T-0198, T-0309)."""
+    norm = re.sub(r"[^a-z0-9]+", "", _normalize_ign_glyphs(text).lower())
     return norm.translate(_LOOKALIKE_TRANS)
 
 
@@ -1618,28 +1624,44 @@ def reconcile_player_igns(
             any(ch.islower() for ch in (r.ign or ""))
             for r in postgame.rows
         )
+    hud_has_lower = any(
+        any(ch.islower() for ch in raw_h)
+        for raw_list in hud_raw_by_slot.values()
+        for raw_h in raw_list
+    )
 
     source_rank = {"draft": 3, "postgame": 2, "lineup": 1}
 
     def distinct_sources(cl: List[Tuple[str, str, float]]) -> set:
         return {src for src, _, _ in cl}
 
+    def _hud_confirms_ign(side_k: str, slot_k: int, ign_val: str) -> bool:
+        """Return True when a HUD reading for `(side_k, slot_k)` matches `ign_val` folded + space structure."""
+        fi = _fold_ign_lookalike(ign_val)
+        if not fi:
+            return False
+        for raw_h in hud_raw_by_slot.get((side_k, slot_k), ()):
+            if _fold_ign_lookalike(raw_h) == fi and _space_structure_matches(raw_h, ign_val):
+                return True
+        return False
+
     def cluster_sources(side_k: str, slot_k: int, cl: List[Tuple[str, str, float]]) -> set[str]:
         """Return distinct screens confirming `cl`, including HUD when raw text matches folded + space structure (T-0277)."""
         srcs: set[str] = {src for src, _, _ in cl}
-        for raw_h in hud_raw_by_slot.get((side_k, slot_k), ()):
-            fh = _fold_ign_lookalike(raw_h)
-            if not fh:
-                continue
-            if any(
-                _fold_ign_lookalike(ign_m) == fh and _space_structure_matches(raw_h, ign_m)
-                for _, ign_m, _ in cl
-            ):
-                srcs.add("hud")
-                break
+        if any(_hud_confirms_ign(side_k, slot_k, ign_m) for _, ign_m, _ in cl):
+            srcs.add("hud")
         return srcs
 
-    def readings_agree(a: Tuple[str, str, float], b: Tuple[str, str, float]) -> bool:
+    def _is_leading_char_drop(a: str, b: str) -> bool:
+        """Return True when one folded string is strictly the other with its leading character dropped (T-0309)."""
+        return (len(a) == len(b) + 1 and a[1:] == b) or (len(b) == len(a) + 1 and b[1:] == a)
+
+    def readings_agree(
+        side_k: str,
+        slot_k: int,
+        a: Tuple[str, str, float],
+        b: Tuple[str, str, float],
+    ) -> bool:
         _, ign_a, conf_a = a
         _, ign_b, conf_b = b
         fa = _fold_ign_lookalike(ign_a)
@@ -1653,18 +1675,26 @@ def reconcile_player_igns(
         if (
             min(len(fa), len(fb)) >= 4
             and _is_single_edit(fa, fb)
+            and not _is_leading_char_drop(fa, fb)
             and abs(conf_a - conf_b) >= 0.25
             and _space_structure_matches(ign_a, ign_b)
         ):
+            low_ign = ign_a if conf_a < conf_b else ign_b
+            if _hud_confirms_ign(side_k, slot_k, low_ign):
+                return False
             return True
         return False
 
-    def cluster(items: List[Tuple[str, str, float]]) -> List[List[Tuple[str, str, float]]]:
+    def cluster(
+        side_k: str,
+        slot_k: int,
+        items: List[Tuple[str, str, float]],
+    ) -> List[List[Tuple[str, str, float]]]:
         clusters: List[List[Tuple[str, str, float]]] = []
         for item in items:
             matched_idxs = [
                 idx for idx, cl in enumerate(clusters)
-                if any(readings_agree(item, other) for other in cl)
+                if any(readings_agree(side_k, slot_k, item, other) for other in cl)
             ]
             if not matched_idxs:
                 clusters.append([item])
@@ -1686,7 +1716,26 @@ def reconcile_player_igns(
         """True when a reading comes from a screen that is not capitals-only (can tell case and 1/I/l, 0/O apart)."""
         return screen_has_lower.get(it[0], False)
 
-    def pick_from_cluster(cl: List[Tuple[str, str, float]]) -> Tuple[str, float, str]:
+    def _exact_confirming_screens(
+        side_k: str,
+        slot_k: int,
+        sp: str,
+        peers: Sequence[Tuple[str, str, float]],
+    ) -> set[str]:
+        """Return distinct distinguishable screens confirming the exact spelling `sp` (T-0309)."""
+        srcs: set[str] = {src for src, ign_p, _ in peers if ign_p == sp}
+        if hud_has_lower:
+            for raw_h in hud_raw_by_slot.get((side_k, slot_k), ()):
+                if _normalize_ign_glyphs(raw_h.strip()) == sp:
+                    srcs.add("hud")
+                    break
+        return srcs
+
+    def pick_from_cluster(
+        side_k: str,
+        slot_k: int,
+        cl: List[Tuple[str, str, float]],
+    ) -> Tuple[str, float, str, bool]:
         clean_pool = [
             it for it in cl
             if not any(_is_edge_expansion_of(it[1], other[1]) for other in cl if other is not it)
@@ -1725,11 +1774,38 @@ def reconcile_player_igns(
                 ]
                 if l_confirming_caps:
                     best = max(l_confirming_caps, key=rank_key)
+
+        # T-0309: Among distinguishable folded peers, if an exact spelling is confirmed by strictly
+        # more distinguishable screens than `best`'s exact spelling — backed either by >=2 full screens
+        # (draft/lineup/postgame) or by draft + HUD — prefer that multi-screen confirmed spelling.
+        # Single-frame postgame + tiny HUD alone never overrides draft's exact spelling on a lookalike.
+        exact_majority_won = False
+        if can_distinguish_lookalikes(best) and not _has_l_contradiction(best):
+            dist_peers = [
+                it for it in folded_peers
+                if can_distinguish_lookalikes(it) and not _has_l_contradiction(it)
+            ]
+            best_exact_n = len(_exact_confirming_screens(side_k, slot_k, best[1], dist_peers))
+            qualified_winners: List[Tuple[int, Tuple[str, str, float]]] = []
+            for it in dist_peers:
+                srcs_it = _exact_confirming_screens(side_k, slot_k, it[1], dist_peers)
+                non_hud = srcs_it - {"hud"}
+                if (
+                    len(srcs_it) >= 2
+                    and len(srcs_it) > best_exact_n
+                    and (len(non_hud) >= 2 or "draft" in non_hud)
+                ):
+                    qualified_winners.append((len(srcs_it), it))
+            if qualified_winners:
+                top_n = max(n for n, _ in qualified_winners)
+                best = max((it for n, it in qualified_winners if n == top_n), key=rank_key)
+                exact_majority_won = True
+
         spelling = best[1]
         # Confidence always comes from a real reading of the kept exact spelling, never another spelling.
         same = [it for it in pool if it[1] == spelling]
         top_same = max(same, key=lambda it: (it[2], source_rank.get(it[0], 0)))
-        return spelling, round(top_same[2], 4), top_same[0]
+        return spelling, round(top_same[2], 4), top_same[0], exact_majority_won
 
     def _space_confirming_sources(
         side_k: str,
@@ -1755,6 +1831,32 @@ def reconcile_player_igns(
         slot_i = int(slot)
         rd = readings.get((side, slot_i)) or []
         if len(distinct_sources(rd)) < 2:
+            if cur_ign is not None:
+                # T-0309: A name read only on the end-of-game results screen (draft/lineup missed the slot)
+                # is kept only when another screen (HUD) confirms it; otherwise store NULL.
+                if (
+                    cur_src == "postgame"
+                    and len(present_screens) >= 2
+                    and "hud" not in cluster_sources(side, slot_i, rd)
+                ):
+                    conn.execute(
+                        "UPDATE vod_players SET ign = NULL, ign_confidence = NULL, ign_source = NULL "
+                        "WHERE match_id = ? AND side = ? AND slot = ?",
+                        (match_id, side, slot),
+                    )
+                    changed += 1
+                    continue
+                # T-0309: When only one screen in {draft, lineup, postgame} read this slot, a disagreeing
+                # HUD reading on the same slot is a 1-vs-1 cross-screen disagreement -> store NULL.
+                slot_hud = hud_raw_by_slot.get((side, slot_i)) or []
+                if slot_hud and rd and "hud" not in cluster_sources(side, slot_i, rd):
+                    conn.execute(
+                        "UPDATE vod_players SET ign = NULL, ign_confidence = NULL, ign_source = NULL "
+                        "WHERE match_id = ? AND side = ? AND slot = ?",
+                        (match_id, side, slot),
+                    )
+                    changed += 1
+                    continue
             # T-0277: Even when only one screen read this slot (e.g. draft missed and results backfilled,
             # or vice versa), never keep an interior-spaced reading that no other screen confirms when
             # multiple screens exist in the match or when it looks like a letter-read-as-space split.
@@ -1770,23 +1872,24 @@ def reconcile_player_igns(
                     )
                     changed += 1
             continue
-        clusters = cluster(rd)
+        clusters = cluster(side, slot_i, rd)
         clusters.sort(
             key=lambda cl: (len(cluster_sources(side, slot_i, cl)), max(it[2] for it in cl)),
             reverse=True,
         )
         is_majority_override = False
+        exact_majority_won = False
         win_cluster: List[Tuple[str, str, float]] = []
         chosen_ign: Optional[str]
         chosen_conf: Optional[float]
         chosen_src: Optional[str]
         if len(clusters) == 1:
             win_cluster = clusters[0]
-            chosen_ign, chosen_conf, chosen_src = pick_from_cluster(win_cluster)
+            chosen_ign, chosen_conf, chosen_src, exact_majority_won = pick_from_cluster(side, slot_i, win_cluster)
         elif len(cluster_sources(side, slot_i, clusters[0])) > len(cluster_sources(side, slot_i, clusters[1])):
             is_majority_override = True
             win_cluster = clusters[0]
-            chosen_ign, chosen_conf, chosen_src = pick_from_cluster(win_cluster)
+            chosen_ign, chosen_conf, chosen_src, exact_majority_won = pick_from_cluster(side, slot_i, win_cluster)
         else:
             # Real disagreement without a strict multi-source majority: store NULL, never a guess.
             chosen_ign = None
@@ -1824,13 +1927,21 @@ def reconcile_player_igns(
                 )
             )
         )
+        is_exact_spelling_majority = (
+            exact_majority_won
+            and chosen_ign is not None
+            and cur_ign is not None
+            and chosen_ign != cur_ign
+            and _fold_ign_lookalike(chosen_ign) == _fold_ign_lookalike(cur_ign)
+        )
         # Never replace a stored reading with a lower-confidence one (unless a strict multi-source majority
-        # overrode a lone misread, a capitals-only reading is refined by a distinguishable screen, or a real
-        # disagreement cleared it to NULL).
+        # overrode a lone misread, a multi-screen exact spelling overrode a 1-screen lookalike, a capitals-only
+        # reading is refined by a distinguishable screen, or a real disagreement cleared it to NULL).
         if (
             chosen_ign is not None
             and chosen_conf is not None
             and not is_majority_override
+            and not is_exact_spelling_majority
             and not is_caps_refinement
             and cur_ign is not None
             and cur_conf is not None

@@ -1274,5 +1274,188 @@ def test_t0294_chosen_spaced_needs_two_screens_and_agreement_checks_space_struct
     c3.close()
 
 
+def test_t0309_leading_letter_drop_mult_sign_and_hud_confirmation(tmp_path):
+    """T-0309: stop storing dropped-leading-letter / unconfirmed single-screen misreads.
+
+    Covers all 5 rules with made-up names (each fails if its rule is removed):
+    1. Visual '×' (U+00D7) adjacent to letters normalizes to 'x' in card cleaning and folding;
+       standalone '×' between spaces is preserved.
+    2. A leading-character drop ('xVorn' vs 'Vorn') never merges via the low-conf 1-edit rule.
+    3. A HUD-confirmed lower-confidence reading ('Zyve' 0.5 + HUD 'Zyve') is never merged into
+       a different-letter higher-confidence reading ('Kyve' 1.0) via 1-edit.
+    4. Among distinguishable folded lookalikes, an exact spelling confirmed by >=2 distinguishable
+       screens including mixed-case HUD ('vK1r' 0.5 + HUD 'vK1r') beats a 1-screen lookalike ('vkir' 1.0).
+    5. A single-screen results backfill without HUD confirmation stores NULL (kept when HUD confirms);
+       a single-screen draft reading contradicted by HUD stores NULL (kept when HUD agrees).
+    """
+    from draftvision.hud_slots import HudSlotBinding, HudSlotMap
+    from draftvision.ocr.postgame import save_postgame_to_db
+
+    # Rule 1a: _clean_card_label normalizes '×' adjacent to alnum -> 'x', leaves standalone '×' alone.
+    assert _clean_card_label("\u00d7Vorn") == "xVorn"
+    assert _clean_card_label("Kael \u00d7 Vorn") == "Kael \u00d7 Vorn"
+
+    # Rule 1b: HUD '\u00d7Vorn' folds to 'xvorn' and confirms draft 'xVorn' (2 vs 1 over results 'Vorn').
+    c1 = open_db(tmp_path / "r1_mult.db")
+    dr1 = _result("xVorn", 1.0)
+    save_draft_to_db(c1, "m", dr1, vod_time_s=10.0)
+    hud1 = HudSlotMap(bindings={("blue", 0): HudSlotBinding("blue", 0, 0, "xVorn", None, "\u00d7Vorn", 0.95)})
+    reconcile_player_igns(
+        c1, "m", draft=dr1, lineup=None, postgame=_pg("Vorn", 1.0),
+        postgame_slots={("blue", 0): (0, "Vorn")}, hud_slot_map=hud1,
+    )
+    assert _stored(c1) == ("xVorn", 1.0, "draft")
+    c1.close()
+
+    # Rule 2: Leading-character drop ('xVorn' 0.5 vs 'Vorn' 1.0, no HUD) must NOT merge -> NULL.
+    c2 = open_db(tmp_path / "r2_lead_drop.db")
+    dr2 = _result("xVorn", 0.5)
+    save_draft_to_db(c2, "m", dr2, vod_time_s=10.0)
+    reconcile_player_igns(
+        c2, "m", draft=dr2, lineup=None, postgame=_pg("Vorn", 1.0),
+        postgame_slots={("blue", 0): (0, "Vorn")},
+    )
+    assert _stored(c2) == (None, None, None)
+    c2.close()
+
+    # Rule 3: HUD-confirmed 'Zyve' (draft 0.5 + HUD 'Zyve') beats 1-screen 'Kyve' (1.0) 2-vs-1.
+    c3 = open_db(tmp_path / "r3_hud_no_merge.db")
+    dr3 = _result("Zyve", 0.5)
+    save_draft_to_db(c3, "m", dr3, vod_time_s=10.0)
+    hud3 = HudSlotMap(bindings={("blue", 0): HudSlotBinding("blue", 0, 0, "Zyve", None, "Zyve", 0.95)})
+    reconcile_player_igns(
+        c3, "m", draft=dr3, lineup=None, postgame=_pg("Kyve", 1.0),
+        postgame_slots={("blue", 0): (0, "Kyve")}, hud_slot_map=hud3,
+    )
+    assert _stored(c3) == ("Zyve", 0.5, "draft")
+    c3.close()
+
+    # Rule 3 opposite: without HUD, 1-char non-leading typo at 0.5 still merges into 1.0.
+    c3_opp = open_db(tmp_path / "r3_opp.db")
+    dr3_opp = _result("Zyve", 0.5)
+    save_draft_to_db(c3_opp, "m", dr3_opp, vod_time_s=10.0)
+    reconcile_player_igns(
+        c3_opp, "m", draft=dr3_opp, lineup=None, postgame=_pg("Kyve", 1.0),
+        postgame_slots={("blue", 0): (0, "Kyve")},
+    )
+    assert _stored(c3_opp) == ("Kyve", 1.0, "postgame")
+    c3_opp.close()
+
+    # Rule 4a: Multi-screen exact spelling ('vK1r' draft 0.5 + HUD 'vK1r') beats 1-screen 'vkir' (1.0).
+    c4 = open_db(tmp_path / "r4_exact_maj.db")
+    dr4 = _result("vK1r", 0.5)
+    save_draft_to_db(c4, "m", dr4, vod_time_s=10.0)
+    hud4 = HudSlotMap(bindings={("blue", 0): HudSlotBinding("blue", 0, 0, "vK1r", None, "vK1r", 0.95)})
+    reconcile_player_igns(
+        c4, "m", draft=dr4, lineup=None, postgame=_pg("vkir", 1.0),
+        postgame_slots={("blue", 0): (0, "vkir")}, hud_slot_map=hud4,
+    )
+    assert _stored(c4) == ("vK1r", 0.5, "draft")
+    c4.close()
+
+    # Rule 4b: Even if DB already stored 1-screen 'vkir' (1.0), 2-screen exact 'vK1r' (0.5) replaces it.
+    c4b = open_db(tmp_path / "r4_db_guard.db")
+    save_draft_to_db(c4b, "m", _result("vkir", 1.0), vod_time_s=10.0)
+    reconcile_player_igns(
+        c4b, "m", draft=_result("vK1r", 0.5), lineup=None, postgame=_pg("vkir", 1.0),
+        postgame_slots={("blue", 0): (0, "vkir")}, hud_slot_map=hud4,
+    )
+    assert _stored(c4b) == ("vK1r", 0.5, "draft")
+    c4b.close()
+
+    # Rule 4 opposite A: without HUD (1 vs 1 exact screens), higher real confidence 'vkir' (1.0) wins.
+    c4_opp1 = open_db(tmp_path / "r4_opp1.db")
+    save_draft_to_db(c4_opp1, "m", _result("vK1r", 0.5), vod_time_s=10.0)
+    reconcile_player_igns(
+        c4_opp1, "m", draft=_result("vK1r", 0.5), lineup=None, postgame=_pg("vkir", 1.0),
+        postgame_slots={("blue", 0): (0, "vkir")},
+    )
+    assert _stored(c4_opp1) == ("vkir", 1.0, "postgame")
+    c4_opp1.close()
+
+    # Rule 4 opposite B: capitals-only HUD never outvotes a distinguishable mixed-case reading.
+    c4_opp2 = open_db(tmp_path / "r4_opp2.db")
+    save_draft_to_db(c4_opp2, "m", _result("vK1r", 0.5), vod_time_s=10.0)
+    hud_caps = HudSlotMap(bindings={("blue", 0): HudSlotBinding("blue", 0, 0, "VKIR", None, "VKIR", 0.95)})
+    reconcile_player_igns(
+        c4_opp2, "m", draft=_result("vK1r", 0.5), lineup=None, postgame=_pg("VKIR", 1.0),
+        postgame_slots={("blue", 0): (0, "VKIR")}, hud_slot_map=hud_caps,
+    )
+    assert _stored(c4_opp2) == ("vK1r", 0.5, "draft")
+    c4_opp2.close()
+
+    # Rule 4 opposite C: single-frame postgame (0.5) + tiny HUD never overrides draft's exact spelling
+    # on a folded i/l lookalike ('Vexiii' draft 0.5 vs 'Vexili' postgame 0.5 + HUD 'Vexili'), whereas
+    # two full screens ('Vexiii' lineup + postgame) DO override a lone draft lookalike ('Vexili' 1.0).
+    c4_opp3 = open_db(tmp_path / "r4_opp3.db")
+    save_draft_to_db(c4_opp3, "m", _result("Vexiii", 0.5), vod_time_s=10.0)
+    hud_il = HudSlotMap(bindings={("blue", 0): HudSlotBinding("blue", 0, 0, "Vexiii", None, "Vexili", 0.95)})
+    reconcile_player_igns(
+        c4_opp3, "m", draft=_result("Vexiii", 0.5), lineup=None, postgame=_pg("Vexili", 0.5),
+        postgame_slots={("blue", 0): (0, "Vexili")}, hud_slot_map=hud_il,
+    )
+    assert _stored(c4_opp3) == ("Vexiii", 0.5, "draft")
+    c4_opp3.close()
+
+    c4_full2 = open_db(tmp_path / "r4_full2.db")
+    save_draft_to_db(c4_full2, "m", _result("Vexili", 1.0), vod_time_s=10.0)
+    reconcile_player_igns(
+        c4_full2, "m", draft=_result("Vexili", 1.0), lineup=_result("Vexiii", 0.8),
+        postgame=_pg("Vexiii", 0.9), postgame_slots={("blue", 0): (0, "Vexiii")},
+    )
+    assert _stored(c4_full2) == ("Vexiii", 0.9, "postgame")
+    c4_full2.close()
+
+    # Rule 5a: Single-screen results backfill without HUD confirmation -> NULL; with agreeing HUD -> kept.
+    c5a = open_db(tmp_path / "r5_pg_unconfirmed.db")
+    dr5 = _result(None, None, blue_extra={1: ("Talen", 1.0)})
+    save_draft_to_db(c5a, "m", dr5, vod_time_s=10.0)
+    pg5 = PostGameResult(
+        rows=[
+            PostGamePlayerRow("blue", 0, ign="Vorn", kills=2, deaths=1, assists=3, confidence=1.0, field_confidences={"ign": 1.0}),
+            PostGamePlayerRow("blue", 1, ign="Talen", kills=1, deaths=2, assists=4, confidence=1.0, field_confidences={"ign": 1.0}),
+        ],
+        blue_kills=None, red_kills=None, blue_gold=None, red_gold=None,
+        winner_side=None, reconciled_with_hud=None,
+    )
+    pg_slots5 = save_postgame_to_db(c5a, "m", pg5)
+    reconcile_player_igns(c5a, "m", draft=dr5, lineup=None, postgame=pg5, postgame_slots=pg_slots5)
+    assert _stored(c5a, "blue", 0) == (None, None, None)
+    assert _stored(c5a, "blue", 1) == ("Talen", 1.0, "draft")
+    c5a.close()
+
+    # Rule 5a opposite: HUD agrees with single-screen results backfill -> KEPT.
+    c5a_ok = open_db(tmp_path / "r5_pg_confirmed.db")
+    save_draft_to_db(c5a_ok, "m", dr5, vod_time_s=10.0)
+    pg_slots5_ok = save_postgame_to_db(c5a_ok, "m", pg5)
+    hud5_ok = HudSlotMap(bindings={("blue", 0): HudSlotBinding("blue", 0, 0, "Vorn", None, "Vorn", 0.95)})
+    reconcile_player_igns(
+        c5a_ok, "m", draft=dr5, lineup=None, postgame=pg5, postgame_slots=pg_slots5_ok, hud_slot_map=hud5_ok,
+    )
+    assert _stored(c5a_ok, "blue", 0) == ("Vorn", 1.0, "postgame")
+    c5a_ok.close()
+
+    # Rule 5b: Single-screen draft reading contradicted by HUD -> NULL; confirmed by HUD -> KEPT.
+    c5b = open_db(tmp_path / "r5_draft_hud_disagree.db")
+    dr5b = _result("Vorn", 1.0)
+    save_draft_to_db(c5b, "m", dr5b, vod_time_s=10.0)
+    hud5_dis = HudSlotMap(bindings={("blue", 0): HudSlotBinding("blue", 0, 0, "xVorn", None, "\u00d7Vorn", 0.95)})
+    reconcile_player_igns(
+        c5b, "m", draft=dr5b, lineup=None, postgame=_pg(None, None), postgame_slots={}, hud_slot_map=hud5_dis,
+    )
+    assert _stored(c5b, "blue", 0) == (None, None, None)
+    c5b.close()
+
+    c5b_ok = open_db(tmp_path / "r5_draft_hud_agree.db")
+    dr5b_ok = _result("xVorn", 1.0)
+    save_draft_to_db(c5b_ok, "m", dr5b_ok, vod_time_s=10.0)
+    reconcile_player_igns(
+        c5b_ok, "m", draft=dr5b_ok, lineup=None, postgame=_pg(None, None), postgame_slots={}, hud_slot_map=hud5_dis,
+    )
+    assert _stored(c5b_ok, "blue", 0) == ("xVorn", 1.0, "draft")
+    c5b_ok.close()
+
+
+
 
 
