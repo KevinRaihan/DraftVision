@@ -12,8 +12,10 @@ Cross-checks (Rule 21 — each NULLs only the single failing field and has a fai
 3. Level range check (1..15) + cross-page level consistency against scoreboard; disagreement
    NULLs `level` only.
 4. Multi-frame voting across settled damage frames; disagreement across frames NULLs that field.
-5. Game-rules bounds on team stats (towers 0..9, turtles 0..3, lords 0..15, buffs 0..35).
-6. Page towers/turtles/lords vs HUD final counts logged to QA only (never overwrites either).
+5. Game-rules bounds on team stats (towers 0..9, turtles 0..3, lords 0..15, buffs 0..35) plus
+   condensed-digit foreground segmentation & glyph-count check so a single tall '0' cannot read as '10' (T-0314).
+6. Page towers/turtles/lords vs HUD final counts: diffs of 1-2 are logged to QA only (late takes after
+   the last HUD frame), while diffs > 2 NULL only that single page field (never overwriting HUD; T-0314).
 """
 
 from __future__ import annotations
@@ -159,6 +161,89 @@ def _parse_int_str(txt: Optional[str]) -> Optional[int]:
         return None
 
 
+def _segment_condensed_digits(crop_bgr: np.ndarray) -> Tuple[Optional[np.ndarray], int]:
+    """Segment tall condensed center-column digits into a clean black-on-white crop and glyph count (T-0314).
+
+    Removes low-contrast animated background ribbons and peeking edge arrows so single tall '0'
+    glyphs read cleanly and cannot be misread as two-digit numbers like '10'.
+    """
+    h, w = crop_bgr.shape[:2]
+    if h < 12 or w < 12:
+        return (None, 0)
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    x_m = min(4, w // 6)
+    top_bot = np.concatenate([gray[:3, x_m : w - x_m].ravel(), gray[-3:, x_m : w - x_m].ravel()])
+    bg_med = float(np.median(top_bot))
+    if bg_med > 140.0:
+        b, g, r = cv2.split(crop_bgr.astype(np.float32))
+        is_green = (g - np.maximum(r, b)) > 20.0
+        score = bg_med - gray
+        score[is_green] = 0.0
+        thr = max(48.0, min(95.0, float(np.percentile(score, 98)) * 0.48))
+        mask = (score >= thr).astype(np.uint8) * 255
+    else:
+        pos = np.clip(gray - bg_med, 0.0, 255.0)
+        neg = np.clip(bg_med - gray, 0.0, 255.0)
+        y_m = min(4, h // 6)
+        c_pos = float(np.percentile(pos[y_m : h - y_m, x_m : w - x_m], 97))
+        c_neg = float(np.percentile(neg[y_m : h - y_m, x_m : w - x_m], 97))
+        if c_pos >= max(35.0, c_neg * 1.2):
+            mask = (pos >= max(30.0, c_pos * 0.45)).astype(np.uint8) * 255
+        elif c_neg >= 10.0:
+            mask = (neg >= max(8.0, c_neg * 0.45)).astype(np.uint8) * 255
+        else:
+            return (None, 0)
+
+    n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    kept: List[Tuple[int, int, int, int, int]] = []
+    for i in range(1, n_lbl):
+        x, y, bw, bh = (int(stats[i, k]) for k in range(4))
+        if bh < int(h * 0.48) or bh > int(h * 0.94) or bw < 4 or bw > int(w * 0.65):
+            continue
+        if (x <= 1 or (x + bw) >= w - 1) and bw < int(w * 0.20):
+            continue
+        kept.append((x, y, bw, bh, i))
+    if not kept or len(kept) > 2:
+        return (None, 0)
+    kept.sort(key=lambda c: c[0])
+    clean_mask = np.zeros((h, w), dtype=np.uint8)
+    for _, _, _, _, idx in kept:
+        clean_mask[labels == idx] = 255
+    x0 = max(0, min(c[0] for c in kept) - 4)
+    y0 = max(0, min(c[1] for c in kept) - 4)
+    x1 = min(w, max(c[0] + c[2] for c in kept) + 4)
+    y1 = min(h, max(c[1] + c[3] for c in kept) + 4)
+    sub = clean_mask[y0:y1, x0:x1]
+    return (cv2.cvtColor(255 - sub, cv2.COLOR_GRAY2BGR), len(kept))
+
+
+def _has_centered_zero_hole(clean_bgr: np.ndarray) -> bool:
+    """Return True when a single segmented digit has one tall vertically centered interior hole (printed '0')."""
+    gray = cv2.cvtColor(clean_bgr, cv2.COLOR_BGR2GRAY)
+    fg = (gray < 128).astype(np.uint8) * 255
+    ys, xs = np.where(fg > 0)
+    if len(ys) == 0:
+        return False
+    sub = fg[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+    sh, sw = sub.shape
+    if sh < 12 or sw < 6:
+        return False
+    inv = cv2.copyMakeBorder(255 - sub, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=255)
+    nh, _, st, cent = cv2.connectedComponentsWithStats(inv, connectivity=4)
+    ih, iw = inv.shape
+    holes: List[Tuple[float, float]] = []
+    for i in range(1, nh):
+        hx, hy, hw, hh, ha = (int(st[i, k]) for k in range(5))
+        if hx > 0 and hy > 0 and (hx + hw) < iw and (hy + hh) < ih and ha >= 10:
+            cy_frac = (float(cent[i][1]) - 1.0) / float(sh)
+            hh_frac = float(hh) / float(sh)
+            holes.append((cy_frac, hh_frac))
+    if len(holes) != 1:
+        return False
+    cy_frac, hh_frac = holes[0]
+    return (0.40 <= cy_frac <= 0.60) and (hh_frac >= 0.48)
+
+
 def _ocr_center_stat(
     crop_bgr: np.ndarray,
     text_reader: TextReader,
@@ -178,8 +263,34 @@ def _ocr_center_stat(
             return val
         return None
 
-    # MPL tall condensed center numerals: de-condense across 3 horizontal scales with clean median bg padding
-    # and require unanimous agreement across every scale that reads cleanly.
+    # MPL tall condensed center numerals (T-0314):
+    # 1. Clean segmented black-on-white pass eliminates background ribbons/arrows and enforces
+    #    digit count == segmented glyph count so a single tall '0' can never read as '10'.
+    clean, n_glyphs = _segment_condensed_digits(crop_bgr)
+    if clean is not None and n_glyphs > 0:
+        clean_reads: List[int] = []
+        zero_soft_hits = 0
+        for fx, fy in ((1.2, 1.0), (1.4, 1.0), (1.7, 1.0)):
+            up = cv2.resize(clean, None, fx=fx, fy=fy, interpolation=cv2.INTER_CUBIC)
+            up = cv2.GaussianBlur(up, (3, 3), 0.6)
+            pad = cv2.copyMakeBorder(up, 16, 16, 24, 24, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+            t, c = text_reader(pad)
+            if not t:
+                continue
+            ts = t.strip().replace("O", "0").replace("o", "0")
+            if c >= 0.65 and ts.isdigit() and len(ts) == n_glyphs:
+                v = int(ts)
+                if lo <= v <= hi:
+                    clean_reads.append(v)
+            if n_glyphs == 1 and c >= 0.45 and ts == "0":
+                zero_soft_hits += 1
+        if len(clean_reads) >= 2 and len(set(clean_reads)) == 1:
+            return clean_reads[0]
+        if n_glyphs == 1 and lo <= 0 <= hi and zero_soft_hits >= 2 and _has_centered_zero_hole(clean):
+            return 0
+
+    # 2. Fallback to raw multi-scale de-condensed OCR, requiring >= 2 agreeing scales and
+    #    matching segmented glyph count when segmentation succeeded.
     reads: List[int] = []
     for fx, fy in ((1.8, 1.2), (2.2, 1.2), (2.6, 1.2)):
         up = cv2.resize(crop_bgr, None, fx=fx, fy=fy, interpolation=cv2.INTER_CUBIC)
@@ -190,12 +301,12 @@ def _ocr_center_stat(
         if t and c >= 0.72:
             ts = t.strip().replace("O", "0").replace("o", "0")
             if ts.isdigit() and len(ts) <= 2:
+                if n_glyphs > 0 and len(ts) != n_glyphs:
+                    continue
                 v = int(ts)
                 if lo <= v <= hi:
                     reads.append(v)
-    if not reads:
-        return None
-    if len(set(reads)) == 1:
+    if len(reads) >= 2 and len(set(reads)) == 1:
         return reads[0]
     return None
 
@@ -459,11 +570,19 @@ def cross_check_levels(
 
 
 def compare_team_stats_with_hud(
-    team_stats: Mapping[str, Optional[int]],
+    team_stats: Dict[str, Optional[int]],
     hud_final_counts: Optional[Mapping[str, Optional[int]]],
     qa_warnings: List[str],
+    *,
+    max_hud_diff: int = 2,
 ) -> None:
-    """Log any disagreement between damage-page towers/turtles/lords and HUD final counts (never overwrite either)."""
+    """Compare damage-page towers/turtles/lords against HUD final counts (T-0314).
+
+    - Differences of 1..`max_hud_diff` (default 2) are logged to QA only (late takes after the
+      final HUD sample); neither page nor HUD is overwritten.
+    - Differences strictly greater than `max_hud_diff` NULL ONLY that single damage-page field
+      (Rule 21), never touching the HUD counts or other team-stat fields.
+    """
     if not hud_final_counts:
         return
     pairs = (
@@ -478,9 +597,17 @@ def compare_team_stats_with_hud(
         pg_v = team_stats.get(pg_col)
         hud_v = hud_final_counts.get(hud_col)
         if pg_v is not None and hud_v is not None and int(pg_v) != int(hud_v):
-            qa_warnings.append(
-                f"postgame_damage vs HUD diff ({label}): page={pg_v} vs hud={hud_v} (logged only)"
-            )
+            diff = abs(int(pg_v) - int(hud_v))
+            if diff > max_hud_diff:
+                team_stats[pg_col] = None
+                qa_warnings.append(
+                    f"postgame_damage vs HUD diff ({label}): page={pg_v} vs hud={hud_v} "
+                    f"(diff={diff} > {max_hud_diff}); NULLed page field"
+                )
+            else:
+                qa_warnings.append(
+                    f"postgame_damage vs HUD diff ({label}): page={pg_v} vs hud={hud_v} (logged only)"
+                )
 
 
 def read_damage_page(

@@ -241,5 +241,115 @@ def test_t0302_multiframe_disagreement_team_bounds_and_hud_qa_log_only() -> None
 
     # Direct compare_team_stats_with_hud check:
     w2 = []
-    compare_team_stats_with_hud({"pg_red_lords": 2}, {"red_lords": 1}, w2)
+    ts_small = {"pg_red_lords": 2}
+    compare_team_stats_with_hud(ts_small, {"red_lords": 1}, w2)
+    assert ts_small["pg_red_lords"] == 2
     assert len(w2) == 1 and "red lords" in w2[0]
+
+
+def _draw_synthetic_tall_zero(*, with_ribbon_and_arrow: bool = True) -> np.ndarray:
+    """Draw a synthetic tall condensed '0' (64x66) with optional grey ribbon and left green arrow."""
+    crop = np.full((66, 64, 3), 235, dtype=np.uint8)
+    if with_ribbon_and_arrow:
+        # Faint grey animated silk ribbon across left side of background
+        cv2.line(crop, (10, 0), (20, 65), (195, 195, 195), 7)
+        # Green indicator arrow peeking in on the left edge
+        cv2.fillPoly(crop, [np.array([[0, 26], [6, 33], [0, 40]], dtype=np.int32)], (50, 190, 60))
+    # Tall condensed dark-charcoal '0' (18x48 with centered interior hole)
+    cv2.rectangle(crop, (24, 9), (42, 57), (45, 45, 45), -1)
+    cv2.rectangle(crop, (29, 16), (37, 50), (235, 235, 235), -1)
+    return crop
+
+
+def _draw_synthetic_two_digit_ten() -> np.ndarray:
+    """Draw a synthetic two-digit condensed '10' (64x66) with two distinct tall glyphs."""
+    crop = np.full((66, 64, 3), 235, dtype=np.uint8)
+    # Glyph 1: '1'
+    cv2.rectangle(crop, (14, 9), (22, 57), (45, 45, 45), -1)
+    # Glyph 2: '0'
+    cv2.rectangle(crop, (32, 9), (50, 57), (45, 45, 45), -1)
+    cv2.rectangle(crop, (37, 16), (45, 50), (235, 235, 235), -1)
+    return crop
+
+
+def test_t0314_condensed_tall_zero_reads_zero_and_never_becomes_10() -> None:
+    """T-0314: single tall condensed '0' rejects hallucinated '10', rejects 1-scale flukes, and reads 0 cleanly."""
+    from draftvision.ocr.postgame_damage import _has_centered_zero_hole, _ocr_center_stat, _segment_condensed_digits
+
+    zero_crop = _draw_synthetic_tall_zero(with_ribbon_and_arrow=True)
+    clean, n_glyphs = _segment_condensed_digits(zero_crop)
+    assert clean is not None and n_glyphs == 1
+    assert _has_centered_zero_hole(clean) is True
+
+    # 1. OCR hallucinating '10' on a 1-glyph tall '0' MUST be rejected (never stored as 10!).
+    assert _ocr_center_stat(zero_crop, lambda _: ("10", 0.96), condensed=True, bounds=(0, 15)) is None
+
+    # 2. Single-scale fluke (only 1 of 3 scales reads a digit) MUST be rejected in both clean and raw fallback paths.
+    calls = {"n": 0}
+
+    def _one_scale_only(_img: np.ndarray) -> Tuple[Optional[str], float]:
+        calls["n"] += 1
+        return ("3", 0.90) if calls["n"] == 1 else (None, 0.0)
+
+    assert _ocr_center_stat(zero_crop, _one_scale_only, condensed=True, bounds=(0, 15)) is None
+
+    flat_crop = np.full((66, 64, 3), 80, dtype=np.uint8)
+    raw_calls = {"n": 0}
+
+    def _raw_one_scale(_img: np.ndarray) -> Tuple[Optional[str], float]:
+        raw_calls["n"] += 1
+        return ("5", 0.90) if raw_calls["n"] == 1 else (None, 0.0)
+
+    assert _ocr_center_stat(flat_crop, _raw_one_scale, condensed=True, bounds=(0, 15)) is None
+
+    # 3. Clean tall '0' with soft OCR confirmation ('0' at 0.55 across >= 2 scales) + centered hole reads 0.
+    assert _ocr_center_stat(zero_crop, lambda _: ("0", 0.55), condensed=True, bounds=(0, 15)) == 0
+
+    # 4. Genuine two-digit '10' (2 tall glyphs) IS accepted as 10 when OCR agrees across scales.
+    ten_crop = _draw_synthetic_two_digit_ten()
+    clean10, n10 = _segment_condensed_digits(ten_crop)
+    assert clean10 is not None and n10 == 2
+    assert _ocr_center_stat(ten_crop, lambda _: ("10", 0.95), condensed=True, bounds=(0, 35)) == 10
+
+
+def test_t0314_page_vs_hud_diff_gt_2_nulls_only_that_page_field() -> None:
+    """T-0314: page tower/turtle/lord count differing from HUD final count by > 2 NULLs only that page field."""
+    team_stats: Dict[str, Optional[int]] = {
+        "pg_blue_towers": 9,       # vs HUD 6 -> diff 3 > 2 -> NULL
+        "pg_red_towers": 8,        # vs HUD 7 -> diff 1 <= 2 -> KEEP
+        "pg_blue_turtles": 2,      # vs HUD 2 -> diff 0 -> KEEP
+        "pg_red_turtles": 3,       # vs HUD 0 -> diff 3 > 2 -> NULL
+        "pg_blue_lords": 3,        # vs HUD 1 -> diff 2 <= 2 -> KEEP (boundary!)
+        "pg_red_lords": 10,        # vs HUD 0 -> diff 10 > 2 -> NULL
+        "pg_blue_orange_buffs": 12,  # buffs not compared to HUD -> KEEP
+    }
+    hud_counts: Dict[str, Optional[int]] = {
+        "blue_turrets": 6,
+        "red_turrets": 7,
+        "blue_turtles": 2,
+        "red_turtles": 0,
+        "blue_lords": 1,
+        "red_lords": 0,
+    }
+    warns: list[str] = []
+    compare_team_stats_with_hud(team_stats, hud_counts, warns)
+
+    assert team_stats["pg_blue_towers"] is None
+    assert team_stats["pg_red_turtles"] is None
+    assert team_stats["pg_red_lords"] is None
+    assert team_stats["pg_red_towers"] == 8
+    assert team_stats["pg_blue_turtles"] == 2
+    assert team_stats["pg_blue_lords"] == 3
+    assert team_stats["pg_blue_orange_buffs"] == 12
+    # HUD dict itself must never be mutated.
+    assert hud_counts == {
+        "blue_turrets": 6,
+        "red_turrets": 7,
+        "blue_turtles": 2,
+        "red_turtles": 0,
+        "blue_lords": 1,
+        "red_lords": 0,
+    }
+    assert sum("NULLed page field" in w for w in warns) == 3
+    assert sum("logged only" in w for w in warns) == 2
+
