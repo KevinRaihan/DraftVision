@@ -535,6 +535,33 @@ class AppleVisionEngine:
             buf.extend(chunk)
         return bytes(buf)
 
+    @staticmethod
+    def _write_all(stream: Any, data: bytes, *, deadline: float) -> None:
+        """Write `data` to the worker's stdin, never blocking past `deadline` (T-0330).
+
+        A worker that hangs before reading its input fills the pipe, and a blocking write would then wait forever.
+        """
+        fd: Optional[int] = None
+        if hasattr(stream, "fileno"):
+            try:
+                fd = int(stream.fileno())
+            except (OSError, ValueError):
+                fd = None
+        if fd is None:
+            stream.write(data)
+            stream.flush()
+            return
+        os.set_blocking(fd, False)
+        view = memoryview(data)
+        while view:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0 or not select.select([], [fd], [], remaining)[1]:
+                raise TimeoutError("vision worker request timed out")
+            try:
+                view = view[os.write(fd, view) :]
+            except BlockingIOError:
+                continue
+
     def _read_boxes_in_worker(self, crop_bgr: np.ndarray, *, upscale: float) -> List[OCRBox]:
         contig = np.ascontiguousarray(crop_bgr)
         req = {
@@ -552,9 +579,7 @@ class AppleVisionEngine:
             assert proc.stdin is not None and proc.stdout is not None
             deadline = time.monotonic() + self.request_timeout_s
             try:
-                proc.stdin.write(struct.pack(">I", len(payload)))
-                proc.stdin.write(payload)
-                proc.stdin.flush()
+                self._write_all(proc.stdin, struct.pack(">I", len(payload)) + payload, deadline=deadline)
                 hdr = self._read_exact(proc.stdout, 4, deadline=deadline)
                 if not hdr:
                     raise EOFError("vision worker closed stdout")
