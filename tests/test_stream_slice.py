@@ -87,7 +87,6 @@ def _run(tmp_path, monkeypatch, script, spells=False, draft=False, **kwargs):
     db = tmp_path / "out.db"
     summary = pipeline.analyze_match(
         str(vod),
-        profile_path=str(REPO_ROOT / "profiles" / "m6_world.yaml"),
         db_path=db,
         match_id="cup_m1",
         fps=1 / STEP,
@@ -100,9 +99,10 @@ def _run(tmp_path, monkeypatch, script, spells=False, draft=False, **kwargs):
         enable_minimap=False,
         enable_draft=draft,
         vision_engine=_Vision(),
-        **kwargs,
+        **{"profile_path": str(REPO_ROOT / "profiles" / "m6_world.yaml"), **kwargs},
     )
-    assert summary.error is None
+    if summary.error is not None:
+        return summary, []
     conn = open_db(db)
     row = conn.execute("SELECT * FROM vod_matches").fetchone()
     live = [

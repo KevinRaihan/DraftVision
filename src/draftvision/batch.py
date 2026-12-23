@@ -115,6 +115,7 @@ class BatchGameResult:
     git_commit: Optional[str] = None
     git_dirty: Optional[int] = None
     vision_timeouts: int = 0
+    unknown_layout: bool = False
 
     def as_dict(self) -> Dict:
         return asdict(self)
@@ -139,6 +140,7 @@ class BatchRunSummary:
     stop_reason: Optional[str] = None
     commits: Dict[str, int] = field(default_factory=dict)
     vision_timeouts: int = 0
+    unknown_layouts: Dict[str, List[str]] = field(default_factory=dict)  # stage -> games no profile could read
 
     def as_dict(self) -> Dict:
         return asdict(self)
@@ -465,6 +467,7 @@ def _build_summary(
     failed_games: List[Dict[str, Optional[str]]] = []
     commits: Dict[str, int] = {}
     total_vision_timeouts = 0
+    unknown_layouts: Dict[str, List[str]] = {}
 
     for entry in entries:
         rec = manifest.get(entry.match_id)
@@ -472,6 +475,8 @@ def _build_summary(
             pending += 1
             continue
         total_vision_timeouts += int(rec.get("vision_timeouts") or 0)
+        if rec.get("unknown_layout"):
+            unknown_layouts.setdefault(entry.stage or "unknown stage", []).append(entry.match_id)
         st = str(rec.get("status") or "")
         if st == "ok":
             ok += 1
@@ -512,6 +517,7 @@ def _build_summary(
         out_dir=str(out_dir),
         commits=dict(sorted(commits.items())),
         vision_timeouts=total_vision_timeouts,
+        unknown_layouts=unknown_layouts,
     )
 
 
@@ -921,9 +927,11 @@ def run_batch(
                         db_path=None,
                         elapsed_s=round(time.perf_counter() - game_t0, 2),
                         vision_timeouts=int(getattr(summary, "vision_timeouts", 0)),
+                        unknown_layout=summary.unknown_layout,
                     ).as_dict()
                     if on_progress:
-                        on_progress(f"[{idx}/{total_todo}] FAILED {entry.match_id}: {summary.error}")
+                        what = "UNKNOWN LAYOUT" if summary.unknown_layout else "FAILED"
+                        on_progress(f"[{idx}/{total_todo}] {what} {entry.match_id}: {summary.error}")
                 else:
                     if not _is_valid_finished_db(tmp_db, entry.match_id):
                         tmp_db.unlink(missing_ok=True)

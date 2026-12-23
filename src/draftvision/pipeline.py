@@ -145,6 +145,7 @@ class MatchAnalysisSummary:
     vision_retries: int = 0
     vision_timeouts: int = 0
     incomplete: bool = False
+    unknown_layout: bool = False  # live play was seen, but no profile could read its top bar (T-0179)
     minimap_analytics: Optional[Dict[str, object]] = None
     heroes_unseen: Optional[List[str]] = None
     git_commit: Optional[str] = None
@@ -851,6 +852,7 @@ def analyze_match(
     frames_decoded = 0
     valid_gameplay_frames = 0
     minimap_live_frames = 0
+    unmatched_live_frames = 0
     hud_fit_frames = 0
     last_game_index = 0
     last_draft_vod_s = -999.0
@@ -1556,7 +1558,7 @@ def analyze_match(
     for frame in stream_frames(vod, fps=fps, start_s=start_s, duration_s=duration_s):
         frames_decoded += 1
         if profile is None and registry is not None:
-            matched, _ = detect_profile_from_frame(
+            matched, tried = detect_profile_from_frame(
                 frame.image_bgr,
                 registry,
                 rapid_engine=rapid,
@@ -1566,6 +1568,7 @@ def analyze_match(
                 title=title,
             )
             if matched is None:
+                unmatched_live_frames += any(t.has_minimap for t in tried)
                 if (frame.vod_time_s - last_buf_vod_s) >= pre_profile_interval_s:
                     if len(pre_profile_buffer) >= pre_profile_max_frames:
                         pre_profile_buffer.pop(0)
@@ -1960,6 +1963,7 @@ def analyze_match(
             vision_retries=vision_retries,
             vision_timeouts=vision_timeouts,
             incomplete=False,
+            unknown_layout=max(minimap_live_frames, unmatched_live_frames) >= 5,
             error=layout_error or "No layout profile resolved",
         )
 
