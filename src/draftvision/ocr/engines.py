@@ -435,6 +435,43 @@ def _lone_shapes(crop_bgr: np.ndarray) -> Iterator[np.ndarray]:
             yield labels[y : y + h, x : x + w] == tall[0][1]
 
 
+def digits_before_colon(clock_bgr: np.ndarray) -> Optional[int]:
+    """Count the digits printed left of a clock's colon, or None when no colon stands out (T-0322).
+
+    Line readers take the two bars of an 11 for a single 1, which turns 11:25 into 1:25.
+    """
+    if clock_bgr is None or clock_bgr.size == 0:
+        return None
+    gray = cv2.cvtColor(clock_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+    height, width = gray.shape
+    middle, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # The bars of an 11 can touch, so each side is also cut closer to its own color.
+    bright = float(np.median(gray[gray > middle])) if (gray > middle).any() else middle
+    dark = float(np.median(gray[gray <= middle]))
+    found: List[int] = []
+    for ink in (gray > middle, gray <= middle, gray > (middle + bright) / 2, gray <= (middle + dark) / 2):
+        count, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=4)
+        shapes = [
+            tuple(int(v) for v in stats[i][:4])
+            for i in range(1, count)
+            if stats[i][0] > 0 and stats[i][0] + stats[i][2] < width and stats[i][3] < height
+        ]
+        tallest = max((h for _, _, _, h in shapes), default=0)
+        digits = [s for s in shapes if s[3] >= 0.8 * tallest and s[3] >= 0.35 * height]
+        dots = [s for s in shapes if s[3] <= 0.4 * tallest]
+        for x, y, w, h in dots:
+            # The other dot of the colon is right above or below, about as large, with digits on both sides.
+            twin = any(
+                abs(x2 - x) <= 0.5 * w + 2 and y2 > y + h and 0.5 <= (w2 * h2) / (w * h) <= 2.0 for x2, y2, w2, h2 in dots
+            )
+            left = [d for d in digits if d[0] + d[2] <= x + 0.5 * w]
+            right = [d for d in digits if d[0] >= x + 0.5 * w]
+            if twin and left and len(right) == 2:
+                found.append(len(left))
+    return max(found, default=None)
+
+
 def lone_ink(crop_bgr: np.ndarray) -> Optional[np.ndarray]:
     """Return a mask of the dark digit in a crop that holds one on a light bar, or None (T-0322)."""
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)

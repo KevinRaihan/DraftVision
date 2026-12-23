@@ -19,6 +19,7 @@ from draftvision.ocr.engines import (
     parse_game_clock,
     parse_gold_value,
     read_lone_digit,
+    digits_before_colon,
     lone_ink,
     read_lone_seven,
     read_lone_zero,
@@ -26,6 +27,9 @@ from draftvision.ocr.engines import (
 from draftvision.profiles import LayoutProfile
 from draftvision.scene import SceneDecision
 
+
+# A clock with one digit left of the colon. Some broadcasts print 1:25, so it can be right.
+_ONE_MINUTE_RE = re.compile(r"^\s*[1Il]\s*:")
 
 @dataclass(frozen=True)
 class HUDFrameReading:
@@ -298,7 +302,17 @@ class HUDReader:
         t2_txt, t2_conf = self.rapid.read_line(clock_crop)
         self.tier2_hits += 1
         parsed = parse_game_clock(t2_txt)
+        if parsed is not None and _ONE_MINUTE_RE.match(t2_txt or "") and self._is_minute_eleven(clock_crop, parsed):
+            parsed += 600.0
         return (parsed, t2_conf if parsed is not None else 0.0)
+
+    def _is_minute_eleven(self, clock_crop: np.ndarray, parsed: float) -> bool:
+        """Whether a clock read as 1:25 is an 11:25 whose two bars were taken for a single 1 (T-0322)."""
+        if digits_before_colon(clock_crop) == 2:
+            return True
+        # Slanted bars can touch. Stretched, they are read apart; a real 1:25 still reads the same.
+        stretched = cv2.resize(clock_crop, None, fx=1.5, fy=1.0, interpolation=cv2.INTER_CUBIC)
+        return parse_game_clock(self.rapid.read_line(stretched)[0]) == parsed + 600.0
 
     def _read_pair_int(
         self,
