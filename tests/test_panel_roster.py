@@ -78,6 +78,14 @@ def test_a_hero_needs_a_clear_match_in_two_frames(scores, hero):
     assert _one(roster, "red", 4).hero == "Hero9"
 
 
+def test_capitals_do_not_split_the_name_vote():
+    roster = PanelRoster()
+    for name in ("RAVEN", "Raven", "raven", "Raven", "other", "other"):
+        _look(roster, names={("blue", 0): [(name, 0.9 if name == "RAVEN" else 0.5)]})
+    player = _one(roster)
+    assert (player.ign, player.ign_confidence) == ("Raven", 0.6)  # the spelling seen most, all four votes counted
+
+
 def test_a_hero_claimed_by_two_panels_goes_to_neither():
     roster = PanelRoster()
     scores = [{"Morva": 0.9}, {"Morva": 0.95}, *({f"Hero{i}": 0.95} for i in range(8))]

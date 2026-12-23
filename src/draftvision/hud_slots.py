@@ -602,10 +602,13 @@ class PanelRoster:
     def _settled(cls, votes: Sequence[Tuple[str, float]]) -> Tuple[Optional[str], Optional[float]]:
         if not votes:
             return (None, None)
-        value, n = Counter(v for v, _ in votes).most_common(1)[0]
+        # A broadcast can print a name in capitals on one panel design and as typed on the next.
+        folded, n = Counter(v.casefold() for v, _ in votes).most_common(1)[0]
         if n < cls.MIN_VOTES or 2 * n <= len(votes):
             return (None, None)
-        return (value, round(sum(c for v, c in votes if v == value) / n, 4))
+        same = [(v, c) for v, c in votes if v.casefold() == folded]
+        value = Counter(v for v, _ in same).most_common(1)[0][0]
+        return (value, round(sum(c for _, c in same) / n, 4))
 
     def observe(
         self,

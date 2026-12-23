@@ -7,6 +7,9 @@ stages:
   - "MSC/2026/Wildcard"
   - "MLBB Women's International/2026/Knockout Stage"  # no frames seen; same season as the others
 rois:
+  hud_cards:  # the redrawn panels print names right up to both edges of the screen
+    blue_strip: [0.0000, 0.2963, 0.1094, 0.4444]
+    red_strip: [0.8906, 0.2963, 0.1094, 0.4444]
   top_bar:
     game_clock: [0.4802, 0.1046, 0.0406, 0.0278]
     blue_gold: [0.2010, 0.0028, 0.0411, 0.0324]
