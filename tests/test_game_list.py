@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import csv
 import json
 import sqlite3
 
 import pytest
 
-from draftvision.batch import load_match_list
+from draftvision.batch import load_match_list, slice_window
 from draftvision.game_list import build_game_list, page_links, parse_video_link, summarize_game_list, write_game_list
 
 A, B, C, D, E, F = ("aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd", "eeeeeeeeeee", "f-f_fffffff")
@@ -122,16 +121,27 @@ def test_other_tiers_are_left_out_but_still_count_as_sharing_a_video(tmp_path):
     assert (game.tier, game.status) == (2, "shared_no_time")
 
 
-def test_batch_reads_single_videos_and_refuses_a_game_inside_a_stream(tmp_path):
-    content = _match(_map(f"https://youtu.be/{A}")) + _match(_map(f"https://youtu.be/{B}?t=700"))
-    db, pages = _setup(tmp_path, content, [(1, 1, 1, None), (2, 1, 1, None)])
-    single, timed = build_game_list(db, pages)
-    (entry,) = load_match_list(write_game_list([single], tmp_path / "out" / "single.csv"))
-    assert (entry.match_id, entry.source, entry.profile) == (
-        "Krell_Cup_2_M1_G1", f"https://www.youtube.com/watch?v={A}", "auto",
+def test_batch_reads_single_videos_whole_and_streamed_games_as_a_slice(tmp_path):
+    content = _match(_map(f"https://youtu.be/{A}")) + _match(
+        _map(f"https://youtu.be/{B}?t=700"), _map(f"https://youtu.be/{B}?t=2500")
     )
-    timed_csv = write_game_list([timed], tmp_path / "timed.csv")
-    with timed_csv.open(encoding="utf-8", newline="") as handle:
-        assert next(csv.DictReader(handle))["start_s"] == "700"
-    with pytest.raises(ValueError, match="inside a longer video"):
-        load_match_list(timed_csv)
+    db, pages = _setup(tmp_path, content, [(1, 1, 1, 900), (2, 1, 1, 900), (2, 2, 1, None)])
+    listed = write_game_list(build_game_list(db, pages), tmp_path / "out" / "games.csv")
+    single, first, last = load_match_list(listed)
+    assert (single.match_id, single.source, single.profile, single.window) == (
+        "Krell_Cup_2_M1_G1", f"https://www.youtube.com/watch?v={A}", "auto", None,
+    )
+    assert first.window == (400.0, 2500.0)  # 5 min of lead, a 15 min game, and slack up to the next start
+    assert last.window == (2200.0, 7300.0)  # length unknown: room for the longest games
+
+
+@pytest.mark.parametrize(
+    ("start", "following", "length", "expected"),
+    [
+        (100.0, None, 900.0, (0.0, 3400.0)),  # never before the video starts
+        (5000.0, 6200.0, 900.0, (4700.0, 6200.0)),  # never past the next game's start time
+        (5000.0, 9000.0, 900.0, (4700.0, 8300.0)),
+    ],
+)
+def test_slice_window_stays_inside_its_game(start, following, length, expected):
+    assert slice_window(start, following, length) == expected

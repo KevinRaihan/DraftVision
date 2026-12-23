@@ -8,7 +8,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -692,13 +692,21 @@ def analyze_match(
     region: Optional[str] = None,
     season: Optional[str] = None,
     title: Optional[str] = None,
+    source_url: Optional[str] = None,
+    source_start_s: Optional[float] = None,
+    linked_at_s: Optional[float] = None,
     vision_engine: Optional[AppleVisionEngine] = None,
     rapid_engine: Optional[RapidOCREngine] = None,
     _initial_profile: Optional[LayoutProfile] = None,
     _auto_registry: Optional[Dict[str, LayoutProfile]] = None,
     _tried_profiles: Optional[Sequence[str]] = None,
 ) -> MatchAnalysisSummary:
-    """Single-pass full-match VOD analyzer decoding video ONCE across all telemetry stages."""
+    """Single-pass full-match VOD analyzer decoding video ONCE across all telemetry stages.
+
+    `source_url` is the published video when `vod` is a downloaded copy. `source_start_s` says `vod` is a slice
+    cut from that second of it, so the end of `vod` is not the end of the broadcast. `linked_at_s` is the
+    second of `vod` the game is published at; play that ended before it belongs to an earlier game (T-0334).
+    """
     t0 = time.perf_counter()
     rapid = rapid_engine or RapidOCREngine()
     vision_proxy: Optional[_TrackedVisionEngine] = (
@@ -1140,6 +1148,43 @@ def analyze_match(
             if vision_incomplete_error is not None:
                 return
 
+    def _forget_game() -> None:
+        """Drop everything read so far, as if the next frame were the first one of the game."""
+        nonlocal lineup_result, postgame_result, best_postgame_filled, draft_players, slot_map
+        nonlocal valid_gameplay_frames, minimap_live_frames, hud_fit_frames, last_game_index, last_draft_vod_s
+        nonlocal last_lineup_vod_s, last_postgame_try_s, last_slot_map_try_s, slot_map_attempts, last_hud_portrait_try_s
+        nonlocal hud_portrait_attempts, top_bar_tag_samples, last_top_bar_tag_try_s, game_ended_at_vod_s, first_postgame_vod_s
+        raw_hud_frames.clear()
+        all_spell_events.clear()
+        all_item_events.clear()
+        all_minimap_tracks.clear()
+        all_turret_events.clear()
+        draft_results.clear()
+        tail_draft_frames.clear()
+        hud_portrait_heroes.clear()
+        lineup_result = None
+        postgame_result = None
+        best_postgame_filled = 0
+        draft_players = list(initial_draft_players)
+        slot_map = HudSlotMap({})
+        valid_gameplay_frames = 0
+        minimap_live_frames = 0
+        hud_fit_frames = 0
+        last_game_index = 0
+        last_draft_vod_s = -999.0
+        last_lineup_vod_s = -999.0
+        last_postgame_try_s = -999.0
+        last_slot_map_try_s = -999.0
+        slot_map_attempts = 0
+        last_hud_portrait_try_s = -999.0
+        hud_portrait_attempts = 0
+        top_bar_blue_tags.clear()
+        top_bar_red_tags.clear()
+        top_bar_tag_samples = 0
+        last_top_bar_tag_try_s = -999.0
+        game_ended_at_vod_s = None
+        first_postgame_vod_s = None
+
     def _process_active_frame(img_bgr, f_idx: int, v_time_s: float):
         nonlocal valid_gameplay_frames, minimap_live_frames, hud_fit_frames
         nonlocal last_game_index, last_draft_vod_s, last_lineup_vod_s
@@ -1159,6 +1204,14 @@ def analyze_match(
             text_reader=rapid.read_line,
         )
         dec = fsm.step(obs)
+        if dec.game_index != last_game_index and linked_at_s is not None:
+            live_s = [f.vod_time_s for f in raw_hud_frames if f.is_valid]
+            if live_s and max(live_s) < linked_at_s:
+                # T-0334: play that ended before the game's published start is the previous game's.
+                _forget_game()
+                _init_trackers(profile)
+                fsm.game_index = 0
+                dec = replace(dec, game_index=0)
         if dec.game_index != last_game_index:
             if spell_tracker is not None:
                 spell_tracker.reset_game(game_index=dec.game_index)
@@ -1329,6 +1382,10 @@ def analyze_match(
                         best_postgame_filled = cand_filled
 
         if dec.is_valid and dec.scene in ("IN_GAME", "SCOREBOARD"):
+            if valid_gameplay_frames == 0:
+                # T-0334: a results screen shown before play belongs to the previous game of the broadcast.
+                postgame_result = None
+                best_postgame_filled = 0
             valid_gameplay_frames += 1
             if _hud_reading_fits_layout(hud_reading):
                 hud_fit_frames += 1
@@ -1571,36 +1628,7 @@ def analyze_match(
                     alt_candidate_frames.clear()
                     profile = alt_matched
                     fsm = SceneStateMachine()
-                    raw_hud_frames.clear()
-                    all_spell_events.clear()
-                    all_item_events.clear()
-                    all_minimap_tracks.clear()
-                    all_turret_events.clear()
-                    draft_results.clear()
-                    tail_draft_frames.clear()
-                    hud_portrait_heroes.clear()
-                    lineup_result = None
-                    postgame_result = None
-                    best_postgame_filled = 0
-                    draft_players = list(initial_draft_players)
-                    slot_map = HudSlotMap({})
-                    valid_gameplay_frames = 0
-                    minimap_live_frames = 0
-                    hud_fit_frames = 0
-                    last_game_index = 0
-                    last_draft_vod_s = -999.0
-                    last_lineup_vod_s = -999.0
-                    last_postgame_try_s = -999.0
-                    last_slot_map_try_s = -999.0
-                    slot_map_attempts = 0
-                    last_hud_portrait_try_s = -999.0
-                    hud_portrait_attempts = 0
-                    top_bar_blue_tags.clear()
-                    top_bar_red_tags.clear()
-                    top_bar_tag_samples = 0
-                    last_top_bar_tag_try_s = -999.0
-                    game_ended_at_vod_s = None
-                    first_postgame_vod_s = None
+                    _forget_game()
                     _init_trackers(profile)
                     _replay_pre_profile_buffer(saved_pre_profile_buffer)
                     for c_idx, c_vod_s, c_img in replay_frames:
@@ -1724,7 +1752,7 @@ def analyze_match(
             text_reader=rapid.read_line,
             scan_fps=1.0,
             max_end_s=pg_win_end,
-            sampled_to_eof=(duration_s is None),
+            sampled_to_eof=(duration_s is None and source_start_s is None),
             scoreboard_read=(postgame_result is not None),
             damage_read=False,
             mvp_read=False,
@@ -1870,6 +1898,9 @@ def analyze_match(
                 region=region,
                 season=season,
                 title=title,
+                source_url=source_url,
+                source_start_s=source_start_s,
+                linked_at_s=linked_at_s,
                 vision_engine=vision_engine,
                 rapid_engine=rapid,
                 _initial_profile=next_prof,
@@ -1925,16 +1956,17 @@ def analyze_match(
     if db_path and match_id:
         conn = open_db(db_path)
         try:
-            ensure_match_row(conn, match_id, source_url=vod, profile_name=profile.name)
+            ensure_match_row(conn, match_id, source_url=source_url or vod, profile_name=profile.name)
             conn.execute(
                 """
                 UPDATE vod_matches
-                SET profile_name = ?, git_commit = ?, git_dirty = ?,
+                SET profile_name = ?, source_start_s = ?, git_commit = ?, git_dirty = ?,
                     pg_scoreboard_state = ?, pg_damage_state = ?, pg_mvp_state = ?
                 WHERE match_id = ?
                 """,
                 (
                     profile.name,
+                    source_start_s,
                     git_commit,
                     git_dirty,
                     postgame_scan.pg_scoreboard_state if postgame_scan is not None else None,
@@ -1954,7 +1986,7 @@ def analyze_match(
                     agg_draft,
                     vod_time_s=draft_results[-1][0],
                     profile_name=profile.name,
-                    source_url=vod,
+                    source_url=source_url or vod,
                     heroes_are_final=False,
                 )
             if lineup_result is not None:
@@ -1965,7 +1997,7 @@ def analyze_match(
                     lu_res,
                     vod_time_s=lu_t,
                     profile_name=profile.name,
-                    source_url=vod,
+                    source_url=source_url or vod,
                 )
             if hud_portrait_heroes:
                 used_heroes = {

@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS vod_matches (
     match_id TEXT PRIMARY KEY,
     source_url TEXT,
     source_path TEXT,
+    source_start_s REAL CHECK (source_start_s >= 0 OR source_start_s IS NULL),
     tournament TEXT,
     stage TEXT,
     match_date TEXT,
@@ -610,6 +611,7 @@ def _ensure_vod_matches_columns(conn: sqlite3.Connection) -> None:
     for col_name, col_ddl in (
         ("blue_team_name", "TEXT"),
         ("red_team_name", "TEXT"),
+        ("source_start_s", "REAL CHECK (source_start_s >= 0 OR source_start_s IS NULL)"),
         ("git_commit", "TEXT"),
         ("git_dirty", "INTEGER CHECK (git_dirty IN (0, 1) OR git_dirty IS NULL)"),
         ("pg_scoreboard_state", f"TEXT CHECK (pg_scoreboard_state IN ({pg_states_sql}) OR pg_scoreboard_state IS NULL)"),
