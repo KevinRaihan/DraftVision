@@ -1,0 +1,15 @@
+name: mpl_malaysia_season_18_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Malaysia/Season 18/Playoffs"
+rois:
+  top_bar:
+    game_clock: [0.4734, 0.0074, 0.0542, 0.0361]
+    blue_gold: [0.3833, 0.0093, 0.0464, 0.0389]
+    red_gold: [0.5849, 0.0093, 0.0464, 0.0389]
+    blue_kills: [0.4432, 0.0093, 0.0286, 0.0389]
+    red_kills: [0.5271, 0.0093, 0.0286, 0.0389]
+    blue_turret: [0.3516, 0.0167, 0.0115, 0.0231]
+    blue_lord: [0.3057, 0.0167, 0.0115, 0.0231]
+    red_turret: [0.6552, 0.0167, 0.0115, 0.0231]
+    red_lord: [0.6948, 0.0167, 0.0115, 0.0231]

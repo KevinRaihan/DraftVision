@@ -1,0 +1,18 @@
+name: mpl_mena_season_8_regular_season
+inherits: _live.yaml
+stages:
+  - "MPL/MENA/Season 8/Regular Season"
+  - "MPL/MENA/Season 8/Playoffs"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4724, 0.0037, 0.0557, 0.0426]
+    blue_gold: [0.3453, 0.0157, 0.0542, 0.0454]
+    red_gold: [0.6057, 0.0148, 0.0542, 0.0454]
+    blue_kills: [0.4401, 0.0130, 0.0255, 0.0407]
+    red_kills: [0.5354, 0.0130, 0.0255, 0.0407]
+    blue_turret: [0.3167, 0.0176, 0.0172, 0.0333]
+    blue_lord: [0.2833, 0.0176, 0.0172, 0.0333]
+    blue_turtle: [0.2479, 0.0176, 0.0172, 0.0333]
+    red_turret: [0.6672, 0.0176, 0.0172, 0.0333]
+    red_lord: [0.6984, 0.0176, 0.0172, 0.0333]
+    red_turtle: [0.7318, 0.0176, 0.0172, 0.0333]

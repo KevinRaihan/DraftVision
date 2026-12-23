@@ -1,0 +1,18 @@
+name: china_professional_invitational_2025_stage_1_group_stage
+inherits: _live.yaml
+stages:
+  - "China Professional Invitational/2025/Stage 1/Group Stage"
+  - "China Professional Invitational/2025/Stage 1/Knockout Stage"
+rois:
+  top_bar:
+    game_clock: [0.4740, 0.0602, 0.0516, 0.0250]
+    blue_gold: [0.3896, 0.0157, 0.0333, 0.0306]
+    red_gold: [0.6224, 0.0148, 0.0333, 0.0306]
+    blue_kills: [0.4271, 0.0074, 0.0411, 0.0556]
+    red_kills: [0.5349, 0.0074, 0.0411, 0.0556]
+    blue_turret: [0.3427, 0.0222, 0.0094, 0.0176]
+    blue_lord: [0.2958, 0.0222, 0.0094, 0.0176]
+    blue_turtle: [0.2500, 0.0222, 0.0094, 0.0176]
+    red_turret: [0.6823, 0.0222, 0.0094, 0.0176]
+    red_lord: [0.7240, 0.0222, 0.0094, 0.0176]
+    red_turtle: [0.7688, 0.0222, 0.0094, 0.0176]

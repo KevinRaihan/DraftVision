@@ -1,0 +1,17 @@
+name: mpl_cambodia_season_11_qualifier
+inherits: _live.yaml
+stages:
+  - "MPL/Cambodia/Season 11/Qualifier"
+rois:
+  top_bar:
+    game_clock: [0.5026, 0.0935, 0.0411, 0.0343]
+    blue_gold: [0.2974, 0.0630, 0.0344, 0.0333]
+    red_gold: [0.7198, 0.0648, 0.0344, 0.0333]
+    blue_kills: [0.4469, 0.0046, 0.0286, 0.0454]
+    red_kills: [0.5708, 0.0046, 0.0286, 0.0454]
+    blue_turret: [0.3797, 0.0713, 0.0099, 0.0194]
+    blue_turtle: [0.4214, 0.0713, 0.0099, 0.0194]
+    blue_lord: [0.4589, 0.0713, 0.0099, 0.0194]
+    red_turret: [0.6557, 0.0713, 0.0099, 0.0194]
+    red_turtle: [0.6161, 0.0713, 0.0099, 0.0194]
+    red_lord: [0.5786, 0.0713, 0.0099, 0.0194]

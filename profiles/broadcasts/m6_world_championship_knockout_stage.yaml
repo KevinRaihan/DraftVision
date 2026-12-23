@@ -1,0 +1,17 @@
+name: m6_world_championship_knockout_stage
+inherits: ../m6_world.yaml
+stages:
+  - "M6 World Championship/Knockout Stage"
+rois:
+  top_bar:
+    game_clock: [0.4781, 0.0046, 0.0448, 0.0352]
+    blue_gold: [0.3641, 0.0056, 0.0396, 0.0398]
+    red_gold: [0.6094, 0.0065, 0.0396, 0.0398]
+    blue_kills: [0.4224, 0.0000, 0.0375, 0.0602]
+    red_kills: [0.5359, 0.0000, 0.0375, 0.0602]
+    blue_turret: [0.3271, 0.0157, 0.0120, 0.0231]
+    blue_lord: [0.2875, 0.0157, 0.0120, 0.0231]
+    blue_turtle: [0.2479, 0.0157, 0.0120, 0.0231]
+    red_turret: [0.6635, 0.0157, 0.0120, 0.0231]
+    red_lord: [0.7010, 0.0157, 0.0120, 0.0231]
+    red_turtle: [0.7385, 0.0157, 0.0120, 0.0231]

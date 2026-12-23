@@ -1,0 +1,20 @@
+name: mlbb_super_league_myanmar_season_4_last_chance
+inherits: _live.yaml
+stages:
+  - "MLBB Super League/Myanmar/Season 4/Last Chance"
+  - "MLBB Super League/Myanmar/Season 4/Playins"
+  - "MLBB Super League/Myanmar/Season 4/Playoffs"
+  - "MLBB Super League/Myanmar/Season 4/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4745, 0.0028, 0.0495, 0.0454]
+    blue_gold: [0.3766, 0.0444, 0.0453, 0.0361]
+    red_gold: [0.5828, 0.0435, 0.0453, 0.0361]
+    blue_kills: [0.4344, 0.0111, 0.0406, 0.0648]
+    red_kills: [0.5271, 0.0111, 0.0406, 0.0648]
+    blue_turret: [0.3510, 0.0500, 0.0135, 0.0269]
+    blue_lord: [0.3156, 0.0500, 0.0135, 0.0269]
+    blue_turtle: [0.2781, 0.0500, 0.0135, 0.0269]
+    red_turret: [0.6365, 0.0500, 0.0135, 0.0269]
+    red_lord: [0.6708, 0.0500, 0.0135, 0.0269]
+    red_turtle: [0.7073, 0.0500, 0.0135, 0.0269]

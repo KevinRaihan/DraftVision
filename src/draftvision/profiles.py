@@ -248,6 +248,22 @@ def load_profile_registry(profiles_dir: Path | str) -> Dict[str, LayoutProfile]:
     return registry
 
 
+def profile_for_stage(profiles_dir: Path | str, stage: str) -> Optional[Path]:
+    """Return the profile file that lists this tournament stage under `stages`, or None (T-0322).
+
+    A stage is written as the game list writes it, e.g. `Cup/Season 2/Playoffs`.
+    """
+    root = Path(profiles_dir)
+    found = [
+        path
+        for path in sorted([*root.glob("*.yaml"), *root.glob("broadcasts/*.yaml")])
+        if stage in ((yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("stages") or ())
+    ]
+    if len(found) > 1:
+        raise ValueError(f"Stage {stage!r} is listed by more than one profile: {[p.name for p in found]}")
+    return found[0] if found else None
+
+
 def region_season_undetermined(
     registry: Dict[str, LayoutProfile],
     matched: LayoutProfile,

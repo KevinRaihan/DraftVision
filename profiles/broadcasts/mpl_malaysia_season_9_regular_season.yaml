@@ -1,0 +1,18 @@
+name: mpl_malaysia_season_9_regular_season
+inherits: _live.yaml
+stages:
+  - "MPL/Malaysia/Season 9/Regular Season"
+  - "MPL/Malaysia/Season 9/Playoffs"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4875, 0.0037, 0.0734, 0.0389]
+    blue_gold: [0.4026, 0.0111, 0.0333, 0.0269]
+    red_gold: [0.6115, 0.0111, 0.0333, 0.0269]
+    blue_kills: [0.4693, 0.0065, 0.0214, 0.0343]
+    red_kills: [0.5521, 0.0065, 0.0214, 0.0343]
+    blue_turret: [0.3661, 0.0157, 0.0078, 0.0157]
+    blue_lord: [0.3307, 0.0157, 0.0078, 0.0157]
+    blue_turtle: [0.2974, 0.0157, 0.0078, 0.0157]
+    red_turret: [0.6693, 0.0157, 0.0078, 0.0157]
+    red_lord: [0.7047, 0.0157, 0.0078, 0.0157]
+    red_turtle: [0.7380, 0.0157, 0.0078, 0.0157]

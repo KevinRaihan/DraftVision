@@ -1,0 +1,20 @@
+name: mpl_singapore_season_12_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Singapore/Season 12/Playoffs"
+  - "MPL/Singapore/Season 12/Regular Season"
+  - "MPL/Singapore/Season 7/Playoffs"
+  - "MPL/Singapore/Season 7/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4865, 0.0009, 0.0297, 0.0213]
+    blue_gold: [0.3760, 0.0120, 0.0380, 0.0259]
+    red_gold: [0.5906, 0.0130, 0.0380, 0.0259]
+    blue_kills: [0.4552, 0.0148, 0.0234, 0.0370]
+    red_kills: [0.5281, 0.0148, 0.0234, 0.0370]
+    blue_turret: [0.3500, 0.0157, 0.0099, 0.0185]
+    blue_lord: [0.3167, 0.0157, 0.0099, 0.0185]
+    blue_turtle: [0.2854, 0.0157, 0.0099, 0.0185]
+    red_turret: [0.6432, 0.0157, 0.0099, 0.0185]
+    red_lord: [0.6724, 0.0157, 0.0099, 0.0185]
+    red_turtle: [0.7057, 0.0157, 0.0099, 0.0185]

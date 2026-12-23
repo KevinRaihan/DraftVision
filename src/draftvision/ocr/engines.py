@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -406,6 +406,22 @@ class RapidOCREngine:
             if text:
                 boxes.append(OCRBox(text=text, confidence=conf, bbox=(x1, y1, x2 - x1, y2 - y1)))
         return boxes
+
+
+def read_lone_digit(
+    read_line: Callable[[np.ndarray], Tuple[Optional[str], float]], crop_bgr: np.ndarray
+) -> Tuple[Optional[str], float]:
+    """Read a crop holding one digit, which line readers often skip, by showing it three times in a row (T-0322).
+
+    The three copies have to come back as the same digit, otherwise nothing is returned.
+    """
+    if crop_bgr is None or crop_bgr.size == 0:
+        return (None, 0.0)
+    text, conf = read_line(np.hstack([crop_bgr] * 3))
+    text = "".join((text or "").split())
+    if text.isascii() and text.isdigit() and text == text[0] * 3:
+        return (text[0], conf)
+    return (None, 0.0)
 
 
 class AppleVisionEngine:

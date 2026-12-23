@@ -1,0 +1,18 @@
+name: mpl_malaysia_season_15_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Malaysia/Season 15/Playoffs"
+  - "MPL/Malaysia/Season 15/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4760, 0.0102, 0.0490, 0.0324]
+    blue_gold: [0.3818, 0.0056, 0.0505, 0.0444]
+    red_gold: [0.5714, 0.0065, 0.0505, 0.0444]
+    blue_kills: [0.4516, 0.0037, 0.0255, 0.0407]
+    red_kills: [0.5208, 0.0037, 0.0255, 0.0407]
+    blue_turret: [0.3464, 0.0120, 0.0130, 0.0259]
+    blue_turtle: [0.3026, 0.0120, 0.0130, 0.0259]
+    blue_lord: [0.2568, 0.0120, 0.0130, 0.0259]
+    red_turret: [0.6375, 0.0120, 0.0130, 0.0259]
+    red_turtle: [0.6771, 0.0120, 0.0130, 0.0259]
+    red_lord: [0.7271, 0.0120, 0.0130, 0.0259]

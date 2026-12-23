@@ -1,0 +1,18 @@
+name: mpl_mena_2023_spring_regular_season
+inherits: _live.yaml
+stages:
+  - "MPL/MENA/2023/Spring/Regular Season"
+  - "MPL/MENA/2023/Spring/Playoffs"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4802, 0.1009, 0.0458, 0.0352]
+    blue_gold: [0.3656, 0.0083, 0.0469, 0.0444]
+    red_gold: [0.5911, 0.0093, 0.0469, 0.0444]
+    blue_kills: [0.4266, 0.0194, 0.0255, 0.0407]
+    red_kills: [0.5630, 0.0194, 0.0255, 0.0407]
+    blue_turret: [0.3255, 0.0176, 0.0135, 0.0259]
+    blue_lord: [0.2880, 0.0176, 0.0135, 0.0259]
+    blue_turtle: [0.2505, 0.0176, 0.0135, 0.0259]
+    red_turret: [0.6604, 0.0176, 0.0135, 0.0259]
+    red_lord: [0.6979, 0.0176, 0.0135, 0.0259]
+    red_turtle: [0.7375, 0.0176, 0.0135, 0.0259]

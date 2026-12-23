@@ -1,0 +1,16 @@
+name: mpl_malaysia_season_12_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Malaysia/Season 12/Playoffs"
+  - "MPL/Malaysia/Season 12/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4729, 0.0139, 0.0563, 0.0343]
+    blue_gold: [0.2677, 0.0167, 0.0375, 0.0269]
+    red_gold: [0.6948, 0.0167, 0.0375, 0.0269]
+    blue_kills: [0.3797, 0.0185, 0.0161, 0.0222]
+    red_kills: [0.5995, 0.0185, 0.0161, 0.0222]
+    blue_turret: [0.3182, 0.0194, 0.0104, 0.0204]
+    blue_lord: [0.3536, 0.0194, 0.0104, 0.0204]
+    red_turret: [0.6698, 0.0194, 0.0104, 0.0204]
+    red_lord: [0.6365, 0.0194, 0.0104, 0.0204]

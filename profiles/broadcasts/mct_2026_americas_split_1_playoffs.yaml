@@ -1,0 +1,18 @@
+name: mct_2026_americas_split_1_playoffs
+inherits: _live.yaml
+stages:
+  - "MCT/2026/Americas/Split 1/Playoffs"
+  - "MCT/2026/Americas/Split 1/Swiss Stage"
+rois:
+  top_bar:
+    game_clock: [0.4615, 0.0037, 0.0474, 0.0296]
+    blue_gold: [0.3047, 0.0324, 0.0417, 0.0296]
+    red_gold: [0.6125, 0.0324, 0.0417, 0.0296]
+    blue_kills: [0.3984, 0.0657, 0.0422, 0.0815]
+    red_kills: [0.5245, 0.0657, 0.0422, 0.0815]
+    blue_turret: [0.2792, 0.0361, 0.0109, 0.0213]
+    blue_lord: [0.2437, 0.0361, 0.0109, 0.0213]
+    blue_turtle: [0.2083, 0.0361, 0.0109, 0.0213]
+    red_turret: [0.6667, 0.0361, 0.0109, 0.0213]
+    red_lord: [0.7021, 0.0361, 0.0109, 0.0213]
+    red_turtle: [0.7375, 0.0361, 0.0109, 0.0213]

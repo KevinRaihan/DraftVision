@@ -18,6 +18,7 @@ from draftvision.ocr.engines import (
     is_ascii_digits,
     parse_game_clock,
     parse_gold_value,
+    read_lone_digit,
 )
 from draftvision.profiles import LayoutProfile
 from draftvision.scene import SceneDecision
@@ -216,6 +217,10 @@ class HUDReader:
                     work_crop = crop
         else:
             t2_txt, t2_conf = self.rapid.read_line(work_crop)
+        if roi_tag is not None and (
+            t2_conf < self.min_confidence or not is_ascii_digits(re.sub(r"\s+", "", t2_txt or ""))
+        ):
+            t2_txt, t2_conf = read_lone_digit(self.rapid.read_line, crop)
         self.tier2_hits += 1
         self._tier1_since_verify[key] = 0
 

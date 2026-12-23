@@ -1,0 +1,20 @@
+name: mpl_mena_season_10_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/MENA/Season 10/Playoffs"
+  - "MPL/MENA/Season 10/Regular Season"
+  - "MPL/MENA/Season 9/Regular Season"
+  - "MPL/MENA/Season 9/Playoffs"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4672, 0.0000, 0.0656, 0.0537]
+    blue_gold: [0.3708, 0.0676, 0.0370, 0.0296]
+    red_gold: [0.6062, 0.0676, 0.0370, 0.0296]
+    blue_kills: [0.3896, 0.0046, 0.0344, 0.0556]
+    red_kills: [0.5792, 0.0046, 0.0344, 0.0556]
+    blue_turret: [0.3458, 0.0704, 0.0120, 0.0241]
+    blue_lord: [0.3177, 0.0704, 0.0120, 0.0241]
+    blue_turtle: [0.2896, 0.0704, 0.0120, 0.0241]
+    red_turret: [0.6573, 0.0704, 0.0120, 0.0241]
+    red_lord: [0.6839, 0.0704, 0.0120, 0.0241]
+    red_turtle: [0.7146, 0.0704, 0.0120, 0.0241]

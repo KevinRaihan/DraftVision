@@ -1,0 +1,18 @@
+name: mpl_latam_season_1_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/LATAM/Season 1/Playoffs"
+  - "MPL/LATAM/Season 1/Regular Season"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4802, 0.0083, 0.0573, 0.0463]
+    blue_gold: [0.3609, 0.0056, 0.0552, 0.0463]
+    red_gold: [0.6286, 0.0046, 0.0552, 0.0463]
+    blue_kills: [0.4396, 0.0231, 0.0328, 0.0528]
+    red_kills: [0.5411, 0.0231, 0.0328, 0.0528]
+    blue_turret: [0.3250, 0.0130, 0.0141, 0.0287]
+    blue_lord: [0.2906, 0.0130, 0.0141, 0.0287]
+    blue_turtle: [0.2536, 0.0130, 0.0141, 0.0287]
+    red_turret: [0.6948, 0.0130, 0.0141, 0.0287]
+    red_lord: [0.7307, 0.0130, 0.0141, 0.0287]
+    red_turtle: [0.7641, 0.0130, 0.0141, 0.0287]

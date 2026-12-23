@@ -1,0 +1,17 @@
+name: mpl_malaysia_season_18_regular_season
+inherits: _live.yaml
+stages:
+  - "MPL/Malaysia/Season 18/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4760, 0.0000, 0.0490, 0.0306]
+    blue_gold: [0.3755, 0.0306, 0.0521, 0.0407]
+    red_gold: [0.5760, 0.0306, 0.0521, 0.0407]
+    blue_kills: [0.4276, 0.0148, 0.0406, 0.0648]
+    red_kills: [0.5276, 0.0148, 0.0406, 0.0648]
+    blue_turret: [0.3547, 0.0361, 0.0151, 0.0296]
+    blue_lord: [0.3172, 0.0361, 0.0151, 0.0296]
+    blue_turtle: [0.2797, 0.0361, 0.0151, 0.0296]
+    red_turret: [0.6255, 0.0361, 0.0151, 0.0296]
+    red_lord: [0.6630, 0.0361, 0.0151, 0.0296]
+    red_turtle: [0.7005, 0.0361, 0.0151, 0.0296]

@@ -1,0 +1,15 @@
+name: m2_world_championship_group_stage
+inherits: _live.yaml
+stages:
+  - "M2 World Championship/Group Stage"
+rois:
+  top_bar:
+    game_clock: [0.4734, 0.0037, 0.0516, 0.0370]
+    blue_gold: [0.3599, 0.0148, 0.0266, 0.0231]
+    red_gold: [0.6198, 0.0148, 0.0266, 0.0231]
+    blue_kills: [0.4271, 0.0111, 0.0193, 0.0315]
+    red_kills: [0.5510, 0.0111, 0.0193, 0.0315]
+    blue_turret: [0.3198, 0.0167, 0.0089, 0.0185]
+    blue_lord: [0.2781, 0.0167, 0.0089, 0.0185]
+    red_turret: [0.6844, 0.0167, 0.0089, 0.0185]
+    red_lord: [0.7240, 0.0167, 0.0089, 0.0185]

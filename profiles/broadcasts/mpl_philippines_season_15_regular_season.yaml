@@ -1,0 +1,17 @@
+name: mpl_philippines_season_15_regular_season
+inherits: _live.yaml
+stages:
+  - "MPL/Philippines/Season 15/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4724, 0.0620, 0.0411, 0.0241]
+    blue_gold: [0.3740, 0.0111, 0.0401, 0.0352]
+    red_gold: [0.5776, 0.0102, 0.0401, 0.0352]
+    blue_kills: [0.4167, 0.0120, 0.0224, 0.0361]
+    red_kills: [0.5391, 0.0120, 0.0224, 0.0361]
+    blue_turret: [0.3427, 0.0194, 0.0109, 0.0213]
+    blue_lord: [0.3115, 0.0194, 0.0109, 0.0213]
+    blue_turtle: [0.2802, 0.0194, 0.0109, 0.0213]
+    red_turret: [0.6385, 0.0194, 0.0109, 0.0213]
+    red_lord: [0.6677, 0.0194, 0.0109, 0.0213]
+    red_turtle: [0.7010, 0.0194, 0.0109, 0.0213]

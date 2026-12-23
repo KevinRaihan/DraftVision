@@ -1,0 +1,17 @@
+name: mpl_indonesia_season_17_regular_season
+inherits: _live.yaml
+stages:
+  - "MPL/Indonesia/Season 17/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4703, 0.0611, 0.0474, 0.0250]
+    blue_gold: [0.3661, 0.0111, 0.0568, 0.0389]
+    red_gold: [0.5635, 0.0102, 0.0568, 0.0389]
+    blue_kills: [0.4318, 0.0009, 0.0375, 0.0602]
+    red_kills: [0.5260, 0.0009, 0.0375, 0.0602]
+    blue_turret: [0.3458, 0.0185, 0.0115, 0.0231]
+    blue_lord: [0.3208, 0.0185, 0.0115, 0.0231]
+    blue_turtle: [0.2958, 0.0185, 0.0115, 0.0231]
+    red_turret: [0.6286, 0.0185, 0.0115, 0.0231]
+    red_lord: [0.6536, 0.0185, 0.0115, 0.0231]
+    red_turtle: [0.6807, 0.0185, 0.0115, 0.0231]

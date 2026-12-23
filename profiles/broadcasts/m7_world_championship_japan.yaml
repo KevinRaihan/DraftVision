@@ -1,0 +1,15 @@
+name: m7_world_championship_japan
+inherits: _live.yaml
+stages:
+  - "M7 World Championship/Japan"
+rois:
+  top_bar:
+    game_clock: [0.4750, 0.0102, 0.0505, 0.0398]
+    blue_gold: [0.3703, 0.0130, 0.0505, 0.0389]
+    red_gold: [0.7042, 0.0130, 0.0505, 0.0389]
+    blue_kills: [0.4375, 0.0074, 0.0240, 0.0444]
+    red_kills: [0.5380, 0.0074, 0.0240, 0.0444]
+    blue_turret: [0.3266, 0.0148, 0.0167, 0.0343]
+    blue_lord: [0.2719, 0.0148, 0.0167, 0.0343]
+    red_turret: [0.6594, 0.0148, 0.0167, 0.0343]
+    red_lord: [0.6052, 0.0148, 0.0167, 0.0343]

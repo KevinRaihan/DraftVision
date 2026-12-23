@@ -1,0 +1,15 @@
+name: mlbb_womens_international_2026_africa
+inherits: _live.yaml
+stages:
+  - "MLBB Women's International/2026/Africa"
+rois:
+  top_bar:
+    game_clock: [0.4734, 0.0083, 0.0542, 0.0352]
+    blue_gold: [0.3828, 0.0102, 0.0432, 0.0352]
+    red_gold: [0.5891, 0.0102, 0.0432, 0.0352]
+    blue_kills: [0.4417, 0.0093, 0.0286, 0.0370]
+    red_kills: [0.5339, 0.0111, 0.0250, 0.0324]
+    blue_turret: [0.3479, 0.0139, 0.0141, 0.0287]
+    blue_lord: [0.3036, 0.0139, 0.0141, 0.0287]
+    red_turret: [0.6531, 0.0139, 0.0141, 0.0287]
+    red_lord: [0.6953, 0.0139, 0.0141, 0.0287]

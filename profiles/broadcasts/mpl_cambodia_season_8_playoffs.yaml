@@ -1,0 +1,17 @@
+name: mpl_cambodia_season_8_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Cambodia/Season 8/Playoffs"
+rois:
+  top_bar:
+    game_clock: [0.4693, 0.0000, 0.0630, 0.0343]
+    blue_gold: [0.3828, 0.0417, 0.0375, 0.0250]
+    red_gold: [0.5854, 0.0417, 0.0375, 0.0250]
+    blue_kills: [0.4365, 0.0213, 0.0240, 0.0389]
+    red_kills: [0.5391, 0.0213, 0.0240, 0.0389]
+    blue_turret: [0.3536, 0.0463, 0.0073, 0.0148]
+    blue_lord: [0.3286, 0.0463, 0.0073, 0.0148]
+    blue_turtle: [0.3016, 0.0463, 0.0073, 0.0148]
+    red_turret: [0.6365, 0.0463, 0.0073, 0.0148]
+    red_lord: [0.6635, 0.0463, 0.0073, 0.0148]
+    red_turtle: [0.6885, 0.0463, 0.0073, 0.0148]

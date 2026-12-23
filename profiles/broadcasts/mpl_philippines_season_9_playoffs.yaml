@@ -1,0 +1,18 @@
+name: mpl_philippines_season_9_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Philippines/Season 9/Playoffs"
+  - "MPL/Philippines/Season 9/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4708, 0.0028, 0.0594, 0.0352]
+    blue_gold: [0.3448, 0.0046, 0.0526, 0.0435]
+    red_gold: [0.6042, 0.0037, 0.0526, 0.0435]
+    blue_kills: [0.4177, 0.0056, 0.0240, 0.0463]
+    red_kills: [0.5547, 0.0056, 0.0240, 0.0463]
+    blue_turret: [0.3156, 0.0139, 0.0130, 0.0250]
+    blue_lord: [0.2781, 0.0139, 0.0130, 0.0250]
+    blue_turtle: [0.2448, 0.0139, 0.0130, 0.0250]
+    red_turret: [0.6667, 0.0139, 0.0130, 0.0250]
+    red_lord: [0.7042, 0.0139, 0.0130, 0.0250]
+    red_turtle: [0.7396, 0.0139, 0.0130, 0.0250]

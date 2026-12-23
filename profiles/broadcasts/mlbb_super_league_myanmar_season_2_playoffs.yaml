@@ -1,0 +1,23 @@
+name: mlbb_super_league_myanmar_season_2_playoffs
+inherits: _live.yaml
+stages:
+  - "MLBB Super League/Myanmar/Season 2/Playoffs"
+  - "MLBB Super League/Myanmar/Season 2/Regular Season"
+  - "MLBB Super League/Myanmar/Season 3/Regular Season"
+  - "MLBB Super League/Myanmar/Season 2/Last Chance"  # no frames seen; same season as the others
+  - "MLBB Super League/Myanmar/Season 3/Last Chance"  # no frames seen; same season as the others
+  - "MLBB Super League/Myanmar/Season 3/Play-ins"  # no frames seen; same season as the others
+  - "MLBB Super League/Myanmar/Season 3/Playoffs"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4708, 0.0000, 0.0557, 0.0583]
+    blue_gold: [0.3594, 0.0204, 0.0510, 0.0343]
+    red_gold: [0.5927, 0.0204, 0.0510, 0.0343]
+    blue_kills: [0.4396, 0.0083, 0.0219, 0.0426]
+    red_kills: [0.5406, 0.0083, 0.0219, 0.0426]
+    blue_turret: [0.3266, 0.0231, 0.0130, 0.0250]
+    blue_lord: [0.2891, 0.0231, 0.0130, 0.0250]
+    blue_turtle: [0.2557, 0.0231, 0.0130, 0.0250]
+    red_turret: [0.6615, 0.0231, 0.0130, 0.0250]
+    red_lord: [0.6948, 0.0231, 0.0130, 0.0250]
+    red_turtle: [0.7323, 0.0231, 0.0130, 0.0250]

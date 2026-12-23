@@ -1,0 +1,22 @@
+name: client_bar_2026
+inherits: _live.yaml
+stages:
+  - "MCT/2026/East Asia/Split 1/Japan"
+  - "MCT/2026/East Asia/Split 1/South Korea/Playoffs"
+  - "MCT/2026/East Asia/Split 2/Japan"
+  - "MCT/2026/East Asia/Split 2/South Korea/Playoffs"
+  - "MLBB Super League/Myanmar/Season 2/Play-ins"
+  - "SIBOL National Team Selection/Asian Games 2026"
+  - "V-Code/Road To MSL/Season 4/Playoffs"
+  - "MCT/2026/East Asia/Split 2/South Korea/Preliminary Round"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4734, 0.0083, 0.0557, 0.0361]
+    blue_gold: [0.3812, 0.0093, 0.0526, 0.0407]
+    red_gold: [0.5854, 0.0083, 0.0526, 0.0407]
+    blue_kills: [0.4427, 0.0093, 0.0224, 0.0361]
+    red_kills: [0.5339, 0.0093, 0.0224, 0.0361]
+    blue_turret: [0.3479, 0.0167, 0.0120, 0.0241]
+    blue_lord: [0.3042, 0.0167, 0.0120, 0.0241]
+    red_turret: [0.6536, 0.0167, 0.0120, 0.0241]
+    red_lord: [0.6953, 0.0167, 0.0120, 0.0241]

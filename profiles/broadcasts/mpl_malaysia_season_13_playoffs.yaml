@@ -1,0 +1,18 @@
+name: mpl_malaysia_season_13_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Malaysia/Season 13/Playoffs"
+  - "MPL/Malaysia/Season 13/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4667, 0.0056, 0.0677, 0.0361]
+    blue_gold: [0.3755, 0.0028, 0.0521, 0.0463]
+    red_gold: [0.5719, 0.0028, 0.0521, 0.0463]
+    blue_kills: [0.4453, 0.0204, 0.0182, 0.0287]
+    red_kills: [0.5385, 0.0204, 0.0182, 0.0287]
+    blue_turret: [0.3490, 0.0120, 0.0120, 0.0241]
+    blue_turtle: [0.3125, 0.0120, 0.0120, 0.0241]
+    blue_lord: [0.2750, 0.0120, 0.0120, 0.0241]
+    red_turret: [0.6375, 0.0120, 0.0120, 0.0241]
+    red_turtle: [0.6745, 0.0120, 0.0120, 0.0241]
+    red_lord: [0.7130, 0.0120, 0.0120, 0.0241]

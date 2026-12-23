@@ -1,0 +1,20 @@
+name: mpl_singapore_season_5_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Singapore/Season 5/Playoffs"
+  - "MPL/Singapore/Season 5/Regular Season"
+  - "MPL/Singapore/Season 6/Playoffs"
+  - "MPL/Singapore/Season 6/Regular Season"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4802, 0.0037, 0.0422, 0.0324]
+    blue_gold: [0.3594, 0.0167, 0.0458, 0.0269]
+    red_gold: [0.5974, 0.0167, 0.0458, 0.0269]
+    blue_kills: [0.4318, 0.0056, 0.0323, 0.0519]
+    red_kills: [0.5370, 0.0056, 0.0323, 0.0519]
+    blue_turret: [0.3271, 0.0204, 0.0104, 0.0204]
+    blue_lord: [0.2938, 0.0204, 0.0104, 0.0204]
+    blue_turtle: [0.2604, 0.0204, 0.0104, 0.0204]
+    red_turret: [0.6630, 0.0204, 0.0104, 0.0204]
+    red_lord: [0.6964, 0.0204, 0.0104, 0.0204]
+    red_turtle: [0.7297, 0.0204, 0.0104, 0.0204]

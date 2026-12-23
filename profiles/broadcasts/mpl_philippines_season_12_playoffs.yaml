@@ -1,0 +1,17 @@
+name: mpl_philippines_season_12_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Philippines/Season 12/Playoffs"
+rois:
+  top_bar:
+    game_clock: [0.4703, 0.0000, 0.0568, 0.0324]
+    blue_gold: [0.3573, 0.0056, 0.0323, 0.0231]
+    red_gold: [0.6073, 0.0056, 0.0323, 0.0231]
+    blue_kills: [0.4068, 0.0046, 0.0177, 0.0296]
+    red_kills: [0.5687, 0.0046, 0.0203, 0.0296]
+    blue_turret: [0.3318, 0.0083, 0.0089, 0.0185]
+    blue_lord: [0.3057, 0.0083, 0.0089, 0.0185]
+    blue_turtle: [0.2760, 0.0083, 0.0089, 0.0185]
+    red_turret: [0.6552, 0.0083, 0.0089, 0.0185]
+    red_lord: [0.6833, 0.0083, 0.0089, 0.0185]
+    red_turtle: [0.7125, 0.0083, 0.0089, 0.0185]

@@ -1,0 +1,17 @@
+name: m5_world_championship_group_stage
+inherits: _live.yaml
+stages:
+  - "M5 World Championship/Group Stage"
+rois:
+  top_bar:
+    game_clock: [0.4708, 0.0000, 0.0599, 0.0528]
+    blue_gold: [0.3729, 0.0120, 0.0443, 0.0361]
+    red_gold: [0.6031, 0.0093, 0.0443, 0.0361]
+    blue_kills: [0.4443, 0.0037, 0.0318, 0.0509]
+    red_kills: [0.5333, 0.0037, 0.0318, 0.0509]
+    blue_turret: [0.3297, 0.0194, 0.0109, 0.0213]
+    blue_lord: [0.2901, 0.0194, 0.0109, 0.0213]
+    blue_turtle: [0.2505, 0.0194, 0.0109, 0.0213]
+    red_turret: [0.6547, 0.0194, 0.0109, 0.0213]
+    red_lord: [0.6922, 0.0194, 0.0109, 0.0213]
+    red_turtle: [0.7318, 0.0194, 0.0109, 0.0213]

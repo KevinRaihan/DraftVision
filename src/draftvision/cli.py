@@ -20,13 +20,6 @@ from draftvision.batch import (
 from draftvision.bridge import export_to_vod_db
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
-from draftvision.eval import evaluate_match_from_file
-from draftvision.hud_slots import (
-    HudSlotMap,
-    load_draft_players_from_db,
-    merge_hud_slot_mapping,
-)
-from draftvision.qa import render_qa_video
 from draftvision.detectors.items import (
     ItemCatalogIndex,
     ItemTemplateMatcher,
@@ -43,7 +36,13 @@ from draftvision.detectors.spells import (
     SpellTemplateMatcher,
     save_spell_events_to_db,
 )
+from draftvision.eval import evaluate_match_from_file
 from draftvision.events import VodEvent, extract_core_events, rebuild_derived_events, save_events_to_db
+from draftvision.hud_slots import (
+    HudSlotMap,
+    load_draft_players_from_db,
+    merge_hud_slot_mapping,
+)
 from draftvision.ocr.draft import HeroResolver, PortraitTemplateMatcher, parse_draft_frame, save_draft_to_db
 from draftvision.ocr.engines import RapidOCREngine, parse_game_clock
 from draftvision.ocr.hud import HUDReader, ensure_match_row, save_hud_frames_to_db
@@ -56,6 +55,7 @@ from draftvision.profiles import (
     load_profile_registry,
     region_season_undetermined,
 )
+from draftvision.qa import render_qa_video
 from draftvision.scene import SceneStateMachine, observe_frame
 from draftvision.schema import TABLE_NAMES, open_db
 from draftvision.video import stream_frames
@@ -255,6 +255,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_sg.add_argument("--at-least", type=int, default=3, help="Fewest games per stage, if it has them (default: 3)")
     p_sg.add_argument("--seed", required=True, help="Any text; the same seed draws the same sample")
     p_sg.add_argument("--exclude", action="append", default=[], help="List whose games must not be drawn (repeatable)")
+
+    p_fl = sub.add_parser("find-layout", help="Find a broadcast's top bar on frames of live play and write a profile")
+    p_fl.add_argument("--frames", required=True, action="append", help="Folder of frames of one game, in order (repeatable)")
+    p_fl.add_argument("--name", required=True, help="Profile name")
+    p_fl.add_argument("--stage", required=True, action="append", help="Tournament stage as in the game list (repeatable)")
+    p_fl.add_argument("--order", default="turret,lord,turtle", help="Counters from the gold onwards, as their icons show")
+    p_fl.add_argument("--red-order", default=None, help="The same for the red side, if its icons are not mirrored")
+    p_fl.add_argument("--out", required=True, help="Profile file to write")
 
     p_batch = sub.add_parser("batch", help="Process a match list into per-game DBs with resume & disk safety")
     p_batch.add_argument("--list", required=True, dest="list_file", help="Match list file (CSV, JSON, or JSONL)")
@@ -913,6 +921,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.list_file, args.out, share=args.share, at_least=args.at_least, seed=args.seed, exclude=args.exclude
         )
         print(json.dumps({"stages": len(counts), "games": sum(counts.values())}, indent=2))
+        return 0
+
+    if args.command == "find-layout":
+        from draftvision.autolayout import find_layout, template_yaml
+
+        proposal = find_layout(args.frames)
+        print(json.dumps({"frames": proposal.frames, "read_rate": proposal.read_rate, "missing": proposal.missing}, indent=2))
+        if proposal.missing:
+            return 1
+        red_order = args.red_order.split(",") if args.red_order else None
+        text = template_yaml(args.name, args.stage, proposal, args.order.split(","), red_order)
+        Path(args.out).write_text(text, encoding="utf-8")
         return 0
 
     if args.command == "batch":

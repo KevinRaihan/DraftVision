@@ -1,0 +1,18 @@
+name: mpl_mena_season_6_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/MENA/Season 6/Playoffs"
+  - "MPL/MENA/Season 6/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4766, 0.0000, 0.0469, 0.0352]
+    blue_gold: [0.3500, 0.0056, 0.0401, 0.0407]
+    red_gold: [0.6151, 0.0056, 0.0401, 0.0407]
+    blue_kills: [0.4396, 0.0083, 0.0203, 0.0324]
+    red_kills: [0.5396, 0.0083, 0.0203, 0.0324]
+    blue_turret: [0.3109, 0.0111, 0.0120, 0.0241]
+    blue_lord: [0.2776, 0.0111, 0.0120, 0.0241]
+    blue_turtle: [0.2464, 0.0111, 0.0120, 0.0241]
+    red_turret: [0.6781, 0.0111, 0.0120, 0.0241]
+    red_lord: [0.7094, 0.0111, 0.0120, 0.0241]
+    red_turtle: [0.7406, 0.0111, 0.0120, 0.0241]

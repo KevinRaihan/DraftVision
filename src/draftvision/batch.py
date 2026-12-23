@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from draftvision.pipeline import MatchAnalysisSummary, analyze_match
+from draftvision.profiles import profile_for_stage
 from draftvision.video_slice import NoIndexError, fetch_slice, http_reader, remux
 
 TABLE_NAMES: Tuple[str, ...] = (
@@ -78,6 +79,7 @@ class BatchMatchEntry:
     start_s: Optional[float] = None  # where this game is linked inside a longer video (T-0334)
     next_start_s: Optional[float] = None
     duration_s: Optional[float] = None
+    stage: Optional[str] = None  # tournament stage, which names the broadcast layout (T-0322)
 
     @property
     def window(self) -> Optional[Tuple[float, float]]:
@@ -211,6 +213,7 @@ def load_match_list(list_path: Path | str) -> List[BatchMatchEntry]:
                 start_s=_optional_seconds(norm.get("start_s")),
                 next_start_s=_optional_seconds(norm.get("next_start_s")),
                 duration_s=_optional_seconds(norm.get("duration_s")),
+                stage=norm.get("tournament") or None,
             )
         )
     return entries
@@ -866,14 +869,16 @@ def run_batch(
                     else {"start_s": w0, "duration_s": w1 - w0, "linked_at_s": entry.start_s}
                 )
 
+            profile = entry.profile
+            if profile == "auto" and entry.stage is not None:
+                profile = str(profile_for_stage(profiles_dir, entry.stage) or "auto")
+
             try:
                 if on_progress:
-                    on_progress(
-                        f"[{idx}/{total_todo}] Analyzing {entry.match_id} (profile={entry.profile}, fps={fps})..."
-                    )
+                    on_progress(f"[{idx}/{total_todo}] Analyzing {entry.match_id} (profile={profile}, fps={fps})...")
                 summary = analyze_fn(
                     vod_path,
-                    profile_path=entry.profile,
+                    profile_path=profile,
                     profiles_dir=profiles_dir,
                     db_path=tmp_db,
                     match_id=entry.match_id,

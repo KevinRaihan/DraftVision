@@ -1,0 +1,20 @@
+name: mpl_indonesia_season_10_regular_season
+inherits: _live.yaml
+stages:
+  - "MPL/Indonesia/Season 10/Regular Season"
+  - "MPL/Indonesia/Season 11/Regular Season"
+  - "MPL/Indonesia/Season 10/Playoffs"  # no frames seen; same season as the others
+  - "MPL/Indonesia/Season 11/Playoffs"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4708, 0.0019, 0.0599, 0.0398]
+    blue_gold: [0.3703, 0.0130, 0.0469, 0.0306]
+    red_gold: [0.5818, 0.0130, 0.0469, 0.0306]
+    blue_kills: [0.4266, 0.0065, 0.0271, 0.0435]
+    red_kills: [0.5484, 0.0065, 0.0271, 0.0435]
+    blue_turret: [0.3427, 0.0167, 0.0115, 0.0231]
+    blue_lord: [0.3115, 0.0167, 0.0115, 0.0231]
+    blue_turtle: [0.2781, 0.0167, 0.0115, 0.0231]
+    red_turret: [0.6469, 0.0167, 0.0115, 0.0231]
+    red_lord: [0.6781, 0.0167, 0.0115, 0.0231]
+    red_turtle: [0.7135, 0.0167, 0.0115, 0.0231]

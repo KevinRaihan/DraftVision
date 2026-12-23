@@ -1,0 +1,19 @@
+name: m7_world_championship_knockout_stage
+inherits: _live.yaml
+stages:
+  - "M7 World Championship/Knockout Stage"
+  - "M7 World Championship/Swiss Stage"
+  - "M7 World Championship/Wildcard"
+rois:
+  top_bar:
+    game_clock: [0.4839, 0.0000, 0.0365, 0.0241]
+    blue_gold: [0.3479, 0.0296, 0.0406, 0.0269]
+    red_gold: [0.6177, 0.0296, 0.0406, 0.0269]
+    blue_kills: [0.4094, 0.0083, 0.0250, 0.0333]
+    red_kills: [0.5760, 0.0083, 0.0250, 0.0333]
+    blue_turret: [0.3224, 0.0352, 0.0083, 0.0157]
+    blue_lord: [0.2953, 0.0352, 0.0083, 0.0157]
+    blue_turtle: [0.2682, 0.0352, 0.0083, 0.0157]
+    red_turret: [0.6656, 0.0352, 0.0083, 0.0157]
+    red_lord: [0.6927, 0.0352, 0.0083, 0.0157]
+    red_turtle: [0.7240, 0.0352, 0.0083, 0.0157]

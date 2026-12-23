@@ -1,0 +1,135 @@
+# Broadcast templates (T-0321, T-0322)
+
+Every tier 1–2 stage in the game list, grouped by the top bar its broadcast prints. Counted on 2026-12-23.
+
+- **93 templates** cover 226 of 477 stages: 13,186 of 22,435 listed games, and 11,646 of the 12,820 games that have a usable video link.
+- 25 stages have a usable video but no template yet (1174 games). They are listed at the end.
+- 226 stages have no usable video link.
+- A template holds the live top bar only. Draft and end-screen reading exists where the last column says yes. Elsewhere those fields stay NULL.
+- "Not seen" counts stages given the template of the same season because no video of them could be opened. If the guess is wrong, the run reports `UNKNOWN LAYOUT` and stores nothing.
+
+| Template | Stages | Not seen | Games | With video | Years | Video height | Counters per side | Draft and end screens |
+|---|--:|--:|--:|--:|---|---|--:|---|
+| `client_bar_2018_2022` | 44 | 2 | 2828 | 2394 | 2018–2024 | 360/720/1080 | 2 | no |
+| `mpl_indonesia_season_13_playoffs` | 5 |  | 464 | 457 | 2024–2025 | 1080 | 3 | no |
+| `mpl_indonesia_season_10_regular_season` | 4 | 2 | 385 | 344 | 2022–2023 | 1080 | 3 | no |
+| `mpl_philippines_season_17_playoffs` | 3 |  | 303 | 297 | 2026 | 720/1080 | 3 | no |
+| `mlbb_super_league_myanmar_season_2_playoffs` | 7 | 4 | 270 | 225 | 2026 | 1080 | 3 | no |
+| `mpl_philippines_season_9_playoffs` | 2 |  | 210 | 163 | 2022 | 1080 | 3 | no |
+| `mpl_indonesia_season_12_playoffs` | 2 |  | 208 | 208 | 2023 | 1080 | 3 | no |
+| `mpl_indonesia_season_16_playoffs` | 2 |  | 207 | 207 | 2025 | 1080 | 3 | yes |
+| `mpl_singapore_season_5_playoffs` | 4 | 1 | 205 | 194 | 2023 | 1080 | 3 | no |
+| `mct_2026_americas_split_1_playoffs` | 2 |  | 198 | 140 | 2026 | 1080 | 3 | no |
+| `mpl_mena_season_10_playoffs` | 4 | 1 | 196 | 190 | 2026 | 1080 | 3 | no |
+| `mpl_malaysia_season_9_regular_season` | 2 | 1 | 196 | 192 | 2022 | 1080 | 3 | no |
+| `mpl_cambodia_season_8_regular_season` | 4 |  | 185 | 185 | 2025 | 1080 | 3 | no |
+| `mpl_indonesia_season_13_regular_season` | 1 |  | 182 | 182 | 2024 | 1080 | 3 | no |
+| `mlbb_womens_international_2026_group_stage` | 5 | 1 | 182 | 105 | 2026 | 1080 | 3 | no |
+| `mlbb_continental_championships_season_6_regular_season` | 3 | 2 | 181 | 148 | 2025 | 1080 | 3 | no |
+| `mlbb_china_masters_season_2_play_in` | 6 |  | 181 | 161 | 2026 | 1080 | 3 | no |
+| `client_bar_2026` | 8 | 1 | 175 | 118 | 2026 | 1080 | 2 | no |
+| `mpl_indonesia_season_18_regular_season` | 1 |  | 174 | 172 | 2026 | 1080 | 3 | no |
+| `mpl_indonesia_season_17_regular_season` | 1 |  | 174 | 174 | 2026 | 1080 | 3 | no |
+| `mpl_philippines_season_10_regular_season` | 1 |  | 168 | 135 | 2022 | 1080 | 3 | no |
+| `mpl_malaysia_season_17_playoffs` | 2 |  | 164 | 162 | 2026 | 1080 | 3 | no |
+| `mlbb_continental_championships_season_7_regular_season` | 2 | 1 | 163 | 102 | 2026 | 1080 | 3 | no |
+| `mtc_turkiye_championship_season_8_playoffs` | 2 | 1 | 161 | 23 | 2026 | 1080 | 3 | no |
+| `mpl_malaysia_season_12_playoffs` | 2 |  | 145 | 145 | 2023 | 1080 | 2 | no |
+| `mpl_malaysia_season_14_playoffs` | 2 |  | 143 | 143 | 2024 | 1080 | 3 | no |
+| `mpl_malaysia_season_13_playoffs` | 2 |  | 143 | 143 | 2024 | 1080 | 3 | no |
+| `mpl_malaysia_season_11_playoffs` | 2 |  | 142 | 140 | 2023 | 1080 | 3 | no |
+| `mpl_cambodia_season_11_playoffs` | 2 |  | 142 | 142 | 2026 | 1080 | 3 | no |
+| `mpl_philippines_season_16_regular_season` | 1 |  | 141 | 141 | 2025 | 1080 | 3 | no |
+| `mpl_malaysia_season_15_playoffs` | 2 |  | 141 | 135 | 2025 | 1080 | 3 | no |
+| `mlbb_super_league_myanmar_season_4_last_chance` | 4 |  | 140 | 140 | 2026 | 1080 | 3 | no |
+| `mpl_cambodia_season_10_playoffs` | 2 |  | 137 | 137 | 2026 | 1080 | 3 | no |
+| `m7_world_championship_knockout_stage` | 3 |  | 137 | 137 | 2026 | 1080 | 3 | no |
+| `mpl_malaysia_season_18_regular_season` | 1 |  | 136 | 136 | 2026 | 1080 | 3 | no |
+| `mpl_philippines_season_15_regular_season` | 1 |  | 135 | 135 | 2025 | 1080 | 3 | no |
+| `mpl_philippines_season_14_regular_season` | 1 |  | 135 | 123 | 2024 | 1080 | 3 | no |
+| `mlbb_super_league_thailand_season_2_playoffs` | 2 |  | 135 | 134 | 2026 | 1080 | 3 | no |
+| `mpl_singapore_season_12_playoffs` | 4 |  | 134 | 134 | 2024–2026 | 1080 | 3 | no |
+| `mpl_philippines_season_11_regular_season` | 1 |  | 134 | 133 | 2023 | 1080 | 3 | no |
+| `mpl_philippines_season_12_regular_season` | 1 |  | 130 | 114 | 2023 | 1080 | 3 | no |
+| `mpl_philippines_season_13_regular_season` | 1 |  | 128 | 128 | 2024 | 1080 | 3 | no |
+| `mlbb_super_league_myanmar_season_1_playoffs` | 2 |  | 123 | 122 | 2025 | 1080 | 3 | no |
+| `mpl_latam_season_1_playoffs` | 2 | 1 | 118 | 118 | 2024 | 1080 | 3 | no |
+| `mpl_cambodia_season_7_playoffs` | 3 |  | 116 | 116 | 2024–2025 | 1080 | 3 | no |
+| `mtc_turkiye_championship_season_7_regular_season` | 1 |  | 112 | 112 | 2026 | 1080 | 3 | no |
+| `china_professional_invitational_2025_stage_2_group_stage` | 2 | 1 | 112 | 10 | 2025 | 1080 | 3 | no |
+| `mpl_malaysia_season_16_regular_season` | 1 |  | 103 | 101 | 2025 | 1080 | 3 | no |
+| `mlbb_super_league_thailand_season_1_regular_season` | 1 |  | 102 | 100 | 2026 | 1080 | 3 | no |
+| `mpl_mena_2023_spring_regular_season` | 2 | 1 | 101 | 89 | 2023 | 1080 | 3 | no |
+| `msc_2024_group_stage` | 3 |  | 95 | 68 | 2024 | 1080 | 3 | no |
+| `mpl_mena_season_6_playoffs` | 2 |  | 94 | 91 | 2024 | 1080 | 3 | no |
+| `m5_world_championship_knockout_stage` | 2 |  | 94 | 91 | 2023 | 1080 | 3 | no |
+| `mpl_mena_season_8_regular_season` | 2 | 1 | 92 | 27 | 2025 | 1080 | 3 | no |
+| `mpl_latam_season_4_playoffs` | 2 |  | 90 | 68 | 2025 | 1080 | 3 | no |
+| `mpl_singapore_season_8_regular_season` | 2 | 1 | 89 | 89 | 2024 | 1080 | 3 | no |
+| `m6_world_championship_swiss_stage` | 2 |  | 85 | 83 | 2024 | 1080 | 3 | yes |
+| `mpl_singapore_season_11_playoffs` | 2 |  | 84 | 79 | 2026 | 1080 | 3 | no |
+| `ml_masters_series_season_1_league_stage` | 2 |  | 82 | 72 | 2026 | 1080 | 3 | no |
+| `msc_2025_china_group_stage` | 2 |  | 79 | 52 | 2025 | 1080 | 3 | no |
+| `esl_snapdragon_pro_series_season_5_apac_challenge_finals_group_stage` | 1 |  | 73 | 73 | 2024 | 1080 | 3 | no |
+| `china_professional_invitational_2025_stage_1_group_stage` | 2 |  | 68 | 53 | 2025 | 1080 | 3 | no |
+| `msc_2023_knockout_stage` | 2 | 1 | 58 | 57 | 2023 | 1080 | 3 | no |
+| `m5_world_championship_group_stage` | 1 |  | 58 | 58 | 2023 | 1080 | 3 | no |
+| `one_esports_mpl_invitational_2023_playoffs` | 2 | 1 | 50 | 26 | 2023 | 1080 | 3 | no |
+| `m6_world_championship_knockout_stage` | 1 |  | 49 | 47 | 2024 | 1080 | 3 | yes |
+| `ml_masters_series_season_2_group_stage` | 3 | 2 | 48 | 13 | 2026 | 1080 | 3 | no |
+| `mlbb_womens_invitational_2024_group_stage` | 2 |  | 45 | 24 | 2024 | 1080 | 3 | no |
+| `mpl_philippines_season_10_playoffs` | 1 |  | 42 | 35 | 2022 | 1080 | 3 | no |
+| `mpl_indonesia_season_18_playoffs` | 1 |  | 41 | 41 | 2026 | 1080 | 3 | no |
+| `mpl_philippines_season_15_playoffs` | 1 |  | 39 | 39 | 2025 | 1080 | 3 | no |
+| `mpl_philippines_season_18_playoffs` | 1 |  | 38 | 38 | 2026 | 1080 | 3 | no |
+| `m2_world_championship_group_stage` | 1 |  | 37 | 36 | 2021 | 1080 | 2 | no |
+| `mpl_philippines_season_14_playoffs` | 1 |  | 36 | 36 | 2024 | 1080 | 3 | no |
+| `mpl_philippines_season_16_playoffs` | 1 |  | 35 | 35 | 2025 | 1080 | 3 | no |
+| `mpl_malaysia_season_16_playoffs` | 1 |  | 35 | 35 | 2025 | 1080 | 3 | no |
+| `mpl_malaysia_season_18_playoffs` | 1 |  | 34 | 3 | 2026 | 1080 | 2 | no |
+| `mpl_philippines_season_12_playoffs` | 1 |  | 33 | 33 | 2023 | 1080 | 3 | no |
+| `mpl_cambodia_season_8_playoffs` | 1 |  | 33 | 33 | 2025 | 1080 | 3 | no |
+| `mct_2026_east_asia_split_2_group_stage` | 2 |  | 33 | 33 | 2026 | 720/1080 | 3 | no |
+| `mpl_philippines_season_13_playoffs` | 1 |  | 32 | 32 | 2024 | 1080 | 3 | no |
+| `mpl_philippines_season_11_playoffs` | 1 |  | 32 | 32 | 2023 | 1080 | 3 | no |
+| `mpl_indonesia_season_17_playoffs` | 1 |  | 31 | 31 | 2026 | 1080 | 3 | no |
+| `mtc_turkiye_championship_season_7_playoffs` | 1 |  | 30 | 30 | 2026 | 1080 | 3 | no |
+| `m1_world_championship_playoffs` | 1 |  | 30 | 30 | 2019 | 720 | 2 | no |
+| `mlbb_super_league_thailand_season_1_playoffs` | 1 |  | 26 | 26 | 2026 | 1080 | 3 | no |
+| `mct_2026_east_asia_split_1` | 1 |  | 26 | 26 | 2026 | 1080 | 3 | no |
+| `mlbb_womens_invitational_2025_myanmar` | 1 |  | 21 | 21 | 2025 | 1080 | 3 | no |
+| `mpl_cambodia_season_11_qualifier` | 1 |  | 20 | 20 | 2026 | 1080 | 3 | no |
+| `mpl_cambodia_season_10_qualifier` | 1 |  | 15 | 15 | 2026 | 1080 | 3 | no |
+| `sibol_national_team_selection_esports_nations_cup_2026` | 1 |  | 14 | 14 | 2026 | 1080 | 2 | no |
+| `m7_world_championship_japan` | 1 |  | 12 | 12 | 2025 | 1080 | 2 | no |
+| `mlbb_womens_international_2026_africa` | 1 |  | 3 | 3 | 2026 | 1080 | 2 | no |
+
+## Stages with a video link and no template
+
+| Stage | Games with video | Games |
+|---|--:|--:|
+| MPL/Malaysia/Season 10/Regular Season | 159 | 191 |
+| MLBB Continental Championships/Season 8/Regular Season | 135 | 135 |
+| MPL/MENA/Season 5/Regular Season | 111 | 111 |
+| MCT/2026/Americas/Split 2/Swiss Stage | 89 | 93 |
+| MCT/2026/Americas/Split 2/Playoffs | 73 | 73 |
+| MPL/MENA/2023/Fall/Regular Season | 66 | 66 |
+| M4 World Championship/Knockout Stage | 65 | 76 |
+| MPL/Singapore/Season 4/Regular Season | 62 | 79 |
+| MSC/2022/Playoffs | 49 | 60 |
+| V-Code/Road To MSL/Season 3/Swiss Stage | 48 | 48 |
+| MPL/Singapore/Season 3/Regular Season | 42 | 63 |
+| Liga Latam/Season 2/Playoffs | 41 | 52 |
+| Liga Latam/2023 | 36 | 36 |
+| MPL/Singapore/Season 4/Playoffs | 31 | 38 |
+| MPL/Malaysia/Season 10/Playoffs | 30 | 38 |
+| MPL/Indonesia/Season 7/Playoffs | 25 | 25 |
+| MSC/2022/Group Stage | 24 | 24 |
+| MLBB Continental Championships/Season 8/Playoffs | 22 | 31 |
+| V-Code/Road To MSL/Season 3/Playoffs | 21 | 21 |
+| MPL/MENA/2023/Fall/Playoffs | 17 | 17 |
+| Liga Latam/Season 2/Group Stage | 12 | 12 |
+| MPL/MENA/Season 5/Playoffs | 5 | 21 |
+| ADT/South/Season 2/Relegation | 4 | 4 |
+| ADT/North/Season 1/Relegation | 4 | 4 |
+| BetBoom Rise of Legends/Season 10/Close Qualifiers | 3 | 63 |

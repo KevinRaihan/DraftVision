@@ -1,0 +1,22 @@
+name: mlbb_china_masters_season_2_play_in
+inherits: _live.yaml
+stages:
+  - "MLBB China Masters/Season 2/Play-in"
+  - "MLBB China Masters/Season 2/Playoffs"
+  - "MLBB China Masters/Season 2/Regular Season"
+  - "MLBB China Masters/Season 3/Playoffs"
+  - "MLBB China Masters/Season 3/Regular Season"
+  - "MLBB Women's International/2026/China"
+rois:
+  top_bar:
+    game_clock: [0.4714, 0.0769, 0.0609, 0.0380]
+    blue_gold: [0.3734, 0.0259, 0.0500, 0.0370]
+    red_gold: [0.5896, 0.0269, 0.0500, 0.0370]
+    blue_kills: [0.4302, 0.0269, 0.0224, 0.0361]
+    red_kills: [0.5505, 0.0269, 0.0224, 0.0361]
+    blue_turret: [0.3448, 0.0333, 0.0115, 0.0222]
+    blue_lord: [0.2979, 0.0333, 0.0115, 0.0222]
+    blue_turtle: [0.2536, 0.0333, 0.0115, 0.0222]
+    red_turret: [0.6693, 0.0333, 0.0115, 0.0222]
+    red_lord: [0.7094, 0.0333, 0.0115, 0.0222]
+    red_turtle: [0.7568, 0.0333, 0.0115, 0.0222]

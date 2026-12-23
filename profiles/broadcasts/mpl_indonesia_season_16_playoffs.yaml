@@ -1,0 +1,18 @@
+name: mpl_indonesia_season_16_playoffs
+inherits: ../mpl_id_s16_gf.yaml
+stages:
+  - "MPL/Indonesia/Season 16/Playoffs"
+  - "MPL/Indonesia/Season 16/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4719, 0.0620, 0.0448, 0.0241]
+    blue_gold: [0.3667, 0.0093, 0.0500, 0.0398]
+    red_gold: [0.5677, 0.0102, 0.0500, 0.0398]
+    blue_kills: [0.4391, 0.0056, 0.0302, 0.0481]
+    red_kills: [0.5260, 0.0056, 0.0302, 0.0481]
+    blue_turret: [0.3438, 0.0176, 0.0151, 0.0231]
+    blue_lord: [0.3193, 0.0176, 0.0151, 0.0231]
+    blue_turtle: [0.2911, 0.0176, 0.0151, 0.0231]
+    red_turret: [0.6292, 0.0176, 0.0151, 0.0231]
+    red_lord: [0.6536, 0.0176, 0.0151, 0.0231]
+    red_turtle: [0.6813, 0.0176, 0.0151, 0.0231]
