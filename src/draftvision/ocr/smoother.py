@@ -351,16 +351,32 @@ def _confirm_monotonic_column(
                 lower_run = 0
                 remaining_ge = 0
                 seen_lower_break = False
+                lower_first_clk: Optional[float] = None
+                lower_last_clk: Optional[float] = None
                 for k in range(plateau_end + 1, n):
                     vk = values[k]
                     if vk is None:
                         continue
                     if vk < v and not seen_lower_break:
                         lower_run += 1
+                        if clocks is not None and clocks[k] is not None:
+                            lower_first_clk = clocks[k] if lower_first_clk is None else lower_first_clk
+                            lower_last_clk = clocks[k]
                     elif vk >= v:
                         seen_lower_break = True
                         remaining_ge += 1
-                if lower_run >= min_agree and (
+                # The end of a game is sampled densely, so there many reads can be a few seconds: those don't undo
+                # a count that stood for over a minute (T-0322).
+                brief = (
+                    lower_first_clk is not None
+                    and lower_last_clk is not None
+                    and plateau_first_clk is not None
+                    and plateau_last_clk is not None
+                    and lower_last_clk - lower_first_clk < low_conf_min_span_s
+                    and plateau_last_clk - plateau_first_clk > 60.0
+                    and lower_run < plateau_non_null
+                )
+                if lower_run >= min_agree and not brief and (
                     remaining_ge == 0 or lower_run >= plateau_non_null or lower_run >= 5
                 ):
                     out[i] = None

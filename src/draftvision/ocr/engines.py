@@ -435,6 +435,24 @@ def _lone_shapes(crop_bgr: np.ndarray) -> Iterator[np.ndarray]:
             yield labels[y : y + h, x : x + w] == tall[0][1]
 
 
+def lone_ink(crop_bgr: np.ndarray) -> Optional[np.ndarray]:
+    """Return a mask of the dark digit in a crop that holds one on a light bar, or None (T-0322)."""
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    _, dark = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    height, width = gray.shape
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    inside = [
+        i
+        for i in range(1, count)
+        if stats[i][0] > 0
+        and stats[i][1] > 0
+        and stats[i][0] + stats[i][2] < width
+        and stats[i][1] + stats[i][3] < height
+        and stats[i][3] >= 0.35 * height
+    ]
+    return labels == inside[0] if len(inside) == 1 else None
+
+
 def read_lone_zero(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
     """Tell a single 0 by its shape, in a crop that only ever holds a count (T-0322).
 
@@ -462,15 +480,20 @@ def read_lone_seven(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
     """Tell a single 7 that a line reader took for a 1 (T-0322).
 
     A 7 is wide at the top and stands on a narrow foot left of its middle. The foot of a 1 is under its right edge,
-    or is a wide base. The confidence is how much of its width the top fills.
+    or is a wide base. The confidence is how much of its width the top fills. In slanted type the top fills less of
+    it, so there a top about twice as wide as the foot counts too; the small flag of a slanted 1 is far narrower.
     """
     for shape in _lone_shapes(crop_bgr):
         h, w = shape.shape
         rows = shape.sum(axis=1)
         end, foot = max(1, h // 8), shape[-max(1, h // 5) :].sum(axis=0)
-        top = float(np.median(rows[:end])) / w
-        if top >= 0.7 and np.median(rows[-end:]) <= 0.6 * w and float((np.arange(w) * foot).sum() / foot.sum()) < 0.5 * w:
-            return ("7", top)
+        top, bottom = float(np.median(rows[:end])), float(np.median(rows[-end:]))
+        if bottom > 0.6 * w or float((np.arange(w) * foot).sum() / foot.sum()) >= 0.5 * w:
+            continue
+        if top >= 0.7 * w:
+            return ("7", top / w)
+        if top >= 0.55 * w and top >= 1.7 * bottom:
+            return ("7", min(1.0, top / (2 * bottom)))
     return (None, 0.0)
 
 

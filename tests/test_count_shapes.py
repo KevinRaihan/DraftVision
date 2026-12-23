@@ -117,6 +117,7 @@ def _outline(*points):
 
 
 SEVEN = _outline((18, 8), (42, 8), (42, 16), (30, 52), (21, 52), (32, 16), (18, 16))
+SLANTED_SEVEN = _outline((27, 8), (44, 8), (42, 16), (25, 52), (18, 52), (33, 16), (25, 16))
 ONES = {
     "with a flag": _outline((22, 8), (38, 8), (38, 52), (30, 52), (30, 16), (22, 16)),
     "with a flag and a base": _outline(
@@ -129,6 +130,7 @@ ONES = {
 
 def test_a_seven_is_told_from_every_kind_of_one():
     assert read_lone_seven(SEVEN) == ("7", pytest.approx(1.0, abs=0.1))
+    assert read_lone_seven(SLANTED_SEVEN) == ("7", pytest.approx(1.0, abs=0.15))
     assert {name: read_lone_seven(one)[0] for name, one in ONES.items()} == dict.fromkeys(ONES)
 
 
@@ -183,3 +185,69 @@ def test_layout_search_counts_a_zero_the_reader_misses():
     assert autolayout._count(frame, box, lambda _c: (None, 0.0)) == 0
     assert autolayout._reads("red_kills", frame, box, lambda _c: (None, 0.0))
     assert not autolayout._reads("red_gold", frame, box, lambda _c: (None, 0.0))
+
+
+NAVY, TEAL = (70, 45, 20), (120, 115, 40)
+
+
+def _light_bar(color, beside=False, cut=False):
+    """A 3 as broadcasts print it in color on a small light bar, maybe with an icon beside it."""
+    crop = np.full((30, 28, 3), 245, np.uint8)
+    cv2.putText(crop, "3", (6, 23), cv2.FONT_HERSHEY_DUPLEX, 0.75, color, 2, cv2.LINE_AA)
+    if beside:
+        cv2.rectangle(crop, (25, 4), (27, 26), (60, 60, 60), -1)
+    if cut:
+        crop = crop[:, 8:]
+    return crop
+
+
+@pytest.mark.parametrize("color", [BLACK, NAVY, TEAL])
+@pytest.mark.parametrize("beside", [False, True])
+def test_a_digit_keeps_its_ink_whatever_its_color_and_the_icon_beside_it_goes(color, beside):
+    cleaned = HUDReader._clean_light_counter_crop(_light_bar(color, beside))
+    alone = cv2.cvtColor(_light_bar(color), cv2.COLOR_BGR2GRAY)
+    ink = alone < 160
+    assert (cleaned[:, :, 0][ink] == alone[ink]).all()
+    assert (cleaned[:, 25:] == 245).all()
+
+
+def test_colored_ink_is_still_dropped_when_no_digit_stands_alone():
+    """Then it may be an icon as well as a digit."""
+    assert (HUDReader._clean_light_counter_crop(_light_bar(TEAL, cut=True)) == 245).all()
+
+
+def test_both_digits_of_a_larger_count_are_kept():
+    crop = np.full((30, 44, 3), 245, np.uint8)
+    cv2.putText(crop, "12", (6, 23), cv2.FONT_HERSHEY_DUPLEX, 0.75, BLACK, 1)
+    cleaned = HUDReader._clean_light_counter_crop(crop)
+    assert (cleaned[crop < 130] == crop[crop < 130]).all()
+
+
+class _TwoViews:
+    """A line reader that reads the enlarged crop and the crop as it is on its own terms."""
+
+    def __init__(self, enlarged, as_is):
+        self.views = (enlarged, as_is)
+
+    def read_line(self, crop):
+        return self.views[crop.shape[0] <= 64]
+
+
+@pytest.mark.parametrize(
+    "enlarged,as_is,expected",
+    [
+        (("3", 0.95), ("3", 0.95), "3"),
+        (("3", 0.95), ("8", 0.95), None),
+        (("3", 0.95), ("3", 0.80), None),
+        (("3", 0.80), ("3", 0.95), None),
+    ],
+)
+@pytest.mark.parametrize("light", [True, False])
+def test_two_sure_views_that_agree_overrule_the_learned_digit(light, enlarged, as_is, expected):
+    reader = _reader()
+    reader.rapid = _TwoViews(enlarged, as_is)
+    reader.tier1.verify = lambda *_a: False
+    crop = _light_bar(BLACK)
+    frame = _on_screen(reader, "red_turret", crop if light else 255 - crop)
+    assert reader._read_text(frame, "red_turret")[0] == expected
+    assert not reader.tier1._pending  # and nothing is learned from it

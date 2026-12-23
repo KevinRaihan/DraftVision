@@ -19,6 +19,7 @@ from draftvision.ocr.engines import (
     parse_game_clock,
     parse_gold_value,
     read_lone_digit,
+    lone_ink,
     read_lone_seven,
     read_lone_zero,
 )
@@ -158,11 +159,16 @@ class HUDReader:
 
     @staticmethod
     def _clean_light_counter_crop(crop: np.ndarray) -> np.ndarray:
-        """Isolate dark neutral digit ink on bright light-background HUD bars (removes adjacent colored icons)."""
-        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-        # Colored broadcast icons (teal turtle/lord/turret) have high saturation; black digits have low S and low V.
-        ink_mask = (hsv[:, :, 2] < 135) & (hsv[:, :, 1] < 95)
+        """Isolate the digit on bright light-background HUD bars (removes adjacent colored icons)."""
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        digit = lone_ink(crop)
+        if digit is not None:
+            # Digits printed in dark blue or teal would lose most of their ink to the color rule below (T-0322).
+            ink_mask = cv2.dilate(digit.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        else:
+            # Colored broadcast icons (teal turtle/lord/turret) have high saturation; black digits have low S and low V.
+            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+            ink_mask = (hsv[:, :, 2] < 135) & (hsv[:, :, 1] < 95)
         cleaned = np.full_like(gray, 245, dtype=np.uint8)
         cleaned[ink_mask] = gray[ink_mask]
         return cv2.cvtColor(cleaned, cv2.COLOR_GRAY2BGR)
@@ -270,7 +276,12 @@ class HUDReader:
         ):
             self.tier1.evict(roi_tag, set(t1_before_reverify) | set(cleaned))
         elif is_ascii_digits(cleaned) and not self.tier1.verify(roi_tag, work_crop, cleaned):
-            return (None, 0.0)
+            # A thin digit a pixel wider than the learned one no longer looks like it. It is kept when another view of
+            # it reads the same and both reads are sure (T-0322).
+            again, again_conf = self.rapid.read_line(crop) if is_light_counter else self._read_padded_upscale(crop)
+            if min(t2_conf, again_conf) < 0.85 or re.sub(r"\s+", "", again or "") != cleaned:
+                return (None, 0.0)
+            disagreed = True
 
         if is_ascii_digits(cleaned) and t2_conf >= 0.85 and not disagreed:
             self.tier1.learn(
