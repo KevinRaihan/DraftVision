@@ -16,7 +16,7 @@ from draftvision.batch import run_batch
 from draftvision.ocr import engines
 from draftvision.ocr.engines import OCRBox, read_lone_digit
 from draftvision.ocr.hud import HUDReader
-from draftvision.profiles import load_profile, profile_for_stage
+from draftvision.profiles import load_profile, profiles_for_stage
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -256,39 +256,40 @@ def _profiles(root, **stages):
     return root
 
 
-def test_a_stage_picks_its_profile_exactly(tmp_path):
+def test_a_stage_picks_its_profiles_exactly(tmp_path):
     root = _profiles(tmp_path / "p", one=["Cup/Season 1"], ten=["Cup/Season 10"])
-    assert profile_for_stage(root, "Cup/Season 1") == root / "broadcasts" / "one.yaml"
-    assert profile_for_stage(root, "Cup/Season 2") is None
+    assert profiles_for_stage(root, "Cup/Season 1") == [root / "broadcasts" / "one.yaml"]
+    assert profiles_for_stage(root, "Cup/Season 2") == []
     (root / "again.yaml").write_text(yaml.safe_dump({"name": "again", "stages": ["Cup/Season 1"]}))
-    with pytest.raises(ValueError, match="more than one"):
-        profile_for_stage(root, "Cup/Season 1")
+    assert profiles_for_stage(root, "Cup/Season 1") == [root / "again.yaml", root / "broadcasts" / "one.yaml"]
 
 
 def test_batch_reads_each_game_with_the_profile_of_its_stage(tmp_path):
-    root = _profiles(tmp_path / "p", one=["Cup/Season 1"])
+    root = _profiles(tmp_path / "p", one=["Cup/Season 1", "Cup/Season 3"], two=["Cup/Season 3"])
     video = tmp_path / "v.mp4"
     video.write_bytes(b"x")
     rows = [
         {"match_id": "known", "source": str(video), "tournament": "Cup/Season 1"},
         {"match_id": "unknown", "source": str(video), "tournament": "Cup/Season 7"},
+        {"match_id": "two_bars", "source": str(video), "tournament": "Cup/Season 3"},
         {"match_id": "told", "source": str(video), "tournament": "Cup/Season 1", "profile": "mine.yaml"},
     ]
     (tmp_path / "list.json").write_text(json.dumps(rows))
     used = {}
 
-    def analyze(_path, *, profile_path, match_id, **_kw):
-        used[match_id] = profile_path
+    def analyze(_path, *, profile_path, match_id, auto_profiles=(), **_kw):
+        used[match_id] = (profile_path, *auto_profiles)
         raise RuntimeError("only the choice matters here")
 
     run_batch(tmp_path / "list.json", tmp_path / "out", profiles_dir=root, runner_fn=analyze, min_free_gb=0.0)
-    assert used == {"known": str(root / "broadcasts" / "one.yaml"), "unknown": "auto", "told": "mine.yaml"}
+    one, two = (str(root / "broadcasts" / f"{name}.yaml") for name in ("one", "two"))
+    assert used == {"known": (one,), "unknown": ("auto",), "two_bars": ("auto", one, two), "told": ("mine.yaml",)}
 
 
 @pytest.mark.parametrize("path", sorted((ROOT / "profiles" / "broadcasts").glob("[!_]*.yaml")), ids=lambda p: p.stem)
 def test_every_shipped_template_can_read_a_game(path):
     stages = yaml.safe_load(path.read_text())["stages"]
-    assert stages and all(profile_for_stage(ROOT / "profiles", stage) == path for stage in stages)
+    assert stages and all(path in profiles_for_stage(ROOT / "profiles", stage) for stage in stages)
     bar = load_profile(path).groups["top_bar"]
     assert {"game_clock", "blue_gold", "red_gold", "blue_kills", "red_kills"} <= set(bar)
     for what in ("turret", "lord", "turtle"):

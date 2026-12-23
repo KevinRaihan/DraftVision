@@ -19,6 +19,8 @@ from draftvision.ocr.engines import (
     parse_game_clock,
     parse_gold_value,
     read_lone_digit,
+    read_lone_seven,
+    read_lone_zero,
 )
 from draftvision.profiles import LayoutProfile
 from draftvision.scene import SceneDecision
@@ -182,6 +184,10 @@ class HUDReader:
         if crop is None:
             return (None, 0.0)
         roi_tag = self._font_bank_key(key)
+        if roi_tag is not None:
+            zero, likeness = read_lone_zero(crop)
+            if zero is not None:
+                return (zero, likeness)
         is_light_counter = (
             roi_tag is not None
             and roi_tag.endswith(":counters")
@@ -199,7 +205,8 @@ class HUDReader:
         if roi_tag is not None:
             if not needs_reverify:
                 t1_txt, t1_conf = self.tier1.read(roi_tag, work_crop)
-                if t1_txt is not None and t1_conf >= self.min_confidence:
+                known = t1_txt is not None and t1_conf >= self.min_confidence
+                if known and not (t1_txt == "1" and read_lone_seven(crop)[0] is not None):
                     self.tier1_hits += 1
                     self._tier1_since_verify[key] = self._tier1_since_verify.get(key, 0) + 1
                     return (t1_txt, t1_conf)
@@ -231,7 +238,11 @@ class HUDReader:
         # Cross-check small single-digit '1' reads against padded 3x upscale to catch clipped '7' -> '1' (T-0124).
         # Light counters already read via padded 3x upscale above; run the cross-check for raw dark-bar reads.
         disagreed = False
-        if (
+        seven, seven_conf = read_lone_seven(crop) if cleaned == "1" else (None, 0.0)
+        if seven is not None:
+            disagreed = True
+            t2_txt, t2_conf, cleaned = seven, seven_conf, seven
+        elif (
             not is_light_counter
             and cleaned == "1"
             and work_crop.shape[0] <= 64

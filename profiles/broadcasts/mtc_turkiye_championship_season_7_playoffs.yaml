@@ -2,6 +2,7 @@ name: mtc_turkiye_championship_season_7_playoffs
 inherits: _live.yaml
 stages:
   - "MTC Turkiye Championship/Season 7/Playoffs"
+  - "MTC Turkiye Championship/Season 7/Regular Season"
 rois:
   top_bar:
     game_clock: [0.4635, 0.0944, 0.0745, 0.0519]

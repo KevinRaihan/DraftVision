@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from draftvision.pipeline import MatchAnalysisSummary, analyze_match
-from draftvision.profiles import profile_for_stage
+from draftvision.profiles import profiles_for_stage
 from draftvision.video_slice import NoIndexError, fetch_slice, http_reader, remux
 
 TABLE_NAMES: Tuple[str, ...] = (
@@ -879,7 +879,11 @@ def run_batch(
 
             profile = entry.profile
             if profile == "auto" and entry.stage is not None:
-                profile = str(profile_for_stage(profiles_dir, entry.stage) or "auto")
+                of_stage = [str(path) for path in profiles_for_stage(profiles_dir, entry.stage)]
+                if len(of_stage) == 1:
+                    profile = of_stage[0]
+                elif of_stage:
+                    extra_args["auto_profiles"] = of_stage
 
             try:
                 if on_progress:

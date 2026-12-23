@@ -24,6 +24,7 @@ stages:
   - "MPL/Indonesia/Season 5/Playoffs"
   - "MPL/Indonesia/Season 5/Regular Season"
   - "MPL/Indonesia/Season 6/Regular Season"
+  - "MPL/Indonesia/Season 7/Playoffs"
   - "MPL/MENA/2022/Fall/Playoffs"
   - "MPL/MENA/2022/Fall/Regular Season"
   - "MPL/Philippines/Season 1/Playoffs"
@@ -45,13 +46,15 @@ stages:
   - "MSC/2021/Playoffs"
   - "MPL/Indonesia/Season 6/Playoffs"  # no frames seen; same season as the others
   - "MPL/Philippines/Season 4/Playoffs"  # no frames seen; same season as the others
+  - "M2 World Championship/Group Stage"
+  - "M1 World Championship/Playoffs"
 rois:
   top_bar:
     game_clock: [0.4703, 0.0019, 0.0609, 0.0398]
-    blue_gold: [0.3667, 0.0065, 0.0563, 0.0435]
-    red_gold: [0.6099, 0.0065, 0.0563, 0.0435]
-    blue_kills: [0.4266, 0.0074, 0.0234, 0.0370]
-    red_kills: [0.5510, 0.0074, 0.0234, 0.0370]
+    blue_gold: [0.3672, 0.0065, 0.0479, 0.0435]
+    red_gold: [0.6120, 0.0065, 0.0458, 0.0435]
+    blue_kills: [0.4245, 0.0074, 0.0255, 0.0370]
+    red_kills: [0.5510, 0.0074, 0.0250, 0.0370]
     blue_turret: [0.3281, 0.0157, 0.0130, 0.0259]
     blue_lord: [0.2760, 0.0157, 0.0130, 0.0259]
     red_turret: [0.6807, 0.0157, 0.0130, 0.0259]

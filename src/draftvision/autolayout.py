@@ -16,7 +16,7 @@ from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 import cv2
 import numpy as np
 
-from draftvision.ocr.engines import FixedFontDigitMatcher, OCRBox, parse_game_clock, read_lone_digit
+from draftvision.ocr.engines import FixedFontDigitMatcher, OCRBox, parse_game_clock, read_lone_digit, read_lone_zero
 
 WIDTH, HEIGHT = 1920, 1080
 BAR = (300, 0, 1620, 150)  # where the bar's text is searched, in 1920x1080 pixels
@@ -133,6 +133,8 @@ class _Live:
 
 
 def _count(frame: np.ndarray, box: Box, read: ReadLine) -> Optional[int]:
+    if read_lone_zero(_cut(frame, box))[0] is not None:
+        return 0
     text, conf = read(_cut(frame, box))
     text = (text or "").strip()
     return int(text) if conf >= 0.8 and _COUNT_RE.match(text) else None
@@ -163,6 +165,8 @@ def _count_spots(live: _Live, read: ReadLine, xs: Tuple[float, float], cy: float
 def _reads(name: str, frame: np.ndarray, box: Box, read: ReadLine) -> bool:
     if name.endswith(COUNTERS):
         return _digit(frame, box, read) is not None
+    if name.endswith("kills") and read_lone_zero(_cut(frame, box))[0] is not None:
+        return True
     text, conf = read(_cut(frame, box))
     text = (text or "").strip().strip("$@•€©*")
     if conf < 0.55:

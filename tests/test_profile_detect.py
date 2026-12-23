@@ -282,6 +282,7 @@ def _run_synthetic_auto_pipeline(
     visual_scores_by_name: dict[str, float],
     title: str | None = None,
     competition: str | None = None,
+    auto_profiles=(),
 ):
     import types
     import numpy as np
@@ -393,6 +394,7 @@ def _run_synthetic_auto_pipeline(
         enable_postgame=False,
         title=title,
         competition=competition,
+        auto_profiles=auto_profiles,
         rapid_engine=_FakeRapid(),
     )
     return summary, db, stream_counts
@@ -417,6 +419,24 @@ def test_t0212_auto_mode_falls_through_from_bad_first_pick_and_stores_rows(tmp_p
     rows = conn.execute("SELECT COUNT(*) FROM vod_hud_frames WHERE match_id = 'syn_match'").fetchone()[0]
     conn.close()
     assert rows == 8
+
+
+def test_a_stage_with_two_top_bars_is_read_with_the_one_that_fits(tmp_path, monkeypatch):
+    """Only the profiles of the stage compete, wherever their files are and whatever else would score (T-0322)."""
+    other_bar = tmp_path / "other_bar.yaml"
+    parent = REPO_ROOT / "profiles" / "mpl_id_s16_gf.yaml"
+    top_bar = "{game_clock: [0.47, 0.09, 0.06, 0.03]}"
+    other_bar.write_text(f"name: other_bar\ninherits: {parent}\nrois: {{top_bar: {top_bar}}}\n")
+    summary, _db, _ = _run_synthetic_auto_pipeline(
+        tmp_path,
+        monkeypatch,
+        num_frames=8,
+        initial_pick_name="m6_world",
+        fitting_profile_name="other_bar",
+        visual_scores_by_name={"mpl_id_s16_gf": 0.95, "other_bar": 0.90},
+        auto_profiles=[REPO_ROOT / "profiles" / "m6_world.yaml", other_bar],
+    )
+    assert (summary.error, summary.profile) == (None, "other_bar")
 
 
 def test_t0212_auto_mode_recovers_via_unique_title_when_visual_scores_low(tmp_path, monkeypatch):

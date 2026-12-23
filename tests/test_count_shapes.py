@@ -1,0 +1,185 @@
+"""T-0322: a 0, and a 7 read as a 1, are told by their shape, and nothing else may pass for them."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from draftvision import autolayout
+from draftvision.ocr.engines import read_lone_seven, read_lone_zero
+from draftvision.ocr.hud import HUDReader
+from draftvision.profiles import load_profile
+
+ROOT = Path(__file__).resolve().parents[1]
+WHITE, BLACK = (255, 255, 255), (0, 0, 0)
+
+
+def _printed(text, width=60, x=16):
+    """Digits as cv2 prints them, except the 0: its own is slashed, most broadcasts draw an open one."""
+    crop = np.zeros((60, width, 3), np.uint8)
+    for digit in text:
+        if digit == "0":
+            cv2.ellipse(crop, (x + 14, 31), (11, 16), 0, 0, 360, WHITE, 5, cv2.LINE_AA)
+        else:
+            cv2.putText(crop, digit, (x, 46), cv2.FONT_HERSHEY_DUPLEX, 1.4, WHITE, 4, cv2.LINE_AA)
+        x += 30
+    return crop
+
+
+def _slot(crop=None, x=20):
+    """The tall zero of many broadcasts: a block with a narrow slit."""
+    crop = np.zeros((60, 60, 3), np.uint8) if crop is None else crop
+    cv2.rectangle(crop, (x, 8), (x + 18, 52), WHITE, -1)
+    cv2.rectangle(crop, (x + 8, 18), (x + 10, 42), BLACK, -1)
+    return crop
+
+
+def _blurred_slot():
+    """The same zero on a small broadcast bar, where the slit is only a little darker than the digit."""
+    crop = _slot()
+    cv2.rectangle(crop, (28, 18), (30, 42), (170, 170, 170), -1)
+    return crop
+
+
+def _is_zero(crop):
+    return read_lone_zero(crop)[0] == "0"
+
+
+@pytest.mark.parametrize("dark_on_light", [False, True])
+def test_only_a_zero_is_told_by_its_shape(dark_on_light):
+    seen = [d for d in "0123456789" if _is_zero(255 - _printed(d) if dark_on_light else _printed(d))]
+    assert seen == ["0"]
+    for crop in (_slot(), _blurred_slot()):
+        assert _is_zero(255 - crop if dark_on_light else crop)
+
+
+@pytest.mark.parametrize("number", ["10", "20", "30"])
+def test_the_zero_of_a_larger_number_is_left_to_the_reader(number):
+    assert not _is_zero(_printed(number, width=90))
+    assert not _is_zero(_printed(number, width=90, x=-6))  # its first digit runs over the edge
+
+
+def test_scraps_and_stripes_beside_a_zero_do_not_hide_it():
+    crop = _slot()
+    cv2.rectangle(crop, (50, 20), (59, 34), WHITE, -1)  # part of an icon
+    cv2.line(crop, (8, 0), (8, 59), WHITE, 2)  # the frame of the box
+    assert _is_zero(crop)
+
+
+def test_a_zero_cut_off_by_the_box_is_not_told():
+    assert not _is_zero(_slot(x=0)[:, 0:])
+    assert not _is_zero(_slot()[:50])
+
+
+def test_other_closed_shapes_are_not_zeros():
+    wide = np.zeros((60, 90, 3), np.uint8)
+    cv2.rectangle(wide, (10, 15), (80, 45), WHITE, 6)
+    small = np.zeros((60, 60, 3), np.uint8)
+    cv2.circle(small, (30, 30), 7, WHITE, 3)
+    pinhole = np.zeros((60, 60, 3), np.uint8)
+    cv2.rectangle(pinhole, (15, 10), (45, 50), WHITE, -1)
+    cv2.rectangle(pinhole, (27, 27), (33, 33), BLACK, -1)
+    lopsided = np.zeros((60, 60, 3), np.uint8)
+    cv2.fillPoly(lopsided, [np.array([[30, 6], [54, 54], [6, 54]])], WHITE)
+    cv2.rectangle(lopsided, (26, 20), (34, 42), BLACK, -1)
+    aside, below, high, low = (np.zeros((60, 60, 3), np.uint8) for _ in range(4))
+    for crop, holes in ((aside, [(24, 32)]), (below, [(29, 38)]), (high, [(21, 30), (29, 28), (37, 30)]),
+                        (low, [(21, 28), (29, 30), (37, 28)])):
+        cv2.rectangle(crop, (15, 8), (45, 52), WHITE, -1)
+        for x, y in holes:
+            cv2.rectangle(crop, (x - 1, y - 7), (x + 3, y + 7), BLACK, -1)
+    assert [_is_zero(c) for c in (wide, small, pinhole, lopsided, aside, below, high, low)] == [False] * 8
+
+
+def test_a_zero_wider_than_it_is_tall_is_told():
+    crop = np.zeros((60, 80, 3), np.uint8)
+    cv2.rectangle(crop, (18, 14), (62, 44), WHITE, 7)
+    assert _is_zero(255 - crop)
+
+
+def test_an_empty_crop_is_not_a_zero():
+    assert read_lone_zero(np.zeros((0, 0, 3), np.uint8)) == (None, 0.0)
+
+
+def test_likeness_is_the_confidence():
+    even, leaning = _slot(), _slot()
+    cv2.rectangle(leaning, (20, 8), (24, 13), BLACK, -1)
+    assert 0.8 <= read_lone_zero(leaning)[1] < read_lone_zero(even)[1] <= 1.0
+
+
+def _outline(*points):
+    crop = np.zeros((60, 60, 3), np.uint8)
+    cv2.fillPoly(crop, [np.array(points)], WHITE)
+    return crop
+
+
+SEVEN = _outline((18, 8), (42, 8), (42, 16), (30, 52), (21, 52), (32, 16), (18, 16))
+ONES = {
+    "with a flag": _outline((22, 8), (38, 8), (38, 52), (30, 52), (30, 16), (22, 16)),
+    "with a flag and a base": _outline(
+        (20, 8), (34, 8), (34, 46), (40, 46), (40, 52), (20, 52), (20, 46), (26, 46), (26, 14), (20, 14)
+    ),
+    "plain": _outline((26, 8), (34, 8), (34, 52), (26, 52)),
+    "leaning, with a small flag": _outline((30, 8), (38, 8), (28, 52), (20, 52), (27, 18), (20, 18)),
+}
+
+
+def test_a_seven_is_told_from_every_kind_of_one():
+    assert read_lone_seven(SEVEN) == ("7", pytest.approx(1.0, abs=0.1))
+    assert {name: read_lone_seven(one)[0] for name, one in ONES.items()} == dict.fromkeys(ONES)
+
+
+class _Misreads:
+    """A line reader that is sure every count is the same digit."""
+
+    def __init__(self, digit="4"):
+        self.digit = digit
+
+    def read_line(self, _crop):
+        return (self.digit, 0.99)
+
+
+def _reader(digit="4"):
+    profile = load_profile(str(ROOT / "profiles" / "broadcasts" / "m4_world_championship_knockout_stage.yaml"))
+    return HUDReader(profile, rapid_engine=_Misreads(digit))
+
+
+def _on_screen(reader, key, crop):
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    x1, y1, x2, y2 = reader.profile.groups["top_bar"][key].to_pixels(1920, 1080)
+    frame[y1:y2, x1:x2] = cv2.resize(crop, (x2 - x1, y2 - y1), interpolation=cv2.INTER_AREA)
+    return frame
+
+
+def test_only_a_one_is_corrected_to_a_seven():
+    one, other = _reader("1"), _reader("4")
+    seven = _on_screen(one, "red_kills", SEVEN)
+    assert one._read_text(seven, "red_kills")[0] == "7"
+    assert other._read_text(seven, "red_kills")[0] == "4"
+    assert one._read_text(_on_screen(one, "red_kills", ONES["with a flag"]), "red_kills")[0] == "1"
+
+
+def test_a_remembered_one_does_not_pass_for_a_seven():
+    reader = _reader("1")
+    reader.tier1.read = lambda *_a: ("1", 0.99)
+    assert reader._read_text(_on_screen(reader, "red_kills", SEVEN), "red_kills")[0] == "7"
+
+
+def test_the_shape_overrules_the_reader_for_counts_only():
+    reader = _reader()
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    for key in ("blue_kills", "red_turret", "blue_gold"):
+        x1, y1, x2, y2 = reader.profile.groups["top_bar"][key].to_pixels(1920, 1080)
+        cv2.ellipse(frame, ((x1 + x2) // 2, (y1 + y2) // 2), ((y2 - y1) // 5, (y2 - y1) // 3), 0, 0, 360, WHITE, 3)
+    assert [reader._read_text(frame, k)[0] for k in ("blue_kills", "red_turret", "blue_gold")] == ["0", "0", "4"]
+
+
+def test_layout_search_counts_a_zero_the_reader_misses():
+    frame = _slot()
+    box = (0, 0, 60, 60)
+    assert autolayout._count(frame, box, lambda _c: (None, 0.0)) == 0
+    assert autolayout._reads("red_kills", frame, box, lambda _c: (None, 0.0))
+    assert not autolayout._reads("red_gold", frame, box, lambda _c: (None, 0.0))

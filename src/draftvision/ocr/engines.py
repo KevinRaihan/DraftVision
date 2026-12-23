@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -406,6 +406,72 @@ class RapidOCREngine:
             if text:
                 boxes.append(OCRBox(text=text, confidence=conf, bbox=(x1, y1, x2 - x1, y2 - y1)))
         return boxes
+
+
+def _lone_shapes(crop_bgr: np.ndarray) -> Iterator[np.ndarray]:
+    """Yield the one tall shape of a small crop as a mask, once per way of telling ink from background.
+
+    Nothing is yielded when a second shape is nearly as tall, like the 1 of a 10, or when the edge cuts the shape.
+    """
+    if crop_bgr is None or crop_bgr.size == 0:
+        return
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    height, width = gray.shape
+    middle, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # A narrow slit blurs to a grey between the digit and the bar, so each side is also cut closer to its own colour.
+    bright = float(np.median(gray[gray > middle])) if (gray > middle).any() else middle
+    dark = float(np.median(gray[gray <= middle]))
+    for ink in (
+        gray > middle, gray <= middle, gray > (middle + bright) / 2, gray <= (middle + dark) / 2,
+    ):  # fmt: skip
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+        # What crosses the whole box is background.
+        tall = sorted(((int(stats[i][3]), i) for i in range(1, count) if stats[i][3] < height), reverse=True)
+        if not tall or tall[0][0] < 0.35 * height or (len(tall) > 1 and tall[1][0] >= 0.6 * tall[0][0]):
+            continue
+        x, y, w, h = (int(v) for v in stats[tall[0][1]][:4])
+        if x > 0 and y > 0 and x + w < width and y + h < height and w <= 1.6 * h:
+            yield labels[y : y + h, x : x + w] == tall[0][1]
+
+
+def read_lone_zero(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
+    """Tell a single 0 by its shape, in a crop that only ever holds a count (T-0322).
+
+    Line readers take the zeros of many broadcast fonts for a 1, a letter or a symbol, and add digits made of the
+    scraps of icons next to them. A zero is the one digit with a single hole in its middle that looks the same
+    mirrored and upside down, and that likeness is its confidence.
+    """
+    for shape in _lone_shapes(crop_bgr):
+        h, w = shape.shape
+        count, _, stats, _ = cv2.connectedComponentsWithStats((~np.pad(shape, 1)).astype(np.uint8), connectivity=4)
+        # The first gap is the background around the shape.
+        holes = [stats[i] for i in range(2, count) if stats[i][4] >= 0.01 * w * h]
+        if len(holes) != 1:
+            continue
+        hx, hy, hw, hh = (int(v) for v in holes[0][:4])
+        if hh < 0.25 * h or abs(hx - 1 + hw / 2 - w / 2) > 0.1 * w or abs(hy - 1 + hh / 2 - h / 2) > 0.1 * h:
+            continue
+        likeness = min(float((shape & t).sum() / (shape | t).sum()) for t in (shape[:, ::-1], shape[::-1]))
+        if likeness >= 0.8:
+            return ("0", likeness)
+    return (None, 0.0)
+
+
+def read_lone_seven(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
+    """Tell a single 7 that a line reader took for a 1 (T-0322).
+
+    A 7 is wide at the top and stands on a narrow foot left of its middle. The foot of a 1 is under its right edge,
+    or is a wide base. The confidence is how much of its width the top fills.
+    """
+    for shape in _lone_shapes(crop_bgr):
+        h, w = shape.shape
+        rows = shape.sum(axis=1)
+        end, foot = max(1, h // 8), shape[-max(1, h // 5) :].sum(axis=0)
+        top = float(np.median(rows[:end])) / w
+        if top >= 0.7 and np.median(rows[-end:]) <= 0.6 * w and float((np.arange(w) * foot).sum() / foot.sum()) < 0.5 * w:
+            return ("7", top)
+    return (None, 0.0)
 
 
 def read_lone_digit(

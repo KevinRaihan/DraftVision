@@ -700,6 +700,7 @@ def analyze_match(
     source_start_s: Optional[float] = None,
     linked_at_s: Optional[float] = None,
     published_length_s: Optional[float] = None,
+    auto_profiles: Sequence[Path | str] = (),
     vision_engine: Optional[AppleVisionEngine] = None,
     rapid_engine: Optional[RapidOCREngine] = None,
     _initial_profile: Optional[LayoutProfile] = None,
@@ -712,7 +713,8 @@ def analyze_match(
     cut from that second of it, so the end of `vod` is not the end of the broadcast. `linked_at_s` is the
     second of `vod` the game is published at; play that ended before it belongs to an earlier game (T-0334).
     `published_length_s` is the game's published length; it only helps to tell where the game stops and other
-    footage begins (T-0335), and is never stored as a reading.
+    footage begins (T-0335), and is never stored as a reading. `auto_profiles` are the only profiles that
+    `profile_path="auto"` chooses from; by default it chooses from all of `profiles_dir` (T-0322).
     """
     t0 = time.perf_counter()
     rapid = rapid_engine or RapidOCREngine()
@@ -738,7 +740,12 @@ def analyze_match(
         pre_selected_profile = True
     else:
         profile = load_profile(profile_path) if profile_path.lower() != "auto" else None
-        registry = load_profile_registry(profiles_dir) if profile is None else None
+        if profile is not None:
+            registry = None
+        elif auto_profiles:
+            registry = {found.name: found for found in map(load_profile, auto_profiles)}
+        else:
+            registry = load_profile_registry(profiles_dir)
         auto_mode = profile is None
         if profile is None and registry is not None:
             probed = _probe_profile_from_video(
