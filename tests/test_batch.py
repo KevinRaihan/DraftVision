@@ -851,3 +851,36 @@ def test_t0299_cli_passes_max_consecutive_download_failures_to_batch(
 
 
 
+
+
+def test_t0335_stored_games_that_end_far_from_their_published_length_are_listed(tmp_path: Path) -> None:
+    """A game cut short, or one with foreign footage behind it, still stores fine; the summary has to say so."""
+    clocks = {"short": 580.0, "long": 640.0, "right": 591.0, "clockless": None, "unpublished": 300.0}
+    list_file = tmp_path / "matches.json"
+    list_file.write_text(
+        json.dumps(
+            [
+                {"match_id": m, "source": f"/tmp/{m}.mp4", "duration_s": None if m == "unpublished" else 600}
+                for m in clocks
+            ]
+        )
+    )
+
+    def _runner(_vod, *, db_path, match_id, **_kw):
+        _write_fake_match_db(Path(db_path), match_id)
+        conn = open_db(Path(db_path))
+        for i, (clock, live) in enumerate([(100.0, 1), (clocks[match_id], 1), (None, 0)]):
+            scene = "IN_GAME" if live else "UNKNOWN"
+            conn.execute(
+                "INSERT INTO vod_hud_frames (match_id, frame_idx, vod_time_s, scene, is_valid, clock_confidence, game_clock_s) "
+                "VALUES (?, ?, ?, ?, ?, 0.9, ?)",
+                (match_id, i, float(i), scene, live, None if match_id == "clockless" else clock),
+            )
+        conn.commit()
+        conn.close()
+        return _ok_summary(match_id)
+
+    summary = run_batch(list_file, tmp_path / "out", runner_fn=_runner)
+    assert summary.ok == 5
+    assert summary.wrong_length == {"short": [580.0, 600.0], "long": [640.0, 600.0]}
+    assert json.loads((tmp_path / "out" / "summary.json").read_text())["wrong_length"] == summary.wrong_length

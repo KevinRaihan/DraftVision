@@ -43,14 +43,14 @@ def test_a_reel_with_its_own_breaks_is_cut_off_at_its_first_clip():
     assert _cut(GAME + AWAY * 60 + _live(900, 2) + AWAY * 60 + _live(700, 2) + _live(1200, 2)) == 1000.0
 
 
-@pytest.mark.parametrize("published", [None, 470.0])
+@pytest.mark.parametrize("published", [None, 500.0])
 def test_the_last_play_between_a_replay_and_a_reel_is_kept(published):
     reel = _live(100, 2) + _live(250, 2) + _live(330, 2)
     script = GAME + AWAY * 2 + _live(430, 5) + AWAY * 60 + reel
     assert _cut(script, published_length_s=published) == 1070.0
 
 
-@pytest.mark.parametrize("published", [None, 450.0])
+@pytest.mark.parametrize("published", [None, 500.0])
 def test_a_clock_that_stalls_and_catches_up_does_not_end_the_game(published):
     """Some broadcasts freeze the picture for a while, then show the clock where it should be by now."""
     stalled = [("live", 400)] * 3 + AWAY + [("live", c) for c in (438, 438, 446)]
@@ -60,12 +60,12 @@ def test_a_clock_that_stalls_and_catches_up_does_not_end_the_game(published):
 def test_play_that_catches_up_before_a_reel_is_kept():
     stalled = [("live", 400)] * 3 + AWAY + [("live", c) for c in (438, 438, 446)]
     reel = _live(100, 2) + _live(250, 2) + _live(330, 2)
-    assert _cut(GAME + stalled + AWAY * 60 + reel, published_length_s=450.0) == 1070.0
+    assert _cut(GAME + stalled + AWAY * 60 + reel, published_length_s=500.0) == 1070.0
 
 
 def test_a_last_glimpse_of_the_game_needs_the_published_length_to_be_kept():
     script = GAME + AWAY * 2 + _live(430, 2) + AWAY * 60 + _live(100, 2) + _live(250, 2) + _live(330, 2)
-    assert _cut(script, published_length_s=440.0) == 1040.0
+    assert _cut(script, published_length_s=500.0) == 1040.0
     assert _cut(script) == 420.0
 
 
@@ -107,6 +107,25 @@ def test_a_last_glimpse_shorter_than_a_clock_second_is_kept():
     end = _frames([("live", 413), ("away",), ("live", 414), ("live", 414)])
     end = [replace(f, vod_time_s=s) for f, s in zip(end, (403.504, 404.0, 404.005, 404.506), strict=True)]
     assert footage_after_game_s([*_frames(GAME), *end]) is None
+
+
+def test_play_up_to_the_published_end_is_kept_after_a_gap_in_the_stream():
+    """The stream loses 200 s; the clock is further on than the video allows, and runs on to the end."""
+    assert _cut(GAME + AWAY * 2 + _live(620, 6), published_length_s=675.0) is None
+    assert _cut(GAME + AWAY * 2 + _live(620, 3) + AWAY + _live(660, 2), published_length_s=675.0) is None
+
+
+@pytest.mark.parametrize(
+    "clip,published",
+    [
+        (_live(620, 6), 720.0),  # stops short of the end
+        (_live(620, 6), 640.0),  # goes past it
+        (_live(620, 2) + _live(670, 2), 675.0),  # gets there by a cut
+        (_live(350, 5), 398.0),  # the end of the game shown again
+    ],
+)
+def test_other_clips_near_the_published_end_are_still_judged(clip, published):
+    assert _cut(GAME + AWAY * 2 + clip, published_length_s=published) == 420.0
 
 
 def test_one_misread_clock_does_not_end_the_game():

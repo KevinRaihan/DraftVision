@@ -149,6 +149,15 @@ def footage_after_game_s(
             published_length_s is None or c <= published_length_s or c - c_stop >= v - v_stop - 1.0
         )
 
+    def plays_to_the_end(i: int) -> bool:
+        """Whether play from frame i on is later than what came before and runs on, uncut, to the published end."""
+        if published_length_s is None or live[i][1] < live[i - 1][1]:
+            return False
+        last = i
+        while last + 1 < n and live[last + 1][1] <= live[i][1] + live[last + 1][0] - live[i][0] + 1.0:
+            last += 1
+        return abs(live[last][1] - published_length_s) <= 10.0
+
     def shown_and_skipped(first: int, end: int) -> Tuple[float, float]:
         """Clock seconds that the frames from `first` up to `end` show, and those cut out between them."""
         shown = skipped = 0.0
@@ -166,8 +175,8 @@ def footage_after_game_s(
     breaks = [i for i in range(1, n) if after_break[i]] + [n]
     for i, end in zip(breaks, breaks[1:], strict=False):
         shown, skipped = shown_and_skipped(i, n)
-        if shown_and_skipped(0, i)[0] < shown:
-            continue
+        if shown_and_skipped(0, i)[0] < shown or plays_to_the_end(i):
+            continue  # the stream can lose a minute of a game
         if published_length_s is not None and not any(may_go_on(k, i) for k in range(i, n)):
             return live[i][0]
         if skipped <= shown:

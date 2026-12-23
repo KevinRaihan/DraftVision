@@ -116,6 +116,7 @@ class BatchGameResult:
     git_dirty: Optional[int] = None
     vision_timeouts: int = 0
     unknown_layout: bool = False
+    last_clock_s: Optional[float] = None
 
     def as_dict(self) -> Dict:
         return asdict(self)
@@ -141,6 +142,8 @@ class BatchRunSummary:
     commits: Dict[str, int] = field(default_factory=dict)
     vision_timeouts: int = 0
     unknown_layouts: Dict[str, List[str]] = field(default_factory=dict)  # stage -> games no profile could read
+    # Stored games whose clock ends over 10 s away from the published length: [last clock, published length] (T-0335).
+    wrong_length: Dict[str, List[float]] = field(default_factory=dict)
 
     def as_dict(self) -> Dict:
         return asdict(self)
@@ -292,6 +295,15 @@ def _is_valid_finished_db(db_path: Path, match_id: str) -> bool:
             conn.close()
     except sqlite3.DatabaseError:
         return False
+
+
+def _last_clock_s(db_path: Path) -> Optional[float]:
+    """Return the highest game clock stored for live play, or None."""
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return conn.execute("SELECT MAX(game_clock_s) FROM vod_hud_frames WHERE is_valid = 1").fetchone()[0]
+    finally:
+        conn.close()
 
 
 def _default_yt_dlp_bin() -> str:
@@ -468,6 +480,7 @@ def _build_summary(
     commits: Dict[str, int] = {}
     total_vision_timeouts = 0
     unknown_layouts: Dict[str, List[str]] = {}
+    wrong_length: Dict[str, List[float]] = {}
 
     for entry in entries:
         rec = manifest.get(entry.match_id)
@@ -480,6 +493,9 @@ def _build_summary(
         st = str(rec.get("status") or "")
         if st == "ok":
             ok += 1
+            last_clock_s = rec.get("last_clock_s")
+            if entry.duration_s and last_clock_s is not None and abs(last_clock_s - entry.duration_s) > 10.0:
+                wrong_length[entry.match_id] = [last_clock_s, entry.duration_s]
             rc = rec.get("row_counts") or {}
             for t in TABLE_NAMES:
                 rows_per_table[t] += int(rc.get(t, 0))
@@ -518,6 +534,7 @@ def _build_summary(
         commits=dict(sorted(commits.items())),
         vision_timeouts=total_vision_timeouts,
         unknown_layouts=unknown_layouts,
+        wrong_length=wrong_length,
     )
 
 
@@ -972,6 +989,7 @@ def run_batch(
                             git_commit=eff_gc,
                             git_dirty=eff_gd,
                             vision_timeouts=int(getattr(summary, "vision_timeouts", 0)),
+                            last_clock_s=_last_clock_s(final_db),
                         ).as_dict()
                         if on_progress:
                             on_progress(
