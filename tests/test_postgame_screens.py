@@ -7,6 +7,7 @@ from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+import pytest
 
 from draftvision import pipeline
 from draftvision.detectors.items import ItemPurchaseEvent
@@ -333,9 +334,14 @@ def test_t0300_diff_cache_detects_scoreboard_to_scoreboard_p2_transition() -> No
     assert types == ["scoreboard", "scoreboard", "scoreboard_p2", "scoreboard_p2"]
 
 
-def test_t0300_replay_guard_blocks_all_five_live_tables_after_game_end(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("results_screen", [True, False])
+def test_t0300_replay_guard_blocks_all_five_live_tables_after_game_end(
+    tmp_path: Path, monkeypatch, results_screen: bool
+) -> None:
     """T-0300 Replay Guard: a synthetic replay frame after the game end boundary (earlier clock + different kills)
-    adds ZERO rows to vod_hud_frames, vod_events, vod_spell_events, vod_item_purchases, or vod_minimap_tracks."""
+    adds ZERO rows to vod_hud_frames, vod_events, vod_spell_events, vod_item_purchases, or vod_minimap_tracks.
+
+    T-0335: the same holds when no results screen is recognised, from the published length alone."""
     fake_vod = tmp_path / "replay_guard.mp4"
     fake_vod.write_bytes(b"")  # 0 bytes so ffmpeg tail/window probes don't invoke external ffmpeg
 
@@ -364,13 +370,13 @@ def test_t0300_replay_guard_blocks_all_five_live_tables_after_game_end(tmp_path:
                 clock_s=None,
                 clock_confidence=0.0,
                 has_minimap=False,
-                has_postgame_ui=True,
+                has_postgame_ui=results_screen,
             )
         # Post-end highlight replay with live-looking HUD at an earlier clock!
         return SceneObservation(
             frame_idx=frame_idx,
             vod_time_s=vod_time_s,
-            clock_s=30.0 + (frame_idx - 7) * 10.0,
+            clock_s=(30.0 if results_screen else 500.0) + (frame_idx - 7) * 10.0,
             clock_confidence=0.95,
             has_minimap=True,
         )
@@ -406,6 +412,9 @@ def test_t0300_replay_guard_blocks_all_five_live_tables_after_game_end(tmp_path:
                 blue_kills=bk,
                 red_kills=rk,
                 kills_confidence=0.95,
+                blue_gold=10_000,
+                red_gold=9_000,
+                gold_confidence=0.95,
             )
 
     class _FakeSpellTracker:
@@ -558,10 +567,14 @@ def test_t0300_replay_guard_blocks_all_five_live_tables_after_game_end(tmp_path:
         enable_draft=False,
         enable_postgame=True,
         vision_engine=_StubVision(),
+        published_length_s=None if results_screen else 131.0,
     )
     assert summary.error is None
 
     conn = open_db(db)
+    if not results_screen:
+        # The seconds between the game and the footage hold no play, and stay as they are.
+        conn.execute("DELETE FROM vod_hud_frames WHERE is_valid = 0")
     # Zero rows at or after the end boundary (t=40s) in ALL FIVE live tables!
     assert conn.execute("SELECT COUNT(*) FROM vod_hud_frames WHERE vod_time_s >= 40.0").fetchone()[0] == 0
     assert conn.execute("SELECT MAX(red_kills) FROM vod_hud_frames WHERE is_valid = 1").fetchone()[0] == 0

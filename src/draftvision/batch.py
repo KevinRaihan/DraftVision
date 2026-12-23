@@ -866,10 +866,12 @@ def run_batch(
                 _maybe_start_prefetch(todo_entries[pos + 1])
 
             # A downloaded slice starts at 0; a local file holds the whole broadcast and is read from the window on.
-            window_args: Dict[str, Any] = {}
+            extra_args: Dict[str, Any] = {}
+            if entry.duration_s is not None:
+                extra_args["published_length_s"] = entry.duration_s
             if entry.window is not None and entry.start_s is not None:
                 w0, w1 = entry.window
-                window_args = (
+                extra_args |= (
                     {"source_start_s": slice_start_s, "linked_at_s": entry.start_s - slice_start_s}
                     if slice_start_s is not None
                     else {"start_s": w0, "duration_s": w1 - w0, "linked_at_s": entry.start_s}
@@ -898,7 +900,7 @@ def run_batch(
                     season=entry.season,
                     title=entry.title,
                     source_url=entry.source if remote else None,
-                    **window_args,
+                    **extra_args,
                 )
                 if summary.incomplete:
                     tmp_db.unlink(missing_ok=True)

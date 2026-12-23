@@ -212,7 +212,7 @@ def test_batch_downloads_only_the_slice_of_a_streamed_game(tmp_path, prefetch):
         return out
 
     def _analyze(vod, *, db_path, match_id, **kw):
-        runs[match_id] = {k: kw.get(k) for k in ("source_url", "source_start_s", "linked_at_s", "start_s")}
+        runs[match_id] = {k: kw.get(k) for k in ("source_url", "source_start_s", "linked_at_s", "start_s", "published_length_s")}
         return _finished(db_path, match_id)
 
     done = run_batch(listed, tmp_path / "out", runner_fn=_analyze, prefetch=prefetch,
@@ -223,9 +223,11 @@ def test_batch_downloads_only_the_slice_of_a_streamed_game(tmp_path, prefetch):
     assert asked == [("a", None), ("b", (4700.0, 8300.0))]
     assert runs["a"] == {
         "source_url": "https://example.invalid/one", "source_start_s": None, "linked_at_s": None, "start_s": None,
+        "published_length_s": None,
     }
     assert runs["b"] == {
         "source_url": "https://example.invalid/two", "source_start_s": 4696.0, "linked_at_s": 304.0, "start_s": None,
+        "published_length_s": 900.0,
     }
 
 

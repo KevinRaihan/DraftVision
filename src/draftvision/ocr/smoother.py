@@ -112,6 +112,55 @@ def _split_game_segments(
     return [seg for seg in segments if seg]
 
 
+def footage_after_game_s(
+    frames: Sequence[HUDFrameReading],
+    *,
+    published_length_s: Optional[float] = None,
+) -> Optional[float]:
+    """Return the video second from which the clocks shown are not this game's any more, or None (T-0335).
+
+    Broadcasts fill the time after a game with cut footage of this and other games, top bar included. Play that is
+    really this game never shows more clock than video, so a stretch that mostly skips its clock was cut together.
+    With the game's published length known, a stretch after a break is also foreign when none of its frames can be
+    the rest of the game: each is earlier than where play stopped, or past the published end.
+    """
+    live: List[Tuple[float, float]] = []
+    after_break: List[bool] = []
+    off_air = False
+    for f in frames:
+        if not f.is_valid:
+            off_air = True
+        elif f.game_clock_s is not None:
+            live.append((f.vod_time_s, f.game_clock_s))
+            after_break.append(off_air)
+            off_air = False
+    n = len(live)
+    # Reads are whole seconds, so two of them can disagree with the video by a second.
+    offsets = [v - c for v, c in live]
+    offsets = [median(offsets[max(0, i - 1) : i + 2]) for i in range(n)]
+    shown = [0.0] * n  # clock covered by the video from frame i on
+    skipped = [0.0] * n  # clock that went by without being shown from frame i on
+    for i in range(n - 2, -1, -1):
+        (v0, c0), (v1, c1) = live[i], live[i + 1]
+        jump = offsets[i] - offsets[i + 1]
+        shown[i] = shown[i + 1] + min(max(0.0, c1 - c0), v1 - v0)
+        skipped[i] = skipped[i + 1] + (jump if jump > 1.0 else 0.0)
+
+    for i in range(1, n):
+        if not after_break[i] or shown[0] - shown[i] < shown[i]:
+            continue
+        v_stop, c_stop = live[i - 1]
+        if published_length_s is not None and not any(
+            0.0 <= c - c_stop <= v - v_stop + 1.0
+            and (c <= published_length_s or c - c_stop >= v - v_stop - 1.0)
+            for v, c in live[i:]
+        ):
+            return live[i][0]
+        if skipped[i] > shown[i]:
+            return live[i][0]
+    return None
+
+
 def _median_with_conf(
     values: Sequence[Optional[int]],
     confs: Sequence[Optional[float]],

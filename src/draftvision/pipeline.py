@@ -100,7 +100,7 @@ from draftvision.ocr.postgame_screens import (
     classify_postgame_frame,
     scan_postgame_window,
 )
-from draftvision.ocr.smoother import smooth_hud_series
+from draftvision.ocr.smoother import footage_after_game_s, smooth_hud_series
 from draftvision.profiles import (
     LayoutProfile,
     detect_profile_from_frame,
@@ -699,6 +699,7 @@ def analyze_match(
     source_url: Optional[str] = None,
     source_start_s: Optional[float] = None,
     linked_at_s: Optional[float] = None,
+    published_length_s: Optional[float] = None,
     vision_engine: Optional[AppleVisionEngine] = None,
     rapid_engine: Optional[RapidOCREngine] = None,
     _initial_profile: Optional[LayoutProfile] = None,
@@ -710,6 +711,8 @@ def analyze_match(
     `source_url` is the published video when `vod` is a downloaded copy. `source_start_s` says `vod` is a slice
     cut from that second of it, so the end of `vod` is not the end of the broadcast. `linked_at_s` is the
     second of `vod` the game is published at; play that ended before it belongs to an earlier game (T-0334).
+    `published_length_s` is the game's published length; it only helps to tell where the game stops and other
+    footage begins (T-0335), and is never stored as a reading.
     """
     t0 = time.perf_counter()
     rapid = rapid_engine or RapidOCREngine()
@@ -1670,6 +1673,19 @@ def analyze_match(
     if tail_draft_frames and vision_incomplete_error is None:
         _flush_pending_draft_frames()
 
+    def _drop_footage_after_game() -> None:
+        """Forget everything read from the first second that no longer shows this game (T-0335)."""
+        cut_s = footage_after_game_s(raw_hud_frames, published_length_s=published_length_s)
+        if cut_s is None:
+            return
+        raw_hud_frames[:] = [f for f in raw_hud_frames if f.vod_time_s < cut_s]
+        all_spell_events[:] = [e for e in all_spell_events if e.vod_time_s < cut_s]
+        all_item_events[:] = [e for e in all_item_events if e.vod_time_s < cut_s]
+        all_minimap_tracks[:] = [t for t in all_minimap_tracks if t.vod_time_s < cut_s]
+        all_turret_events[:] = [e for e in all_turret_events if e.vod_time_s < cut_s]
+
+    _drop_footage_after_game()
+
     # T-0252: On sparse runs (< 0.5 fps) over a local video file, probe the final seconds after the
     # last valid live gameplay frame at 0.5 s spacing so late base-push kills and turrets that fall
     # between 10 s frames are captured with real decoded timestamps and confirmed by smoothing.
@@ -1934,6 +1950,7 @@ def analyze_match(
                 source_url=source_url,
                 source_start_s=source_start_s,
                 linked_at_s=linked_at_s,
+                published_length_s=published_length_s,
                 vision_engine=vision_engine,
                 rapid_engine=rapid,
                 _initial_profile=next_prof,
