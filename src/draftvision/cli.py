@@ -248,6 +248,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_gl.add_argument("--out", required=True, help="Output CSV: every game, linked or not, with its status")
     p_gl.add_argument("--tiers", default="1,2", help="Comma-separated tournament tiers (default: 1,2)")
 
+    p_sg = sub.add_parser("sample-games", help="Draw a random sample of playable games from every stage of a game list")
+    p_sg.add_argument("--list", required=True, dest="list_file", help="Game list written by build-game-list")
+    p_sg.add_argument("--out", required=True, help="Output CSV, usable as a batch list")
+    p_sg.add_argument("--share", type=float, default=0.05, help="Share of each stage to draw (default: 0.05)")
+    p_sg.add_argument("--at-least", type=int, default=3, help="Fewest games per stage, if it has them (default: 3)")
+    p_sg.add_argument("--seed", required=True, help="Any text; the same seed draws the same sample")
+    p_sg.add_argument("--exclude", action="append", default=[], help="List whose games must not be drawn (repeatable)")
+
     p_batch = sub.add_parser("batch", help="Process a match list into per-game DBs with resume & disk safety")
     p_batch.add_argument("--list", required=True, dest="list_file", help="Match list file (CSV, JSON, or JSONL)")
     p_batch.add_argument("--out", required=True, help="Output directory (writes dbs/, manifest.json, summary.json)")
@@ -896,6 +904,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         games = build_game_list(args.official_db, args.pages_dir, tiers=tiers)
         write_game_list(games, args.out)
         print(json.dumps(summarize_game_list(games), indent=2))
+        return 0
+
+    if args.command == "sample-games":
+        from draftvision.game_list import sample_games
+
+        counts = sample_games(
+            args.list_file, args.out, share=args.share, at_least=args.at_least, seed=args.seed, exclude=args.exclude
+        )
+        print(json.dumps({"stages": len(counts), "games": sum(counts.values())}, indent=2))
         return 0
 
     if args.command == "batch":

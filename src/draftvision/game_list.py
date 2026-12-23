@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import csv
 import json
+import random
 import re
 import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Collection, Dict, Iterator, List, Optional, Sequence, Tuple
 
 SINGLE = "single_video"  # the video is linked by this game only, with no start time
 TIMED = "timed_stream"  # the link carries this game's start time inside a longer video
@@ -212,3 +213,49 @@ def summarize_game_list(games: Sequence[GameLink]) -> Dict[str, object]:
         "stages_with_a_playable_game": sum(1 for c in stages.values() if any(c[s] for s in PLAYABLE)),
         "duplicate_match_ids": len(games) - len({g.match_id for g in games}),
     }
+
+
+def sample_games(
+    list_path: Path | str,
+    out_path: Path | str,
+    *,
+    share: float,
+    at_least: int,
+    seed: str,
+    exclude: Collection[Path | str] = (),
+) -> Dict[str, int]:
+    """Write a random sample of the playable games to `out_path`; return the number drawn per stage (T-0320).
+
+    Each stage is cut into equal stretches of time with one game drawn from each, so a sample always spans the
+    whole stage. The same seed gives the same sample. Games in the `exclude` lists are never drawn.
+    """
+    taken = {row["match_id"] for path in exclude for row in _read_rows(path)}
+    rows = _read_rows(list_path)
+    stages: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+    for row in rows:
+        if row["status"] in PLAYABLE:
+            stages[row["tournament"]].append(row)
+    drawn: List[Dict[str, str]] = []
+    counts: Dict[str, int] = {}
+    for stage, games in stages.items():
+        rng = random.Random(f"{seed}:{stage}")
+        wanted = max(at_least, round(share * len(games)))
+        free = sorted(
+            (g for g in games if g["match_id"] not in taken),
+            key=lambda g: (g["date"], g["source"], int(g["start_s"] or 0), g["match_id"]),
+        )
+        n = min(wanted, len(free))
+        drawn += [free[rng.randrange(i * len(free) // n, (i + 1) * len(free) // n)] for i in range(n)]
+        counts[stage] = n
+    path = Path(out_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]) if rows else [f.name for f in fields(GameLink)])
+        writer.writeheader()
+        writer.writerows(drawn)
+    return counts
+
+
+def _read_rows(path: Path | str) -> List[Dict[str, str]]:
+    with Path(path).open(encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))
