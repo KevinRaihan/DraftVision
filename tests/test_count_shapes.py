@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from draftvision import autolayout
-from draftvision.ocr.engines import read_lone_seven, read_lone_zero
+from draftvision.ocr.engines import read_lone_bar, read_lone_seven, read_lone_zero
 from draftvision.ocr.hud import HUDReader
 from draftvision.profiles import load_profile
 
@@ -251,3 +251,24 @@ def test_two_sure_views_that_agree_overrule_the_learned_digit(light, enlarged, a
     frame = _on_screen(reader, "red_turret", crop if light else 255 - crop)
     assert reader._read_text(frame, "red_turret")[0] == expected
     assert not reader.tier1._pending  # and nothing is learned from it
+
+
+@pytest.mark.parametrize("dark_on_light", [False, True])
+def test_only_a_plain_bar_is_told_as_a_one(dark_on_light):
+    def told(crop):
+        return read_lone_bar(255 - crop if dark_on_light else crop)[0]
+
+    assert told(ONES["plain"]) == "1"
+    assert [d for d in "0123456789" if told(_printed(d))] == []
+    assert told(SEVEN) is None and told(SLANTED_SEVEN) is None
+    assert told(_slot()) is None and told(_slot(x=2)) is None  # the slit of a tall zero is a bar too
+    assert told(_outline((28, 8), (30, 8), (36, 52), (22, 52))) is None  # narrow, but no bar
+    assert read_lone_bar(np.zeros((0, 0, 3), np.uint8)) == (None, 0.0)
+
+
+@pytest.mark.parametrize(("unsure", "expected"), [(("I", 0.4), "1"), (("1", 0.4), "1"), (("4", 0.99), "4")])
+def test_a_plain_bar_is_used_only_when_the_reader_is_unsure(unsure, expected):
+    reader = _reader()
+    reader.rapid = _TwoViews(unsure, unsure)
+    assert reader._read_text(_on_screen(reader, "red_turret", ONES["plain"]), "red_turret")[0] == expected
+    assert reader._read_text(_on_screen(reader, "blue_gold", ONES["plain"]), "blue_gold")[0] == unsure[0]

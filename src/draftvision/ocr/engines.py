@@ -408,8 +408,10 @@ class RapidOCREngine:
         return boxes
 
 
-def _lone_shapes(crop_bgr: np.ndarray) -> Iterator[np.ndarray]:
+def _lone_shapes(crop_bgr: np.ndarray, *, light: bool = True, dark: bool = True) -> Iterator[np.ndarray]:
     """Yield the one tall shape of a small crop as a mask, once per way of telling ink from background.
+
+    `light` and `dark` say which side may be the ink.
 
     Nothing is yielded when a second shape is nearly as tall, like the 1 of a 10, or when the edge cuts the shape.
     """
@@ -421,10 +423,15 @@ def _lone_shapes(crop_bgr: np.ndarray) -> Iterator[np.ndarray]:
     middle, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     # A narrow slit blurs to a grey between the digit and the bar, so each side is also cut closer to its own colour.
     bright = float(np.median(gray[gray > middle])) if (gray > middle).any() else middle
-    dark = float(np.median(gray[gray <= middle]))
-    for ink in (
-        gray > middle, gray <= middle, gray > (middle + bright) / 2, gray <= (middle + dark) / 2,
-    ):  # fmt: skip
+    dim = float(np.median(gray[gray <= middle]))
+    for allowed, ink in (
+        (light, gray > middle),
+        (dark, gray <= middle),
+        (light, gray > (middle + bright) / 2),
+        (dark, gray <= (middle + dim) / 2),
+    ):
+        if not allowed:
+            continue
         count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
         # What crosses the whole box is background.
         tall = sorted(((int(stats[i][3]), i) for i in range(1, count) if stats[i][3] < height), reverse=True)
@@ -531,6 +538,24 @@ def read_lone_seven(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
             return ("7", top / w)
         if top >= 0.55 * w and top >= 1.7 * bottom:
             return ("7", min(1.0, top / (2 * bottom)))
+    return (None, 0.0)
+
+
+def read_lone_bar(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
+    """Tell a 1 printed as a plain bar, in a crop that only ever holds a count (T-0322).
+
+    Line readers aren't sure whether it is a 1, an I or a rule. The slit of a tall 0 is a bar as well, but as bright
+    as the background. The confidence is how much of its box the bar fills.
+    """
+    if crop_bgr is None or crop_bgr.size == 0:
+        return (None, 0.0)
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    middle, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    on_light = float(np.median(np.concatenate([gray[0], gray[-1], gray[:, 0], gray[:, -1]]))) > middle
+    for shape in _lone_shapes(crop_bgr, light=not on_light, dark=on_light):
+        h, w = shape.shape
+        if w <= 0.35 * h and shape.mean() >= 0.85:
+            return ("1", float(shape.mean()))
     return (None, 0.0)
 
 

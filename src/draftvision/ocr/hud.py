@@ -18,6 +18,7 @@ from draftvision.ocr.engines import (
     is_ascii_digits,
     parse_game_clock,
     parse_gold_value,
+    read_lone_bar,
     read_lone_digit,
     digits_before_colon,
     lone_ink,
@@ -238,6 +239,8 @@ class HUDReader:
             t2_conf < self.min_confidence or not is_ascii_digits(re.sub(r"\s+", "", t2_txt or ""))
         ):
             t2_txt, t2_conf = read_lone_digit(self.rapid.read_line, crop)
+            if t2_txt is None:
+                t2_txt, t2_conf = read_lone_bar(crop)
         self.tier2_hits += 1
         self._tier1_since_verify[key] = 0
 
