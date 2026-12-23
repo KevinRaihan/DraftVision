@@ -159,6 +159,9 @@ def load_match_list(list_path: Path | str) -> List[BatchMatchEntry]:
         source = norm.get("source") or norm.get("url") or norm.get("video") or norm.get("vod") or ""
         if not source:
             raise ValueError(f"Row {idx + 1} in {path} is missing source/url/video")
+        if norm.get("start_s"):
+            # T-0319: the whole stream would be downloaded and read as one game.
+            raise ValueError(f"Row {idx + 1} in {path} starts inside a longer video (start_s); not supported yet")
         raw_id = norm.get("match_id") or norm.get("id") or f"match_{idx + 1:04d}"
         mid = sanitize_match_id(raw_id)
         if mid in seen_ids:

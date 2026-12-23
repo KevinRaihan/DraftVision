@@ -242,6 +242,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_acc.add_argument("--verbose", action="store_true", help="Print per-game mismatch details")
     p_acc.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output instead of table")
 
+    p_gl = sub.add_parser("build-game-list", help="Find each official game's video in the cached wiki pages (offline)")
+    p_gl.add_argument("--official-db", required=True, help="Official game database (opened read-only)")
+    p_gl.add_argument("--pages-dir", required=True, help="Directory of cached wiki pages (one JSON per page)")
+    p_gl.add_argument("--out", required=True, help="Output CSV: every game, linked or not, with its status")
+    p_gl.add_argument("--tiers", default="1,2", help="Comma-separated tournament tiers (default: 1,2)")
+
     p_batch = sub.add_parser("batch", help="Process a match list into per-game DBs with resume & disk safety")
     p_batch.add_argument("--list", required=True, dest="list_file", help="Match list file (CSV, JSON, or JSONL)")
     p_batch.add_argument("--out", required=True, help="Output directory (writes dbs/, manifest.json, summary.json)")
@@ -882,6 +888,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             print(format_accuracy_table(acc_summary, verbose=args.verbose))
         return 1 if acc_summary.missing_dbs else 0
+
+    if args.command == "build-game-list":
+        from draftvision.game_list import build_game_list, summarize_game_list, write_game_list
+
+        tiers = [int(t) for t in args.tiers.split(",") if t.strip()]
+        games = build_game_list(args.official_db, args.pages_dir, tiers=tiers)
+        write_game_list(games, args.out)
+        print(json.dumps(summarize_game_list(games), indent=2))
+        return 0
 
     if args.command == "batch":
         batch_summary = run_batch(
