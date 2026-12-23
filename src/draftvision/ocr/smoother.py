@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import accumulate
 from statistics import median
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -135,28 +136,48 @@ def footage_after_game_s(
             after_break.append(off_air)
             off_air = False
     n = len(live)
-    # Reads are whole seconds, so two of them can disagree with the video by a second.
+    # Video seconds minus clock. It grows while a game is paused or its picture stalls, and never falls below where
+    # it started, because play never shows more clock than video. Reads are whole seconds, so both can be off by one.
     offsets = [v - c for v, c in live]
     offsets = [median(offsets[max(0, i - 1) : i + 2]) for i in range(n)]
-    shown = [0.0] * n  # clock covered by the video from frame i on
-    skipped = [0.0] * n  # clock that went by without being shown from frame i on
-    for i in range(n - 2, -1, -1):
-        (v0, c0), (v1, c1) = live[i], live[i + 1]
-        jump = offsets[i] - offsets[i + 1]
-        shown[i] = shown[i + 1] + min(max(0.0, c1 - c0), v1 - v0)
-        skipped[i] = skipped[i + 1] + (jump if jump > 1.0 else 0.0)
+    lowest = list(accumulate(offsets, min))
 
-    for i in range(1, n):
-        if not after_break[i] or shown[0] - shown[i] < shown[i]:
+    def may_go_on(k: int, i: int) -> bool:
+        """Whether frame k can be the rest of the game that was last seen in frame i - 1."""
+        (v, c), (v_stop, c_stop) = live[k], live[i - 1]
+        return c >= c_stop and v - c >= lowest[i - 1] - 1.0 and (
+            published_length_s is None or c <= published_length_s or c - c_stop >= v - v_stop - 1.0
+        )
+
+    def shown_and_skipped(first: int, end: int) -> Tuple[float, float]:
+        """Clock seconds that the frames from `first` up to `end` show, and those cut out between them."""
+        shown = skipped = 0.0
+        low = offsets[first]
+        for k in range(first + 1, end):
+            (v0, c0), (v1, c1) = live[k - 1], live[k]
+            shown += min(max(0.0, c1 - c0), v1 - v0)
+            if offsets[k] < low - 1.0:
+                skipped += low - offsets[k]
+                low = offsets[k]
+            elif offsets[k] > offsets[k - 1]:
+                low = offsets[k]  # the clock stood still or went back
+        return shown, skipped
+
+    breaks = [i for i in range(1, n) if after_break[i]] + [n]
+    for i, end in zip(breaks, breaks[1:], strict=False):
+        shown, skipped = shown_and_skipped(i, n)
+        if shown_and_skipped(0, i)[0] < shown:
             continue
-        v_stop, c_stop = live[i - 1]
-        if published_length_s is not None and not any(
-            0.0 <= c - c_stop <= v - v_stop + 1.0
-            and (c <= published_length_s or c - c_stop >= v - v_stop - 1.0)
-            for v, c in live[i:]
-        ):
+        if published_length_s is not None and not any(may_go_on(k, i) for k in range(i, n)):
             return live[i][0]
-        if skipped[i] > shown[i]:
+        if skipped <= shown:
+            continue
+        # The last play of the game can lie between two breaks, with the cut footage only after the second. Without
+        # the published length, that takes a stretch showing more clock than went by unseen before it.
+        unseen = live[i][1] - live[i - 1][1]
+        if not all(may_go_on(k, i) for k in range(i, end)) or (
+            published_length_s is None and unseen > shown_and_skipped(i, end)[0]
+        ):
             return live[i][0]
     return None
 

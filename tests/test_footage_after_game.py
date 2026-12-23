@@ -43,6 +43,32 @@ def test_a_reel_with_its_own_breaks_is_cut_off_at_its_first_clip():
     assert _cut(GAME + AWAY * 60 + _live(900, 2) + AWAY * 60 + _live(700, 2) + _live(1200, 2)) == 1000.0
 
 
+@pytest.mark.parametrize("published", [None, 470.0])
+def test_the_last_play_between_a_replay_and_a_reel_is_kept(published):
+    reel = _live(100, 2) + _live(250, 2) + _live(330, 2)
+    script = GAME + AWAY * 2 + _live(430, 5) + AWAY * 60 + reel
+    assert _cut(script, published_length_s=published) == 1070.0
+
+
+@pytest.mark.parametrize("published", [None, 450.0])
+def test_a_clock_that_stalls_and_catches_up_does_not_end_the_game(published):
+    """Some broadcasts freeze the picture for a while, then show the clock where it should be by now."""
+    stalled = [("live", 400)] * 3 + AWAY + [("live", c) for c in (438, 438, 446)]
+    assert _cut(GAME + stalled, published_length_s=published) is None
+
+
+def test_play_that_catches_up_before_a_reel_is_kept():
+    stalled = [("live", 400)] * 3 + AWAY + [("live", c) for c in (438, 438, 446)]
+    reel = _live(100, 2) + _live(250, 2) + _live(330, 2)
+    assert _cut(GAME + stalled + AWAY * 60 + reel, published_length_s=450.0) == 1070.0
+
+
+def test_a_last_glimpse_of_the_game_needs_the_published_length_to_be_kept():
+    script = GAME + AWAY * 2 + _live(430, 2) + AWAY * 60 + _live(100, 2) + _live(250, 2) + _live(330, 2)
+    assert _cut(script, published_length_s=440.0) == 1040.0
+    assert _cut(script) == 420.0
+
+
 def test_one_clip_past_the_published_end_is_cut_off():
     script = GAME + AWAY * 60 + _live(700, 3)
     assert _cut(script, published_length_s=404.0) == 1000.0
@@ -77,6 +103,12 @@ def test_the_last_seconds_seen_after_a_break_is_kept():
     assert footage_after_game_s([*_frames(GAME), *end]) is None
 
 
+def test_a_last_glimpse_shorter_than_a_clock_second_is_kept():
+    end = _frames([("live", 413), ("away",), ("live", 414), ("live", 414)])
+    end = [replace(f, vod_time_s=s) for f, s in zip(end, (403.504, 404.0, 404.005, 404.506), strict=True)]
+    assert footage_after_game_s([*_frames(GAME), *end]) is None
+
+
 def test_one_misread_clock_does_not_end_the_game():
     rest = _live(430, 25)
     rest[12] = ("live", 5000)
@@ -89,6 +121,16 @@ def test_a_clip_too_far_ahead_for_the_time_that_passed_is_cut_off():
 
 def test_a_short_dropout_after_a_pause_does_not_end_the_game():
     assert _cut(GAME + AWAY * 60 + _live(430, 10) + _live(560, 10)) is None
+
+
+def test_a_few_lost_seconds_do_not_end_a_game_that_went_on():
+    assert _cut(GAME + AWAY * 60 + _live(430, 2) + AWAY + _live(465, 10)) is None
+
+
+def test_stalls_after_a_break_are_not_cuts():
+    """A clock that stands still for 30 s, three times, still shows every second of the game."""
+    stalls = [("live", c) for start in (430, 470, 510) for c in (start, start, start, start + 30)]
+    assert _cut(GAME + AWAY * 60 + stalls) is None
 
 
 def test_a_clip_shown_before_the_game_does_not_end_it():
