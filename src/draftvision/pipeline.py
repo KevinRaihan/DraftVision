@@ -44,7 +44,9 @@ from draftvision.events import (
 from draftvision.hud_slots import (
     DraftPlayerRef,
     HudSlotMap,
+    PanelRoster,
     draft_players_from_result,
+    extract_hud_card_igns,
     load_draft_players_from_db,
     merge_hud_slot_mapping,
     resolve_played_heroes_from_hud_portraits,
@@ -59,6 +61,7 @@ from draftvision.ocr.draft import (
     parse_lineup_frame,
     read_top_bar_team_tags,
     reconcile_team_identity,
+    team_from_top_bar_alone,
     save_draft_to_db,
     save_lineup_to_db,
 )
@@ -879,6 +882,8 @@ def analyze_match(
     last_top_bar_tag_try_s = -999.0
     game_ended_at_vod_s: Optional[float] = None
     first_postgame_vod_s: Optional[float] = None
+    roster = PanelRoster()
+    last_roster_try_s = -999.0
 
     def _collect_draft_pools() -> Tuple[List[str], List[str]]:
         b_pool: List[str] = []
@@ -1153,6 +1158,7 @@ def analyze_match(
         nonlocal lineup_result, postgame_result, best_postgame_filled, draft_players, slot_map
         nonlocal valid_gameplay_frames, minimap_live_frames, hud_fit_frames, last_game_index, last_draft_vod_s
         nonlocal last_lineup_vod_s, last_postgame_try_s, last_slot_map_try_s, slot_map_attempts, last_hud_portrait_try_s
+        nonlocal roster, last_roster_try_s
         nonlocal hud_portrait_attempts, top_bar_tag_samples, last_top_bar_tag_try_s, game_ended_at_vod_s, first_postgame_vod_s
         raw_hud_frames.clear()
         all_spell_events.clear()
@@ -1184,6 +1190,8 @@ def analyze_match(
         last_top_bar_tag_try_s = -999.0
         game_ended_at_vod_s = None
         first_postgame_vod_s = None
+        roster = PanelRoster()
+        last_roster_try_s = -999.0
 
     def _process_active_frame(img_bgr, f_idx: int, v_time_s: float):
         nonlocal valid_gameplay_frames, minimap_live_frames, hud_fit_frames
@@ -1192,7 +1200,7 @@ def analyze_match(
         nonlocal last_slot_map_try_s, slot_map_attempts, last_hud_portrait_try_s, hud_portrait_attempts
         nonlocal draft_players, lineup_result, slot_map
         nonlocal top_bar_tag_samples, last_top_bar_tag_try_s
-        nonlocal game_ended_at_vod_s, first_postgame_vod_s
+        nonlocal game_ended_at_vod_s, first_postgame_vod_s, last_roster_try_s
 
         assert profile is not None and hud_reader is not None
         obs = observe_frame(
@@ -1405,6 +1413,27 @@ def analyze_match(
                     top_bar_blue_tags.append(tb_b)
                 if tb_r is not None:
                     top_bar_red_tags.append(tb_r)
+            # T-0331: a video that opens on live play shows its players only on the side panels.
+            if (
+                enable_draft
+                and not draft_players
+                and roster.frames < PanelRoster.MAX_FRAMES
+                and (v_time_s - last_roster_try_s) >= 20.0
+            ):
+                last_roster_try_s = v_time_s
+                panel_names = _run_vision_checked(
+                    "hud_cards",
+                    img_bgr,
+                    v_time_s,
+                    lambda ve: extract_hud_card_igns(img_bgr, profile, vision_engine=ve),
+                )
+                roster.observe(img_bgr, profile, names=panel_names or {}, portrait_matcher=portrait_matcher)
+                slot_map = roster.slot_map()
+                if spell_tracker is not None:
+                    spell_tracker.apply_slot_map(slot_map)
+                if item_detector is not None:
+                    item_detector.apply_slot_map(slot_map)
+
             # T-0133 / T-0247: Retry unresolved HUD cards with backoff so long 1 fps runs never spam
             # hundreds of redundant Vision calls when a slot stays unreadable.
             hud_card_interval = 2.0 if slot_map_attempts < 8 else 15.0
@@ -1439,7 +1468,8 @@ def analyze_match(
                 1 for b in slot_map.bindings.values() if b.canonical_slot is not None and b.hero is None
             )
             if (
-                portrait_matcher is not None
+                draft_players
+                and portrait_matcher is not None
                 and slot_map.resolved_count() > 0
                 and mapped_missing_hero > 0
                 and hud_portrait_attempts < 6
@@ -2026,6 +2056,8 @@ def analyze_match(
             with conn:
                 save_hud_frames_to_db(conn, match_id, raw_hud_frames, commit=False)
             core_events = rebuild_derived_events(conn, match_id)
+            if not draft_players:
+                roster.save_to_db(conn, match_id)
             if slot_map.resolved_count() > 0:
                 slot_map.save_to_db(conn, match_id)
             if enable_spells and spell_tracker is not None:
@@ -2319,6 +2351,10 @@ def analyze_match(
                 other_red,
                 known_teams=known_comp_teams,
             )
+            if agg_draft is None and lu_res is None and postgame_result is None:
+                # T-0331: no other screen can confirm the top bar, so its own frames have to agree.
+                rec_blue, rec_blue_name, rec_blue_c = team_from_top_bar_alone(top_bar_blue_tags)
+                rec_red, rec_red_name, rec_red_c = team_from_top_bar_alone(top_bar_red_tags)
             conn.execute(
                 """
                 UPDATE vod_matches

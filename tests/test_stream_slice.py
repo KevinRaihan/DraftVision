@@ -56,7 +56,7 @@ class _Reader:
         )
 
 
-def _run(tmp_path, monkeypatch, script, spells=False, **kwargs):
+def _run(tmp_path, monkeypatch, script, spells=False, draft=False, **kwargs):
     """Analyse a made-up broadcast. `script` holds one `("live", clock)`, `("draft",)` or `("results",)` per frame."""
     vod = tmp_path / "stream.mp4"
     vod.write_bytes(b"not a video")
@@ -98,7 +98,7 @@ def _run(tmp_path, monkeypatch, script, spells=False, **kwargs):
         enable_spells=spells,
         enable_items=False,
         enable_minimap=False,
-        enable_draft=False,
+        enable_draft=draft,
         vision_engine=_Vision(),
         **kwargs,
     )

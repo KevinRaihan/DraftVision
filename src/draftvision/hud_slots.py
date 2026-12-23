@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections import Counter
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -565,3 +566,113 @@ def load_draft_players_from_db(conn: sqlite3.Connection, match_id: str) -> List[
         DraftPlayerRef(side=r[0], slot=int(r[1]), ign=r[2], hero=r[3], draft_hero=r[4])
         for r in rows
     ]
+
+
+@dataclass(frozen=True)
+class PanelPlayer:
+    side: str
+    slot: int
+    ign: Optional[str]
+    ign_confidence: Optional[float]
+    hero: Optional[str]
+    hero_confidence: Optional[float]
+
+
+class PanelRoster:
+    """Players and heroes read from the in-game side panels alone, for videos with no draft or line-up (T-0331).
+
+    Every sampled frame casts one vote per panel. A name or hero is only used once it has two votes and more than
+    half of them, and a hero that two panels claim is given to neither.
+    """
+
+    MAX_FRAMES = 12
+    MIN_VOTES = 2
+    HERO_MIN_SCORE = 0.80
+    HERO_MIN_MARGIN = 0.06
+
+    def __init__(self) -> None:
+        self.frames = 0
+        self._names: Dict[Tuple[str, int], List[Tuple[str, float]]] = {}
+        self._heroes: Dict[Tuple[str, int], List[Tuple[str, float]]] = {}
+
+    @classmethod
+    def _settled(cls, votes: Sequence[Tuple[str, float]]) -> Tuple[Optional[str], Optional[float]]:
+        if not votes:
+            return (None, None)
+        value, n = Counter(v for v, _ in votes).most_common(1)[0]
+        if n < cls.MIN_VOTES or 2 * n <= len(votes):
+            return (None, None)
+        return (value, round(sum(c for v, c in votes if v == value) / n, 4))
+
+    def observe(
+        self,
+        frame_bgr: np.ndarray,
+        profile: LayoutProfile,
+        *,
+        names: Dict[Tuple[str, int], List[Tuple[str, float]]],
+        portrait_matcher,
+    ) -> None:
+        """Add one live frame's votes; `names` is what `extract_hud_card_igns` read on it."""
+        from draftvision.detectors.minimap import get_hud_portrait_boxes, inspect_hud_portraits
+
+        for key, candidates in names.items():
+            if candidates:
+                self._names.setdefault(key, []).append(candidates[0])
+        self.frames += 1
+        if portrait_matcher is None:
+            return
+        h, w = frame_bgr.shape[:2]
+        dead, _ = inspect_hud_portraits(frame_bgr, profile)
+        pad = 6
+        for side in ("blue", "red"):
+            for slot, (x1, y1, x2, y2) in enumerate(get_hud_portrait_boxes(profile, w, h)[f"{side}_portraits"]):
+                key = (side, slot)
+                if key in dead or self._settled(self._heroes.get(key, ()))[0] is not None:
+                    continue
+                crop = frame_bgr[max(0, y1 - pad) : min(h, y2 + pad), max(0, x1 - pad) : min(w, x2 + pad)]
+                ranked = sorted(portrait_matcher.score_hud_portrait(crop).items(), key=lambda kv: -kv[1])
+                if not ranked:
+                    continue
+                hero, score = ranked[0]
+                runner_up = ranked[1][1] if len(ranked) > 1 else 0.0
+                if score >= self.HERO_MIN_SCORE and score - runner_up >= self.HERO_MIN_MARGIN:
+                    self._heroes.setdefault(key, []).append((hero, score))
+
+    def players(self) -> List[PanelPlayer]:
+        """Return the ten panels in screen order; anything not settled stays None."""
+        heroes = {key: self._settled(votes) for key, votes in self._heroes.items()}
+        claims = Counter(hero for hero, _ in heroes.values() if hero is not None)
+        out: List[PanelPlayer] = []
+        for side in ("blue", "red"):
+            for slot in range(5):
+                hero, hero_conf = heroes.get((side, slot), (None, None))
+                if hero is not None and claims[hero] > 1:
+                    hero, hero_conf = None, None
+                ign, ign_conf = self._settled(self._names.get((side, slot), ()))
+                out.append(PanelPlayer(side, slot, ign, ign_conf, hero, hero_conf))
+        return out
+
+    def slot_map(self) -> HudSlotMap:
+        """Without a draft the panel order is the player order, so every panel is its own slot."""
+        return HudSlotMap(
+            {
+                (p.side, p.slot): HudSlotBinding(p.side, p.slot, p.slot, p.ign, p.hero, p.ign, p.ign_confidence)
+                for p in self.players()
+            }
+        )
+
+    def save_to_db(self, conn: sqlite3.Connection, match_id: str) -> int:
+        """Store the settled players of a match that has none yet; return how many rows were written."""
+        if conn.execute("SELECT 1 FROM vod_players WHERE match_id = ? LIMIT 1", (match_id,)).fetchone():
+            return 0
+        known = [p for p in self.players() if p.ign is not None or p.hero is not None]
+        conn.executemany(
+            "INSERT INTO vod_players (match_id, side, slot, ign, ign_source, ign_confidence, hero, hero_confidence) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (match_id, p.side, p.slot, p.ign, "hud" if p.ign else None, p.ign_confidence, p.hero, p.hero_confidence)
+                for p in known
+            ],
+        )
+        conn.commit()
+        return len(known)

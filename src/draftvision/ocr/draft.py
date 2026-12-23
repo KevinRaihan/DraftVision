@@ -2137,6 +2137,20 @@ def is_concise_team_tag(text: Optional[str]) -> bool:
     return " " not in s and 2 <= len(s) <= 6 and s.isalnum()
 
 
+def team_from_top_bar_alone(
+    reads: Sequence[Tuple[str, float]],
+) -> Tuple[Optional[str], Optional[str], Optional[float]]:
+    """Return `(tag, printed name, confidence)` when at least 3 frames, and most of them, print the same team (T-0331)."""
+    groups: Dict[str, List[Tuple[str, float]]] = {}
+    for text, conf in reads:
+        groups.setdefault(text.strip().upper(), []).append((text.strip(), conf))
+    best = max(groups.values(), key=len, default=[])
+    if len(best) < 3 or 2 * len(best) <= len(reads):
+        return (None, None, None)
+    text, conf = best[0][0], round(sum(c for _, c in best) / len(best), 4)
+    return (text, None, conf) if is_concise_team_tag(text) else (None, text, conf)
+
+
 def reconcile_team_identity(
     draft_tag: Optional[str],
     draft_conf: Optional[float],
