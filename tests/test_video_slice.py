@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import struct
 import subprocess
@@ -22,10 +23,10 @@ def _box(kind: bytes, body: bytes) -> bytes:
     return struct.pack(">I4s", 8 + len(body), kind) + body
 
 
-def _video(version=0, nested=False, gap=0) -> bytes:
+def _video(version=0, nested=False, gap=0, first_s=0) -> bytes:
     """A made-up MP4: header, index, then 40 segments of 5 s whose bytes are their own number."""
     header = _box(b"ftyp", b"test") + _box(b"moov", b"m" * 50)
-    times = struct.pack(">QQ" if version else ">II", 0, gap)
+    times = struct.pack(">QQ" if version else ">II", first_s * 1000, gap)
     refs = b"".join(
         struct.pack(">III", (100 + i) | (0x80000000 if nested else 0), SEGMENT_S * 1000, 0) for i in range(SEGMENTS)
     )
@@ -54,6 +55,24 @@ def test_only_the_segments_of_the_window_are_written(tmp_path, monkeypatch, vers
     body = b"".join(bytes([i]) * (100 + i) for i in range(10, 15))
     assert out.read_bytes() == _box(b"ftyp", b"test") + _box(b"moov", b"m" * 50) + body
     assert all(b - a <= 64 for a, b in asked[1:])
+
+
+def test_a_video_whose_clock_starts_late_is_cut_by_its_own_clock(tmp_path):
+    out = tmp_path / "g.mp4"
+    assert fetch_slice(_reader(_video(first_s=30)), (52.0, 71.0), out) == 50.0
+    assert out.read_bytes().endswith(b"m" + b"".join(bytes([i]) * (100 + i) for i in range(4, 9)))
+
+
+def test_an_answer_shorter_than_asked_is_continued_where_it_stopped(tmp_path):
+    video, out = _video(), tmp_path / "g.mp4"
+    whole = _reader(video)
+    fetch_slice(lambda a, b: whole(a, b) if a == 0 else whole(a, min(b, a + 9)), (52.0, 71.0), out)
+    assert out.read_bytes().endswith(b"".join(bytes([i]) * (100 + i) for i in range(10, 15)))
+
+
+def test_an_index_longer_than_the_first_read_is_refused():
+    with pytest.raises(NoIndexError):
+        video_slice.segment_index(_video()[:200])
 
 
 def test_a_window_past_the_end_stops_at_the_end_or_fails_when_nothing_is_left(tmp_path):
@@ -109,6 +128,14 @@ def test_a_broken_connection_is_retried_and_a_refusal_is_not(monkeypatch):
     with pytest.raises(urllib.error.HTTPError) as err:
         http_reader("https://example.invalid/v", {}, wait=waits.append)(10, 13)
     assert len(seen) == 1 and is_rate_limit_error(err.value)
+
+
+def test_an_answer_cut_off_midway_is_retried_and_the_last_error_is_kept(monkeypatch):
+    _urlopen(monkeypatch, [http.client.IncompleteRead(b"a"), _Reply()])
+    assert http_reader("https://example.invalid/v", {}, wait=lambda _s: None)(10, 13) == b"abc"
+    _urlopen(monkeypatch, [TimeoutError("first")] * 3 + [TimeoutError("the last one")])
+    with pytest.raises(TimeoutError, match="the last one"):
+        http_reader("https://example.invalid/v", {}, wait=lambda _s: None)(10, 13)
 
 
 def test_a_connection_that_stays_down_ends_as_an_error_the_batch_retries(monkeypatch):
