@@ -524,7 +524,8 @@ def get_code_provenance(repo_root: Optional[Path] = None) -> Tuple[Optional[str]
         if not sha:
             return (None, None)
         st_proc = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=no"],
+            # Without this flag `git status` rewrites the index, and a timeout then leaves the repo locked.
+            ["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
             cwd=cwd,
             capture_output=True,
             text=True,
