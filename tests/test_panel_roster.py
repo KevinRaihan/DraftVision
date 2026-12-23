@@ -10,12 +10,14 @@ from tests.test_stream_slice import _live, _run
 
 from draftvision import pipeline
 from draftvision.detectors import minimap
-from draftvision.hud_slots import PanelRoster
+from draftvision.hud_slots import PanelRoster, _filter_ign_candidates
 from draftvision.ocr.draft import team_from_top_bar_alone
+from draftvision.ocr.engines import OCRBox
 from draftvision.profiles import load_profile
 from draftvision.schema import open_db
 
-PROFILE = load_profile(Path(__file__).resolve().parents[1] / "profiles" / "m6_world.yaml")
+ROOT = Path(__file__).resolve().parents[1]
+PROFILE = load_profile(ROOT / "profiles" / "m6_world.yaml")
 FRAME = np.zeros((1080, 1920, 3), np.uint8)
 NOBODY: dict = {}
 
@@ -134,3 +136,48 @@ def test_players_already_known_from_a_draft_are_left_alone(tmp_path, monkeypatch
 )
 def test_a_team_needs_three_agreeing_top_bars(reads, team):
     assert team_from_top_bar_alone([(r, 0.9) for r in reads]) == team
+
+
+def test_a_level_label_is_never_a_name():
+    texts = ["LV.4", "LV 13", "LY 11", "L.V. 13", "Lv.7.", "4/0/2", "Livia", "LV4X", "Lyn"]
+    assert [t for t, _ in _filter_ign_candidates([OCRBox(t, 0.9, (0, 0, 1, 1)) for t in texts])] == ["Livia", "LV4X", "Lyn"]
+
+
+@pytest.mark.parametrize("path", sorted((ROOT / "profiles").rglob("[!_]*.yaml")), ids=lambda p: p.stem)
+def test_no_profile_cuts_the_player_names(path):
+    """The client prints names from 6 px off the left edge and up to 6 px off the right edge of the picture."""
+    profile = load_profile(str(path))
+    blue = profile.get("hud_cards", "blue_strip").to_pixels(1920, 1080)
+    red = profile.get("hud_cards", "red_strip").to_pixels(1920, 1080)
+    border = profile.get("spatial", "minimap").to_pixels(1920, 1080)[0]  # a shrunken picture starts further in
+    assert blue[0] - border <= 6 and red[2] + border >= 1914
+
+
+def test_the_panels_are_watched_longer_only_while_someone_is_unsettled():
+    names = {(s, i): [(f"{s}{'abcde'[i]}", 1.0)] for s in ("blue", "red") for i in range(5)}
+    heroes = [{f"Hero{i}": 0.95} for i in range(10)]
+    settled, no_hero, no_name = PanelRoster(), PanelRoster(), PanelRoster()
+    for frame in range(1, PanelRoster.MAX_FRAMES_UNSETTLED + 1):
+        assert settled.wants_more() is (frame <= PanelRoster.MAX_FRAMES)
+        assert no_hero.wants_more() and no_name.wants_more()
+        if frame <= PanelRoster.MAX_FRAMES:
+            _look(settled, names=names, scores=heroes if frame <= 2 else [{}])
+        _look(no_hero, names=names, scores=[*heroes[:9], {}] if frame <= 2 else [{}])
+        _look(no_name, names={k: v for k, v in names.items() if k != ("red", 4)}, scores=heroes if frame <= 2 else [{}])
+    assert not no_hero.wants_more() and not no_name.wants_more()
+
+
+def test_the_pipeline_keeps_watching_an_unsettled_panel(tmp_path, monkeypatch):
+    late = PanelRoster.MAX_FRAMES + 3
+    seen = []
+
+    def names(*_a, **_kw):
+        seen.append(1)
+        return {("blue", 0): [("Quillo", 1.0)]} if len(seen) > late else {}
+
+    monkeypatch.setattr(pipeline, "extract_hud_card_igns", names)
+    monkeypatch.setattr(pipeline, "read_top_bar_team_tags", lambda *_a, **_kw: (None, None))
+    _run(tmp_path, monkeypatch, _live(5, 60), draft=True)
+    conn = open_db(tmp_path / "out.db")
+    assert [r[0] for r in conn.execute("SELECT ign FROM vod_players")] == ["Quillo"]
+    conn.close()

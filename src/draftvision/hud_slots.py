@@ -23,6 +23,8 @@ from draftvision.profiles import LayoutProfile
 
 
 _KDA_RE = re.compile(r"\d+\s*/\s*\d+")
+# The level beside the name, as redrawn panels print it: "LV.4", often read as "LY 11" or "L.V. 13".
+_LEVEL_RE = re.compile(r"^\W*L\W?[VY]\W*\d{1,2}\W*$", re.IGNORECASE)
 _PURE_NUM_RE = re.compile(r"^[\d\s.,:%$£+\-()]+$")
 
 
@@ -125,7 +127,7 @@ def _filter_ign_candidates(boxes: Sequence[OCRBox]) -> List[Tuple[str, float]]:
         txt = b.text.strip()
         if not txt:
             continue
-        if _KDA_RE.search(txt) or "/" in txt or _PURE_NUM_RE.match(txt):
+        if _KDA_RE.search(txt) or "/" in txt or _PURE_NUM_RE.match(txt) or _LEVEL_RE.match(txt):
             continue
         letters = sum(1 for ch in txt if ch.isalpha())
         if letters < 2:
@@ -586,6 +588,7 @@ class PanelRoster:
     """
 
     MAX_FRAMES = 12
+    MAX_FRAMES_UNSETTLED = 36  # marks drawn over the portraits can leave few clear views of one
     MIN_VOTES = 2
     HERO_MIN_SCORE = 0.80
     HERO_MIN_MARGIN = 0.06
@@ -637,6 +640,12 @@ class PanelRoster:
                 runner_up = ranked[1][1] if len(ranked) > 1 else 0.0
                 if score >= self.HERO_MIN_SCORE and score - runner_up >= self.HERO_MIN_MARGIN:
                     self._heroes.setdefault(key, []).append((hero, score))
+
+    def wants_more(self) -> bool:
+        """Whether another frame can still settle something."""
+        if self.frames < self.MAX_FRAMES:
+            return True
+        return self.frames < self.MAX_FRAMES_UNSETTLED and any(p.ign is None or p.hero is None for p in self.players())
 
     def players(self) -> List[PanelPlayer]:
         """Return the ten panels in screen order; anything not settled stays None."""

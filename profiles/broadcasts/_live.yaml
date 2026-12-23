@@ -13,8 +13,8 @@ rois:
     replay_badge: [0.0104, 0.2778, 0.1042, 0.0556]   # 20, 300, 200x60
 
   hud_cards:
-    blue_strip: [0.0052, 0.2963, 0.1042, 0.4444]     # 10, 320, 200x480
-    red_strip: [0.8906, 0.2963, 0.1042, 0.4444]      # 1710, 320, 200x480
+    blue_strip: [0.0026, 0.2963, 0.1068, 0.4444]     # 5, 320, 205x480
+    red_strip: [0.8906, 0.2963, 0.1063, 0.4444]      # 1710, 320, 204x480: names end 6 px from the edge
     blue_portraits: [0.0073, 0.3333, 0.0271, 0.3815] # 5x 52x52 circular HUD hero portraits
     red_portraits: [0.9656, 0.3333, 0.0271, 0.3815]
     blue_ult_pips: [0.0044, 0.3432, 0.0063, 0.3422]  # 5x 12x12 ult pips

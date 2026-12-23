@@ -1429,7 +1429,7 @@ def analyze_match(
             if (
                 enable_draft
                 and not draft_players
-                and roster.frames < PanelRoster.MAX_FRAMES
+                and roster.wants_more()
                 and (v_time_s - last_roster_try_s) >= 20.0
             ):
                 last_roster_try_s = v_time_s
