@@ -4,6 +4,11 @@ stages:
   - "MPL/Malaysia/Season 9/Regular Season"
   - "MPL/Malaysia/Season 9/Playoffs"  # no frames seen; same season as the others
 rois:
+  hud_cards:  # the red panel is drawn 7% smaller than the blue one all season
+    red_strip: [0.8986, 0.2981, 0.0985, 0.4120]
+    red_portraits: [0.9681, 0.3380, 0.0251, 0.3537]
+    red_ult_pips: [0.9904, 0.3416, 0.0058, 0.3172]
+    red_spell_icons: [0.9430, 0.3650, 0.0184, 0.3396]
   top_bar:
     game_clock: [0.4958, 0.0037, 0.0542, 0.0389]
     blue_gold: [0.4026, 0.0111, 0.0333, 0.0269]
