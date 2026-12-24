@@ -24,6 +24,12 @@ The item pictures of the end screens (`data/postgame_item_refs`) are cut from sa
 uv run draftvision build-item-refs --frames data/dev_postgame_frames --out data/postgame_item_refs
 ```
 
+Faces of heroes as the in-game panels print them (skins, and portraits of older clients) are cut the same way from the frames listed in `profiles/panel_hero_art.csv`:
+
+```bash
+uv run draftvision build-hero-faces --frames data/census --out data/assets/heroes_panel
+```
+
 ## Running tests
 
 Tests that depend on gitignored local screenshots (`outputs/`), synced icons/catalog (`data/`), or a local DraftPicks database are marked `@pytest.mark.local`:

@@ -152,6 +152,7 @@ class PortraitTemplateMatcher:
         self._color_squares: Dict[str, np.ndarray] = {}
         self._extra_color_squares: Dict[str, List[np.ndarray]] = {}
         self._color_64: Dict[str, np.ndarray] = {}
+        self._panel_faces: Dict[str, List[np.ndarray]] = {}
         self._ban_gray_sources: Dict[str, List[np.ndarray]] = {}
         self._ban_templates_cache: Optional[List[Tuple[str, List, List]]] = None
         self._ban_result_cache: Dict[Tuple[bytes, Tuple[int, ...], float, float], Tuple[Optional[str], float]] = {}
@@ -254,6 +255,13 @@ class PortraitTemplateMatcher:
                             self._extra_color_squares.setdefault(canonical, []).append(sq_bgr)
                         else:
                             self._color_squares[canonical] = sq_bgr
+
+        # Faces as the player panels print them, several per hero: `<hero>__<n>.png` (T-0341).
+        for png in sorted((root.parent / "heroes_panel").glob("*__*.png")):
+            canonical = resolver.resolve(png.stem.split("__")[0], allow_fuzzy=False, allow_prefix=False)
+            face = cv2.imread(str(png), cv2.IMREAD_COLOR)
+            if canonical and canonical not in without and face is not None:
+                self._panel_faces.setdefault(canonical, []).append(face)
 
     @staticmethod
     def _build_circular_mask(size: int) -> np.ndarray:
@@ -761,7 +769,11 @@ class PortraitTemplateMatcher:
         scores: Dict[str, float] = {}
         for hero in pool:
             best_v = -1.0
-            sources = [self._color_64[hero], *self._extra_color_squares.get(hero, ())]
+            sources = [
+                self._color_64[hero],
+                *self._extra_color_squares.get(hero, ()),
+                *self._panel_faces.get(hero, ()),
+            ]
             for src in sources:
                 sh, sw = src.shape[:2]
                 mg = max(1, int(round(min(sh, sw) * 0.14)))

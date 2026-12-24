@@ -8,18 +8,21 @@ rather than silently inheriting the raw HUD row index.
 
 from __future__ import annotations
 
+import csv
 import re
 import sqlite3
 from collections import Counter
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
 
-from draftvision.ocr.draft import DraftResult, _split_vertical
+from draftvision.ocr.draft import DraftResult, _split_vertical, normalise_hero_key
 from draftvision.ocr.engines import AppleVisionEngine, OCRBox
-from draftvision.profiles import LayoutProfile
+from draftvision.profiles import LayoutProfile, load_profile
 
 
 _KDA_RE = re.compile(r"\d+\s*/\s*\d+")
@@ -689,3 +692,35 @@ class PanelRoster:
         )
         conn.commit()
         return len(known)
+
+
+def rebuild_panel_faces(recipe_path: Path | str, frames_dir: Path | str, templates_dir: Path | str, out_dir: Path | str) -> int:
+    """Cut the panel faces of heroes out of saved frames again; return how many were written (T-0341).
+
+    The recipe has one line per picture: the hero, the template that places the panels, the frame and the panel.
+    Nothing is written when a frame is missing or `out_dir` already holds files.
+    """
+    from draftvision.detectors.minimap import get_hud_portrait_boxes
+
+    out = Path(out_dir)
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(f"{out} already holds files; choose a new folder")
+    with Path(recipe_path).open(encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    missing = sorted({r["frame"] for r in rows if not (Path(frames_dir) / r["frame"]).is_file()})
+    if missing:
+        raise FileNotFoundError(f"{len(missing)} frames are missing, first {missing[0]}")
+    out.mkdir(parents=True, exist_ok=True)
+    count: Counter[str] = Counter()
+    for r in rows:
+        frame = cv2.imread(str(Path(frames_dir) / r["frame"]))
+        if frame is None:
+            raise OSError(f"could not read {r['frame']}")
+        profile = load_profile(Path(templates_dir) / f"{r['template']}.yaml")
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = get_hud_portrait_boxes(profile, w, h)[f"{r['side']}_portraits"][int(r["slot"])]
+        key = normalise_hero_key(r["hero"])
+        count[key] += 1
+        if not cv2.imwrite(str(out / f"{key}__{count[key]:02d}.png"), frame[y1:y2, x1:x2]):
+            raise OSError(f"could not write a face of {r['hero']}")
+    return sum(count.values())

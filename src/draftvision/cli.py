@@ -271,6 +271,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ia.add_argument("--profiles-dir", default="profiles")
     p_ia.add_argument("--out", required=True, help="New folder to write; an existing one is never overwritten")
 
+    p_ha = sub.add_parser("build-hero-faces", help="Cut heroes' player-panel faces out of saved frames again")
+    p_ha.add_argument("--frames", required=True, help="Folder of saved frames the recipe names")
+    p_ha.add_argument("--recipe", default="profiles/panel_hero_art.csv", help="Which panel of which frame shows which hero")
+    p_ha.add_argument("--templates-dir", default="profiles/broadcasts")
+    p_ha.add_argument("--out", required=True, help="New folder, normally data/assets/heroes_panel; never overwritten")
+
     p_batch = sub.add_parser("batch", help="Process a match list into per-game DBs with resume & disk safety")
     p_batch.add_argument("--list", required=True, dest="list_file", help="Match list file (CSV, JSON, or JSONL)")
     p_batch.add_argument("--out", required=True, help="Output directory (writes dbs/, manifest.json, summary.json)")
@@ -935,6 +941,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         from draftvision.ocr.postgame_items import rebuild_item_refs
 
         print(f"wrote {rebuild_item_refs(args.recipe, args.frames, args.profiles_dir, args.out)} item pictures to {args.out}")
+        return 0
+
+    if args.command == "build-hero-faces":
+        from draftvision.hud_slots import rebuild_panel_faces
+
+        print(f"wrote {rebuild_panel_faces(args.recipe, args.frames, args.templates_dir, args.out)} faces to {args.out}")
         return 0
 
     if args.command == "find-layout":
