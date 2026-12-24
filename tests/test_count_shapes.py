@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from draftvision import autolayout
-from draftvision.ocr.engines import read_double_one, read_lone_bar, read_lone_seven, read_lone_zero
+from draftvision.ocr.engines import FixedFontDigitMatcher, read_double_one, read_lone_bar, read_lone_seven, read_lone_zero
 from draftvision.ocr.hud import HUDReader
 from draftvision.profiles import load_profile
 
@@ -326,3 +326,29 @@ def test_each_counter_remembers_only_its_own_digits():
     keys = [f"{side}_{what}" for side in ("blue", "red") for what in ("kills", "turret", "turtle", "lord")]
     assert len({reader._font_bank_key(key) for key in keys}) == 8
     assert reader._font_bank_key("blue_gold") is None and reader._font_bank_key("game_clock") is None
+
+
+def test_a_learned_plain_bar_is_known_again_when_its_edge_differs():
+    """A filled box has no pattern, so comparing patterns turned down right reads of 1, 12 and 13."""
+
+    def bar(width=5, height=24, *, soft=0, shape=None):
+        crop = np.zeros((36, 40, 3), np.uint8)
+        cv2.rectangle(crop, (12, 6), (11 + width, 5 + height), WHITE, -1)
+        crop[6 : 6 + soft, 12] = 0  # a corner that the video blurs away
+        if shape is not None:
+            cv2.fillPoly(crop, [np.array(shape)], BLACK)
+        return crop
+
+    learned = FixedFontDigitMatcher()
+    for t in (0.0, 4.0, 8.0):
+        learned.learn("count", bar(soft=2), "1", confidence=0.99, field_key="count", vod_time_s=t)
+    assert learned.has_template("count", "1")
+    assert learned.verify("count", bar(), "1") and learned.verify("count", bar(soft=5), "1")
+    assert not learned.verify("count", bar(width=14), "1")  # a filled block is no bar
+    assert not learned.verify("count", bar(width=8, shape=[(12, 12), (16, 12), (16, 30), (12, 30)]), "1")  # nor is a 7
+
+    flagged = FixedFontDigitMatcher()
+    for t in (0.0, 4.0, 8.0):
+        flagged.learn("count", _printed("7"), "7", confidence=0.99, field_key="count", vod_time_s=t)
+    assert flagged.has_template("count", "7")
+    assert not flagged.verify("count", bar(), "7")  # only a digit learned as a bar may come back as one

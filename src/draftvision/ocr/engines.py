@@ -224,11 +224,14 @@ class FixedFontDigitMatcher:
                 glyph_boxes = interior
             else:
                 return False
-        for ch, (_, _, _, _, g_img) in zip(cleaned, glyph_boxes, strict=True):
+        for ch, (_, _, g_w, g_h, g_img) in zip(cleaned, glyph_boxes, strict=True):
             if ch not in bank:
                 continue
             norm, mask = self._encode_glyph(g_img)
             t_norm, t_mask, _ = bank[ch]
+            # A 1 printed as a plain bar fills its box and has no pattern to compare, only noise along its edge (T-0322).
+            if g_w <= 0.35 * g_h and min(float(mask.mean()), float(t_mask.mean())) >= 0.75:
+                continue
             # Allow ±2px horizontal / ±1px vertical tolerance for subpixel kerning shifts across blue/red HUD fields (T-0141).
             ncc, iou = self._pair_similarity(norm, mask, t_norm, t_mask, max_dx=2, max_dy=1)
             if ncc < min_score or iou < min_iou:
