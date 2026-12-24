@@ -265,6 +265,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl.add_argument("--red-order", default=None, help="The same for the red side, if its icons are not mirrored")
     p_fl.add_argument("--out", required=True, help="Profile file to write")
 
+    p_ia = sub.add_parser("build-item-refs", help="Cut the end-screen item pictures out of saved scoreboard frames again")
+    p_ia.add_argument("--frames", required=True, help="Folder with one folder of scoreboard frames per video")
+    p_ia.add_argument("--recipe", default="profiles/postgame_item_art.csv", help="Which slot of which frame shows which item")
+    p_ia.add_argument("--profiles-dir", default="profiles")
+    p_ia.add_argument("--out", required=True, help="New folder to write; an existing one is never overwritten")
+
     p_batch = sub.add_parser("batch", help="Process a match list into per-game DBs with resume & disk safety")
     p_batch.add_argument("--list", required=True, dest="list_file", help="Match list file (CSV, JSON, or JSONL)")
     p_batch.add_argument("--out", required=True, help="Output directory (writes dbs/, manifest.json, summary.json)")
@@ -923,6 +929,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.list_file, args.out, share=args.share, at_least=args.at_least, seed=args.seed, exclude=args.exclude
         )
         print(json.dumps({"stages": len(counts), "games": sum(counts.values())}, indent=2))
+        return 0
+
+    if args.command == "build-item-refs":
+        from draftvision.ocr.postgame_items import rebuild_item_refs
+
+        print(f"wrote {rebuild_item_refs(args.recipe, args.frames, args.profiles_dir, args.out)} item pictures to {args.out}")
         return 0
 
     if args.command == "find-layout":
