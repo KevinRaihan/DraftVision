@@ -58,6 +58,7 @@ from draftvision.ocr.draft import (
     PortraitTemplateMatcher,
     aggregate_draft_sequence,
     fill_draft_portraits,
+    names_enough_players,
     parse_draft_frame,
     parse_lineup_frame,
     read_top_bar_team_tags,
@@ -101,6 +102,7 @@ from draftvision.ocr.postgame_screens import (
     classify_postgame_frame,
     scan_postgame_window,
 )
+from draftvision.ocr.result_screen import read_winner_side, winner_after_play
 from draftvision.ocr.smoother import footage_after_game_s, smooth_hud_series
 from draftvision.profiles import (
     LayoutProfile,
@@ -455,6 +457,10 @@ class _TrackedVisionEngine:
                 self.consecutive_empty_reads = 0
         return boxes
 
+    def read_boxes_uncounted(self, crop_bgr, *, upscale: float = 1.0):
+        """Read a crop that often holds no text, without counting its silence as a reader fault (T-0342)."""
+        return self._inner.read_boxes(crop_bgr, upscale=upscale)
+
     def read_crops_parallel(self, crops: Dict[str, object], *, max_workers: int = 4, upscale: float = 1.0):
         res = self._inner.read_crops_parallel(crops, max_workers=max_workers, upscale=upscale)
         for key in sorted(crops):
@@ -499,7 +505,8 @@ def _extract_vision_check_crops(frame_bgr: np.ndarray, profile: LayoutProfile, s
                 if is_vertical_hero:
                     crops.append(card[int(card.shape[0] * 0.80) :, :])
                 elif is_bottom_dock:
-                    crops.append(card[int(card.shape[0] * 0.78) :, :])
+                    lo, hi = profile.draft_ign_band or (0.78, 1.0)
+                    crops.append(card[int(card.shape[0] * lo) : int(round(card.shape[0] * hi)), :])
                 else:
                     crops.append(card)
     elif surface == "lineup" and "lineup" in profile.groups:
@@ -860,6 +867,8 @@ def analyze_match(
     tail_draft_max_frames = 5
     lineup_result: Optional[Tuple[float, DraftResult]] = None
     postgame_result: Optional[PostGameResult] = None
+    winner_reads: List[Tuple[float, str]] = []
+    last_winner_try_s = -999.0
     hud_portrait_heroes: Dict[Tuple[str, int], Tuple[str, float]] = {}
 
     frames_decoded = 0
@@ -1081,6 +1090,8 @@ def analyze_match(
                     vision_failed_surfaces.append((surface, v_time_s, rapid_hits))
                     vision_dead_surfaces.add(surface)
                     return None
+        if surface == "draft" and profile.draft_marks and not names_enough_players(res):
+            return None
         return res
 
     def _process_draft_or_lineup_frame(
@@ -1173,7 +1184,7 @@ def analyze_match(
         nonlocal lineup_result, postgame_result, best_postgame_filled, draft_players, slot_map
         nonlocal valid_gameplay_frames, minimap_live_frames, hud_fit_frames, last_game_index, last_draft_vod_s
         nonlocal last_lineup_vod_s, last_postgame_try_s, last_slot_map_try_s, slot_map_attempts, last_hud_portrait_try_s
-        nonlocal roster, last_roster_try_s
+        nonlocal roster, last_roster_try_s, last_winner_try_s
         nonlocal hud_portrait_attempts, top_bar_tag_samples, last_top_bar_tag_try_s, game_ended_at_vod_s, first_postgame_vod_s
         raw_hud_frames.clear()
         all_spell_events.clear()
@@ -1183,6 +1194,8 @@ def analyze_match(
         draft_results.clear()
         tail_draft_frames.clear()
         hud_portrait_heroes.clear()
+        winner_reads.clear()
+        last_winner_try_s = -999.0
         lineup_result = None
         postgame_result = None
         best_postgame_filled = 0
@@ -1215,7 +1228,7 @@ def analyze_match(
         nonlocal last_slot_map_try_s, slot_map_attempts, last_hud_portrait_try_s, hud_portrait_attempts
         nonlocal draft_players, lineup_result, slot_map
         nonlocal top_bar_tag_samples, last_top_bar_tag_try_s
-        nonlocal game_ended_at_vod_s, first_postgame_vod_s, last_roster_try_s
+        nonlocal game_ended_at_vod_s, first_postgame_vod_s, last_roster_try_s, last_winner_try_s
 
         assert profile is not None and hud_reader is not None
         obs = observe_frame(
@@ -1240,6 +1253,19 @@ def analyze_match(
             if spell_tracker is not None:
                 spell_tracker.reset_game(game_index=dec.game_index)
             last_game_index = dec.game_index
+
+        # T-0342: result screens print VICTORY and DEFEAT over the teams on nearly every broadcast.
+        if (
+            enable_postgame
+            and valid_gameplay_frames > 0
+            and not obs.has_minimap
+            and not obs.has_draft_ui
+            and v_time_s - last_winner_try_s >= 2.0
+        ):
+            last_winner_try_s = v_time_s
+            won = read_winner_side(img_bgr, _get_vision().read_boxes_uncounted)
+            if won is not None:
+                winner_reads.append((v_time_s, won))
 
         # T-0300 Replay Guard: once the game reaches its end boundary (POST_GAME or an end-of-game
         # screen after live play), no frame at or after that boundary may add rows to vod_hud_frames,
@@ -1696,6 +1722,9 @@ def analyze_match(
         all_turret_events[:] = [e for e in all_turret_events if e.vod_time_s < cut_s]
 
     _drop_footage_after_game()
+    winner_side = winner_after_play(
+        winner_reads, max((f.vod_time_s for f in raw_hud_frames if f.is_valid), default=None)
+    )
 
     # T-0252: On sparse runs (< 0.5 fps) over a local video file, probe the final seconds after the
     # last valid live gameplay frame at 0.5 s spacing so late base-push kills and turrets that fall
@@ -2027,7 +2056,8 @@ def analyze_match(
                 """
                 UPDATE vod_matches
                 SET profile_name = ?, source_start_s = ?, git_commit = ?, git_dirty = ?,
-                    pg_scoreboard_state = ?, pg_damage_state = ?, pg_mvp_state = ?
+                    pg_scoreboard_state = ?, pg_damage_state = ?, pg_mvp_state = ?,
+                    winner_side = COALESCE(?, winner_side)
                 WHERE match_id = ?
                 """,
                 (
@@ -2038,6 +2068,7 @@ def analyze_match(
                     postgame_scan.pg_scoreboard_state if postgame_scan is not None else None,
                     postgame_scan.pg_damage_state if postgame_scan is not None else None,
                     postgame_scan.pg_mvp_state if postgame_scan is not None else None,
+                    winner_side,
                     match_id,
                 ),
             )

@@ -20,3 +20,21 @@ rois:
     red_turret: [0.6693, 0.0287, 0.0115, 0.0269]
     red_lord: [0.7109, 0.0287, 0.0115, 0.0269]
     red_turtle: [0.7568, 0.0287, 0.0115, 0.0269]
+  draft:
+    blue_team_name: [0.3500, 0.7213, 0.0344, 0.0324]
+    red_team_name: [0.6198, 0.7213, 0.0286, 0.0324]
+    blue_bans: [0.0021, 0.7185, 0.3016, 0.0352]
+    red_bans: [0.6964, 0.7185, 0.3026, 0.0352]
+    blue_picks: [0.0016, 0.7657, 0.4016, 0.2306]
+    red_picks: [0.5969, 0.7657, 0.4016, 0.2306]
+# draft screen (T-0342)
+draft_layout: bottom_dock
+draft_card_style: horizontal_footer
+draft_ign_band: [0.87, 1.00]
+draft_pick_min_score: 0.88
+draft_ban_min_score: 0.62
+draft_marks:
+  - [0.4375, 0.7222, 1, 0, 0]
+  - [0.5208, 0.9815, 18, 36, 36]
+  - [0.1771, 0.9815, 13, 13, 15]
+  - [0.5521, 0.7222, 12, 16, 16]
