@@ -15,7 +15,7 @@ from draftvision.batch import download_video_yt_dlp, run_batch
 from draftvision.ocr.hud import HUDFrameReading
 from draftvision.ocr.postgame_screens import scan_postgame_frames
 from draftvision.pipeline import MatchAnalysisSummary
-from draftvision.scene import SceneObservation
+from draftvision.scene import SceneObservation, SceneStateMachine
 from draftvision.schema import open_db
 from draftvision.video import Frame
 
@@ -259,3 +259,43 @@ def test_yt_dlp_is_asked_for_the_window_only_when_there_is_one(tmp_path, monkeyp
     download_video_yt_dlp("https://example.invalid/v", tmp_path, "g", yt_dlp_bin="yt-dlp")
     assert seen[0][seen[0].index("--download-sections") + 1] == "*4700-6680"
     assert "--download-sections" not in seen[1]
+
+
+@pytest.mark.parametrize("known", [{"linked_at_s": 10.0}, {"published_length_s": 200.0}])
+def test_a_clip_shown_right_before_the_game_costs_only_a_few_frames(tmp_path, monkeypatch, known):
+    """T-0322: three frames of an earlier game anchor the clock, and the opening of this one looks like a replay."""
+    script = [("cut",)] * 3 + _live(617, 3) + [("cut",)] + _live(5, 20)
+    _, live = _run(tmp_path, monkeypatch, script, **known)
+    assert [t for t, _ in live] == [100.0 + i * STEP for i in range(17)]
+    assert {game for _, game in live} == {0}
+
+
+def test_a_long_look_at_another_game_is_not_taken_for_a_clip(tmp_path, monkeypatch):
+    script = _live(600, 9) + [("draft",)] * 6 + _live(5, 12)
+    _, live = _run(tmp_path, monkeypatch, script, published_length_s=200.0)
+    assert {game for _, game in live} == {0, 1}
+
+
+def test_a_single_video_of_unknown_length_keeps_both_games(tmp_path, monkeypatch):
+    script = _live(617, 3) + [("cut",)] + _live(5, 20)
+    _, live = _run(tmp_path, monkeypatch, script)
+    assert {game for _, game in live} == {0, 1}
+
+
+@pytest.mark.parametrize("clip,opening", [((200, 3), (5, 6)), ((617, 3), (200, 6)), ((617, 6), (5, 4)), ((617, 8), (5, 9))])
+def test_a_few_earlier_frames_are_a_replay_unless_a_new_game_opens(clip, opening):
+    """The clip must come from late in a game, and the opening from early in one and last longer than the clip."""
+    fsm = SceneStateMachine()
+    frames = [clip[0] + 4.0 * i for i in range(clip[1])] + [opening[0] + 4.0 * i for i in range(opening[1])]
+    for i, clock in enumerate(frames):
+        seen = SceneObservation(i, 4.0 * i, clock_s=float(clock), clock_confidence=0.95, has_minimap=True)
+        last = fsm.step(seen)
+    assert last.game_index == 0 and not last.is_valid
+
+
+def test_a_new_game_needs_ten_seconds_of_opening():
+    fsm = SceneStateMachine()
+    for i, clock in enumerate([617, 618, 619, 5, 6, 7, 8, 9]):
+        seen = SceneObservation(i, float(i), clock_s=float(clock), clock_confidence=0.95, has_minimap=True)
+        last = fsm.step(seen)
+    assert last.game_index == 0 and not last.is_valid

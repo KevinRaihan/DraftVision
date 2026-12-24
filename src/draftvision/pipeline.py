@@ -1224,10 +1224,11 @@ def analyze_match(
             text_reader=rapid.read_line,
         )
         dec = fsm.step(obs)
-        if dec.game_index != last_game_index and linked_at_s is not None:
+        if dec.game_index != last_game_index and (linked_at_s is not None or published_length_s is not None):
             live_s = [f.vod_time_s for f in raw_hud_frames if f.is_valid]
-            if live_s and max(live_s) < linked_at_s:
-                # T-0334: play that ended before the game's published start is the previous game's.
+            if live_s and ((linked_at_s is not None and max(live_s) < linked_at_s) or len(live_s) <= 6):
+                # T-0334: play that ended before the game's published start is the previous game's. So are a few
+                # frames of play right before a game starts (T-0322).
                 _forget_game()
                 _init_trackers(profile)
                 fsm.game_index = 0
@@ -1729,6 +1730,7 @@ def analyze_match(
                     step_s = 0.5
                     t_seek = last_live_f.vod_time_s + step_s
                     last_probed_ts = last_live_f.vod_time_s
+                    last_tail_clock_s = last_live_f.game_clock_s
                     while t_seek <= probe_end_s + 0.01:
                         cap_tail.set(_cv2.CAP_PROP_POS_MSEC, t_seek * 1000.0)
                         ok_t, img_t = cap_tail.read()
@@ -1754,6 +1756,7 @@ def analyze_match(
                         is_live_tail = (
                             obs_t.has_minimap
                             and obs_t.clock_s is not None
+                            and obs_t.clock_s >= (last_tail_clock_s or 0.0)  # not a misread or a replay (T-0322)
                             and not obs_t.has_pause_ui
                             and not obs_t.has_replay_badge
                         )
@@ -1763,6 +1766,7 @@ def analyze_match(
                                 break
                             continue
                         non_live_streak = 0
+                        last_tail_clock_s = obs_t.clock_s
                         dec_t = SceneDecision(
                             frame_idx=-1,
                             vod_time_s=actual_ts,

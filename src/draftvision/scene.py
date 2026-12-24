@@ -412,7 +412,16 @@ class SceneStateMachine:
                 and dt_first_below_vod >= 120.0
                 and clock < self.high_water_clock_s - 30.0
             )
-            is_new_game_clock = classic_new_game or large_gap_new_game
+            # A clip of an earlier game shown just before the start anchors the clock with a few frames. The game's own
+            # opening then only has to be seen for longer than the clip was (T-0322).
+            after_a_clip = (
+                self._hw_confirm_count <= 6
+                and self.high_water_clock_s >= 300.0
+                and clock <= 90.0
+                and len(self._below_hw_candidates) > self._hw_confirm_count
+                and below_span >= self.new_game_min_span_s
+            )
+            is_new_game_clock = classic_new_game or large_gap_new_game or after_a_clip
             if is_new_game_clock:
                 n_below = len(self._below_hw_candidates)
                 self.reset_game(increment_game_index=True)
