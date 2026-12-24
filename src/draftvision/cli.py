@@ -204,6 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_am.add_argument("--draftpicks-db", default=None, help="Optional read-only DraftPicks mlbb.db path for game_key lookup")
     p_am.add_argument("--tournament", default=None, help="Optional tournament hint for DraftPicks bridge lookup")
     p_am.add_argument("--title", default=None, help="Optional VOD title hint for --profile=auto")
+    p_am.add_argument("--played-on", default=None, help="Optional game date (YYYY-MM-DD); rules out heroes released later")
 
     p_qa = sub.add_parser("qa-render", help="Render an annotated QA debug MP4 with live HUD, minimap, and event overlays")
     p_qa.add_argument("--vod", required=True, help="Local MP4 path or YouTube VOD URL")
@@ -844,6 +845,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             draftpicks_db=args.draftpicks_db,
             tournament_hint=args.tournament,
             title=args.title,
+            played_on=args.played_on,
         )
         print(json.dumps(match_summary.as_dict(), indent=2))
         return 0 if match_summary.error is None else 1

@@ -9,7 +9,7 @@ import sqlite3
 import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Collection, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -144,7 +144,9 @@ class PortraitTemplateMatcher:
         *,
         size: int = 48,
         square_heroes_dir: Optional[Path | str] = None,
+        without: Collection[str] = (),
     ) -> None:
+        """`without` names heroes that can't be in this match, such as ones released after it (T-0338)."""
         self.size = size
         self._templates: List[Tuple[str, np.ndarray]] = []
         self._color_squares: Dict[str, np.ndarray] = {}
@@ -165,7 +167,7 @@ class PortraitTemplateMatcher:
             return
         for png in sorted(root.glob("*.png")):
             canonical = resolver.resolve(png.stem, allow_fuzzy=False, allow_prefix=False)
-            if not canonical:
+            if not canonical or canonical in without:
                 continue
             img = cv2.imread(str(png), cv2.IMREAD_COLOR)
             if img is None:
@@ -186,7 +188,7 @@ class PortraitTemplateMatcher:
         if sq_root.exists():
             for png in sorted(sq_root.glob("*.png")):
                 canonical = resolver.resolve(png.stem, allow_fuzzy=False, allow_prefix=False)
-                if not canonical:
+                if not canonical or canonical in without:
                     continue
                 img = cv2.imread(str(png), cv2.IMREAD_COLOR)
                 if img is None:
@@ -210,7 +212,7 @@ class PortraitTemplateMatcher:
                 continue
             for png in sorted(sib_root.glob("*.png")):
                 canonical = resolver.resolve(png.stem, allow_fuzzy=False, allow_prefix=False)
-                if not canonical:
+                if not canonical or canonical in without:
                     continue
                 c_img = cv2.imread(str(png), cv2.IMREAD_COLOR)
                 if c_img is None or c_img.size == 0:

@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from draftvision.bridge import find_draftpicks_game_key, load_competition_teams_from_db
+from draftvision.catalog.releases import heroes_not_out_yet
 from draftvision.detectors.items import (
     ItemCatalogIndex,
     ItemPurchaseEvent,
@@ -700,6 +701,7 @@ def analyze_match(
     source_start_s: Optional[float] = None,
     linked_at_s: Optional[float] = None,
     published_length_s: Optional[float] = None,
+    played_on: Optional[str] = None,
     auto_profiles: Sequence[Path | str] = (),
     vision_engine: Optional[AppleVisionEngine] = None,
     rapid_engine: Optional[RapidOCREngine] = None,
@@ -714,7 +716,8 @@ def analyze_match(
     second of `vod` the game is published at; play that ended before it belongs to an earlier game (T-0334).
     `published_length_s` is the game's published length; it only helps to tell where the game stops and other
     footage begins (T-0335), and is never stored as a reading. `auto_profiles` are the only profiles that
-    `profile_path="auto"` chooses from; by default it chooses from all of `profiles_dir` (T-0322).
+    `profile_path="auto"` chooses from; by default it chooses from all of `profiles_dir` (T-0322). `played_on` is
+    the day of the game; heroes that came out later are never matched (T-0338).
     """
     t0 = time.perf_counter()
     rapid = rapid_engine or RapidOCREngine()
@@ -765,7 +768,7 @@ def analyze_match(
 
     resolver = HeroResolver.from_catalog(catalog_path) if Path(catalog_path).exists() else None
     portrait_matcher = (
-        PortraitTemplateMatcher(heroes_dir, resolver)
+        PortraitTemplateMatcher(heroes_dir, resolver, without=heroes_not_out_yet(played_on))
         if (resolver is not None and Path(heroes_dir).exists())
         else None
     )
@@ -1962,6 +1965,7 @@ def analyze_match(
                 source_start_s=source_start_s,
                 linked_at_s=linked_at_s,
                 published_length_s=published_length_s,
+                played_on=played_on,
                 vision_engine=vision_engine,
                 rapid_engine=rapid,
                 _initial_profile=next_prof,

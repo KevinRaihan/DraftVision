@@ -65,6 +65,7 @@ class LayoutProfile:
     postgame_mvp: Dict[str, Any] = field(default_factory=dict)
     match_patterns: Tuple[str, ...] = ()
     inherits: Optional[str] = None
+    panel_hero_min_score: Optional[float] = None  # a surer match for clients drawn with older portraits (T-0338)
 
     def iter_rois(self) -> Iterator[Tuple[str, str, ROI]]:
         for group_name, entries in self.groups.items():
@@ -209,6 +210,9 @@ def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> Layo
         raw_pg_mvp if isinstance(raw_pg_mvp, dict) else {},
     )
 
+    raw_min_score = raw.get("panel_hero_min_score", parent.panel_hero_min_score if parent else None)
+    panel_hero_min_score = None if raw_min_score is None else float(raw_min_score)
+
     raw_patterns = raw.get("match_patterns")
     patterns = tuple(str(p) for p in raw_patterns) if isinstance(raw_patterns, list) else ()
 
@@ -231,6 +235,7 @@ def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> Layo
         postgame_mvp=postgame_mvp,
         match_patterns=patterns,
         inherits=str(inherits_rel) if inherits_rel else None,
+        panel_hero_min_score=panel_hero_min_score,
     )
 
 

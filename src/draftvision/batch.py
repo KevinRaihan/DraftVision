@@ -80,6 +80,7 @@ class BatchMatchEntry:
     next_start_s: Optional[float] = None
     duration_s: Optional[float] = None
     stage: Optional[str] = None  # tournament stage, which names the broadcast layout (T-0322)
+    played_on: Optional[str] = None  # the day of the game, which rules out heroes released later (T-0338)
 
     @property
     def window(self) -> Optional[Tuple[float, float]]:
@@ -219,6 +220,7 @@ def load_match_list(list_path: Path | str) -> List[BatchMatchEntry]:
                 next_start_s=_optional_seconds(norm.get("next_start_s")),
                 duration_s=_optional_seconds(norm.get("duration_s")),
                 stage=norm.get("tournament") or None,
+                played_on=norm.get("date") or None,
             )
         )
     return entries
@@ -886,6 +888,8 @@ def run_batch(
             extra_args: Dict[str, Any] = {}
             if entry.duration_s is not None:
                 extra_args["published_length_s"] = entry.duration_s
+            if entry.played_on is not None:
+                extra_args["played_on"] = entry.played_on
             if entry.window is not None and entry.start_s is not None:
                 w0, w1 = entry.window
                 extra_args |= (

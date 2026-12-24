@@ -4,6 +4,9 @@ name: broadcast_live_2020_2022
 inherits: _live.yaml
 description: "Shared in-game geometry of the 2020-2022 client; not usable without a top bar"
 
+# This client's portraits differ from the reference art, so a wrong hero can score as high as 0.83 (T-0338).
+panel_hero_min_score: 0.84
+
 rois:
   hud_cards:
     red_strip: [0.8986, 0.2981, 0.0985, 0.4120]

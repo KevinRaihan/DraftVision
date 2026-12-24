@@ -629,6 +629,7 @@ class PanelRoster:
             return
         h, w = frame_bgr.shape[:2]
         dead, _ = inspect_hud_portraits(frame_bgr, profile)
+        min_score = self.HERO_MIN_SCORE if profile.panel_hero_min_score is None else profile.panel_hero_min_score
         pad = 6
         for side in ("blue", "red"):
             for slot, (x1, y1, x2, y2) in enumerate(get_hud_portrait_boxes(profile, w, h)[f"{side}_portraits"]):
@@ -641,7 +642,7 @@ class PanelRoster:
                     continue
                 hero, score = ranked[0]
                 runner_up = ranked[1][1] if len(ranked) > 1 else 0.0
-                if score >= self.HERO_MIN_SCORE and score - runner_up >= self.HERO_MIN_MARGIN:
+                if score >= min_score and score - runner_up >= self.HERO_MIN_MARGIN:
                     self._heroes.setdefault(key, []).append((hero, score))
 
     def wants_more(self) -> bool:

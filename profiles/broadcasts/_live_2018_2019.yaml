@@ -4,6 +4,9 @@ name: broadcast_live_2018_2019
 inherits: _live.yaml
 description: "Shared in-game geometry of the 2018-2019 client; not usable without a top bar"
 
+# This client's portraits differ from the reference art, so a wrong hero can score as high as 0.83 (T-0338).
+panel_hero_min_score: 0.84
+
 rois:
   hud_cards:
     # Names stand beside the faces, between a skill icon and the open field, not above them.
