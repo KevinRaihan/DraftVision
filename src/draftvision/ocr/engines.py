@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
@@ -556,6 +557,45 @@ def read_lone_bar(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
         h, w = shape.shape
         if w <= 0.35 * h and shape.mean() >= 0.85:
             return ("1", float(shape.mean()))
+    return (None, 0.0)
+
+
+def read_double_one(crop_bgr: np.ndarray, text: Optional[str]) -> Tuple[Optional[str], float]:
+    """Tell an 11 that a line reader took for a Roman two or was unsure of (T-0322).
+
+    `text` is what the line reader made of the crop, and has to be two upright strokes under any name. The crop must
+    then show two tall, narrow shapes of the same height that look alike and are no 7. Their likeness is the confidence.
+    """
+    strokes = "".join(unicodedata.normalize("NFKC", text or "").split())
+    if len(strokes) != 2 or set(strokes) - set("1Il|") or crop_bgr is None or crop_bgr.size == 0:
+        return (None, 0.0)
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    height, width = gray.shape
+    middle, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if float(np.median(np.concatenate([gray[0], gray[-1], gray[:, 0], gray[:, -1]]))) > middle:
+        gray, middle = 255 - gray, 255 - middle
+    bright = float(np.median(gray[gray > middle])) if (gray > middle).any() else middle
+    # The feet of two serif 1s can touch, so the ink is also cut closer to its own color.
+    for cut in (middle, (middle + bright) / 2):
+        count, labels, stats, _ = cv2.connectedComponentsWithStats((gray > cut).astype(np.uint8), connectivity=4)
+        found = [(tuple(int(v) for v in stats[i][:4]), i) for i in range(1, count) if stats[i][3] >= 0.35 * height]
+        if len(found) != 2 or any(x == 0 or y == 0 or x + w == width or y + h == height for (x, y, w, h), _ in found):
+            continue
+        shapes = [labels[y : y + h, x : x + w] == i for (x, y, w, h), i in sorted(found)]
+        (y1, h1), (y2, h2) = ((y, h) for (_, y, _, h), _ in sorted(found))
+        if abs(y1 - y2) > 0.1 * h1 or abs(h1 - h2) > 0.1 * h1 or any(s.shape[1] > 0.6 * s.shape[0] for s in shapes):
+            continue
+        first, second = shapes
+        if abs(first.shape[1] - second.shape[1]) > 0.25 * first.shape[1]:
+            continue
+        second = cv2.resize(second.astype(np.uint8), first.shape[::-1], interpolation=cv2.INTER_NEAREST) > 0
+        likeness = float((first & second).sum() / (first | second).sum())
+        views = [np.where(s[..., None], 255, 0).astype(np.uint8).repeat(3, axis=2) for s in shapes]
+        if likeness >= 0.8 and not any(
+            read_lone_seven(cv2.copyMakeBorder(v, 9, 9, 9, 9, cv2.BORDER_CONSTANT))[0] for v in views
+        ):
+            return ("11", likeness)
     return (None, 0.0)
 
 

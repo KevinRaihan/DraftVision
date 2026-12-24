@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from draftvision import autolayout
-from draftvision.ocr.engines import read_lone_bar, read_lone_seven, read_lone_zero
+from draftvision.ocr.engines import read_double_one, read_lone_bar, read_lone_seven, read_lone_zero
 from draftvision.ocr.hud import HUDReader
 from draftvision.profiles import load_profile
 
@@ -272,6 +272,52 @@ def test_a_plain_bar_is_used_only_when_the_reader_is_unsure(unsure, expected):
     reader.rapid = _TwoViews(unsure, unsure)
     assert reader._read_text(_on_screen(reader, "red_turret", ONES["plain"]), "red_turret")[0] == expected
     assert reader._read_text(_on_screen(reader, "blue_gold", ONES["plain"]), "blue_gold")[0] == unsure[0]
+
+
+def _serif_ones(*, second=(20, 36), left=16, apart=20, touching=False):
+    """Two 1s with a flag and a foot, the way serif numerals are printed."""
+    crop = np.zeros((60, 60, 3), np.uint8)
+    for x, (flag, stem) in ((left, (20, 36)), (left + apart, second)):
+        cv2.rectangle(crop, (x, 14), (x + 6, 17), WHITE, -1)
+        cv2.rectangle(crop, (x + 4, 14), (x + 8, flag + stem - 9), WHITE, -1)
+        cv2.rectangle(crop, (x, flag + stem - 9), (x + 12, flag + stem - 6), WHITE, -1)
+    if touching:
+        crop[47:51, left + 13 : left + apart] = 150  # a grey seam is all that parts the feet
+    return crop
+
+
+@pytest.mark.parametrize("dark_on_light", [False, True])
+def test_two_matching_ones_are_told_as_eleven(dark_on_light):
+    def told(crop, text="II"):
+        return read_double_one(255 - crop if dark_on_light else crop, text)[0]
+
+    assert [told(_serif_ones(), text) for text in ("II", "I1", "l1", "||", "\u2161", "1 1", "11")] == ["11"] * 7
+    assert [told(_serif_ones(), text) for text in (None, "", "1", "111", "17", "O1", "\u2162")] == [None] * 7
+    assert told(_serif_ones(touching=True)) == "11"
+    assert told(_serif_ones(second=(20, 25))) is None  # one is shorter
+    assert told(_serif_ones(left=0)) is None and told(_serif_ones(left=28)) is None  # cut by the edge
+    assert told(_printed("77", width=90)) is None and told(_printed("17", width=90)) is None
+    assert told(_printed("1")) is None and told(_printed("111", width=120)) is None
+    sevens, unlike = np.zeros((60, 60, 3), np.uint8), np.zeros((60, 60, 3), np.uint8)
+    for x in (12, 34):
+        cv2.fillPoly(sevens, [np.array([(x, 12), (x + 15, 12), (x + 7, 46), (x + 2, 46), (x + 9, 17), (x, 17)])], WHITE)
+    cv2.rectangle(unlike, (14, 14), (18, 46), WHITE, -1)
+    cv2.rectangle(unlike, (30, 14), (46, 46), WHITE, -1)
+    assert told(sevens) is None and told(unlike) is None
+    half = _serif_ones()
+    cv2.rectangle(half, (36, 14), (48, 50), WHITE, -1)  # as wide and tall as the 1 next to it, but no 1
+    assert told(half) is None
+    assert told(_printed("00", width=90)) is None
+    assert read_double_one(np.zeros((0, 0, 3), np.uint8), "11") == (None, 0.0)
+
+
+@pytest.mark.parametrize(("unsure", "expected"), [(("II", 0.4), "11"), (("11", 0.4), "11"), (("14", 0.99), "14"), (("4", 0.4), None)])
+def test_two_ones_are_used_only_when_the_reader_is_unsure(unsure, expected):
+    reader = _reader()
+    reader.rapid = _TwoViews(unsure, unsure)
+    crop = _serif_ones()
+    assert reader._read_text(_on_screen(reader, "red_kills", crop), "red_kills")[0] == expected
+    assert reader._read_text(_on_screen(reader, "blue_gold", crop), "blue_gold")[0] == unsure[0]
 
 
 def test_each_counter_remembers_only_its_own_digits():
