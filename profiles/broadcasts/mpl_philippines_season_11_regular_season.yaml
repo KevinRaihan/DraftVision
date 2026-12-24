@@ -1,0 +1,35 @@
+name: mpl_philippines_season_11_regular_season
+inherits: _live.yaml
+stages:
+  - "MPL/Philippines/Season 11/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4776, 0.0000, 0.0505, 0.0546]
+    blue_gold: [0.3385, 0.0102, 0.0432, 0.0370]
+    red_gold: [0.6182, 0.0111, 0.0432, 0.0370]
+    blue_kills: [0.3807, 0.0065, 0.0271, 0.0435]
+    red_kills: [0.6031, 0.0065, 0.0271, 0.0435]
+    blue_turret: [0.3063, 0.0176, 0.0115, 0.0222]
+    blue_lord: [0.2734, 0.0176, 0.0115, 0.0222]
+    blue_turtle: [0.2401, 0.0176, 0.0115, 0.0222]
+    red_turret: [0.6880, 0.0176, 0.0115, 0.0222]
+    red_lord: [0.7188, 0.0176, 0.0115, 0.0222]
+    red_turtle: [0.7542, 0.0176, 0.0115, 0.0222]
+  draft:
+    blue_team_name: [0.3932, 0.9000, 0.0276, 0.0259]
+    red_team_name: [0.5708, 0.9000, 0.0260, 0.0259]
+    blue_bans: [0.0922, 0.9361, 0.2922, 0.0537]
+    red_bans: [0.6104, 0.9361, 0.2927, 0.0537]
+    blue_picks: [0.0922, 0.6852, 0.2922, 0.2435]
+    red_picks: [0.6104, 0.6852, 0.2927, 0.2435]
+# draft screen (T-0342)
+draft_layout: bottom_dock
+draft_card_style: horizontal_footer
+draft_ign_band: [0.12, 0.21]
+draft_pick_min_score: 0.88
+draft_ban_min_score: 0.62
+draft_marks:
+  - [0.3917, 0.9722, 252, 253, 250]
+  - [0.5969, 0.9722, 252, 253, 250]
+  - [0.0938, 0.6898, 252, 255, 255]
+  - [0.6125, 0.6898, 252, 255, 255]

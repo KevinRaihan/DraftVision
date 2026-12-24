@@ -757,9 +757,13 @@ def test_t0252_reconcile_final_kills_from_postgame_updates_hud_and_events():
     conn.close()
 
 
-def test_t0252_sparse_end_of_game_tail_probe_captures_final_turret_and_kills(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("wrong_from", [None, 84.0])
+def test_t0252_sparse_end_of_game_tail_probe_captures_final_turret_and_kills(tmp_path: Path, monkeypatch, wrong_from):
     """T-0252: at 0.1 fps, a final turret and kill occurring in the last seconds before POST_GAME
-    are captured by the dense 0.5 s tail probe and confirmed into final HUD counts and KILL events."""
+    are captured by the dense 0.5 s tail probe and confirmed into final HUD counts and KILL events.
+
+    T-0322: a clock that goes back there is a misread or a replay, and is not stored.
+    """
     import cv2
     import numpy as np
     from draftvision import pipeline
@@ -799,7 +803,7 @@ def test_t0252_sparse_end_of_game_tail_probe_captures_final_turret_and_kills(tmp
         return SceneObservation(
             frame_idx=frame_idx,
             vod_time_s=vod_time_s,
-            clock_s=None if is_pg else (vod_time_s + 10.0),
+            clock_s=None if is_pg else (vod_time_s + (10.0 if wrong_from is None or vod_time_s < wrong_from else 0.0)),
             clock_confidence=0.0 if is_pg else 0.95,
             has_minimap=not is_pg,
             has_postgame_ui=is_pg,
@@ -881,9 +885,11 @@ def test_t0252_sparse_end_of_game_tail_probe_captures_final_turret_and_kills(tmp
     b_kill_evs = conn.execute(
         "SELECT COUNT(*) FROM vod_events WHERE match_id='m252_tail' AND event_type='KILL' AND side='blue'"
     ).fetchone()[0]
+    clocks = [r[0] for r in conn.execute("SELECT game_clock_s FROM vod_hud_frames WHERE is_valid=1 ORDER BY vod_time_s")]
     conn.close()
     assert tuple(last_hud) == (5, 5)
     assert b_kill_evs == 5
+    assert clocks == sorted(clocks) and clocks[-1] == (95.5 if wrong_from is None else 93.5)
 
 
 def test_t0254_blank_draft_frames_do_not_evict_populated_tail_draft_frame(tmp_path: Path, monkeypatch):

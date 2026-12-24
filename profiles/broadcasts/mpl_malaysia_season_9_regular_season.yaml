@@ -1,0 +1,35 @@
+name: mpl_malaysia_season_9_regular_season
+inherits: _live_2020_2022.yaml
+stages:
+  - "MPL/Malaysia/Season 9/Regular Season"
+  - "MPL/Malaysia/Season 9/Playoffs"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4958, 0.0037, 0.0542, 0.0389]
+    blue_gold: [0.4026, 0.0111, 0.0333, 0.0269]
+    red_gold: [0.6115, 0.0111, 0.0333, 0.0269]
+    blue_kills: [0.4693, 0.0065, 0.0214, 0.0343]
+    red_kills: [0.5521, 0.0065, 0.0229, 0.0343]
+    blue_turret: [0.3661, 0.0130, 0.0089, 0.0185]
+    blue_lord: [0.3307, 0.0130, 0.0094, 0.0185]
+    blue_turtle: [0.2974, 0.0130, 0.0089, 0.0185]
+    red_turret: [0.6693, 0.0130, 0.0089, 0.0185]
+    red_lord: [0.7057, 0.0130, 0.0078, 0.0185]
+    red_turtle: [0.7391, 0.0130, 0.0078, 0.0185]
+  draft:
+    blue_team_name: [0.3792, 0.7593, 0.0573, 0.0389]
+    red_team_name: [0.5625, 0.7500, 0.0573, 0.0417]
+    blue_bans: [0.0172, 0.9176, 0.3469, 0.0565]
+    red_bans: [0.6359, 0.9176, 0.3469, 0.0565]
+    blue_picks: [0.0172, 0.7481, 0.3469, 0.1546]
+    red_picks: [0.6359, 0.7481, 0.3469, 0.1546]
+# draft screen (T-0342)
+draft_layout: bottom_dock
+draft_card_style: horizontal_footer
+draft_pick_min_score: 0.88
+draft_ban_min_score: 0.62
+draft_marks:
+  - [0.4896, 0.9259, 249, 249, 249]
+  - [0.7083, 0.8704, 15, 6, 9]
+  - [0.7604, 0.8704, 10, 5, 8]
+  - [0.8229, 0.8704, 8, 3, 6]

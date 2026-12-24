@@ -11,8 +11,9 @@ import struct
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+import unicodedata
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -39,6 +40,23 @@ class OCRBox:
     text: str
     confidence: float
     bbox: Tuple[float, float, float, float]  # (x, y, w, h) in crop pixels
+
+
+# Cyrillic letters drawn exactly like a Latin one.
+_CYRILLIC_AS_LATIN = str.maketrans("АВЕКМНОРСТУХІЈЅаеорсухіјѕ", "ABEKMHOPCTYXIJSaeopcyxijs")
+_CYRILLIC_RE = re.compile(r"[\u0400-\u052f]")
+
+
+def latin_if_lookalike(text: str) -> str:
+    """Give a Latin name back its Latin letters when the reader answered in Cyrillic ones that look the same (T-0339).
+
+    One letter that only Cyrillic has shows that the text really is Cyrillic, and it stays as read. So does anything
+    with a single letter, such as an amount in thousands.
+    """
+    latin = text.translate(_CYRILLIC_AS_LATIN)
+    if latin == text or _CYRILLIC_RE.search(latin) or sum(ch.isalpha() for ch in text) < 2:
+        return text
+    return latin
 
 
 def parse_game_clock(text: Optional[str]) -> Optional[float]:
@@ -223,11 +241,14 @@ class FixedFontDigitMatcher:
                 glyph_boxes = interior
             else:
                 return False
-        for ch, (_, _, _, _, g_img) in zip(cleaned, glyph_boxes, strict=True):
+        for ch, (_, _, g_w, g_h, g_img) in zip(cleaned, glyph_boxes, strict=True):
             if ch not in bank:
                 continue
             norm, mask = self._encode_glyph(g_img)
             t_norm, t_mask, _ = bank[ch]
+            # A 1 printed as a plain bar fills its box and has no pattern to compare, only noise along its edge (T-0322).
+            if g_w <= 0.35 * g_h and min(float(mask.mean()), float(t_mask.mean())) >= 0.75:
+                continue
             # Allow ±2px horizontal / ±1px vertical tolerance for subpixel kerning shifts across blue/red HUD fields (T-0141).
             ncc, iou = self._pair_similarity(norm, mask, t_norm, t_mask, max_dx=2, max_dy=1)
             if ncc < min_score or iou < min_iou:
@@ -408,6 +429,252 @@ class RapidOCREngine:
         return boxes
 
 
+def _lone_shapes(crop_bgr: np.ndarray, *, light: bool = True, dark: bool = True) -> Iterator[np.ndarray]:
+    """Yield the one tall shape of a small crop as a mask, once per way of telling ink from background.
+
+    `light` and `dark` say which side may be the ink.
+
+    Nothing is yielded when a second shape is nearly as tall, like the 1 of a 10, or when the edge cuts the shape.
+    """
+    if crop_bgr is None or crop_bgr.size == 0:
+        return
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    height, width = gray.shape
+    middle, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # A narrow slit blurs to a grey between the digit and the bar, so each side is also cut closer to its own colour.
+    bright = float(np.median(gray[gray > middle])) if (gray > middle).any() else middle
+    dim = float(np.median(gray[gray <= middle]))
+    for allowed, ink in (
+        (light, gray > middle),
+        (dark, gray <= middle),
+        (light, gray > (middle + bright) / 2),
+        (dark, gray <= (middle + dim) / 2),
+    ):
+        if not allowed:
+            continue
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+        # What crosses the whole box is background.
+        tall = sorted(((int(stats[i][3]), i) for i in range(1, count) if stats[i][3] < height), reverse=True)
+        if not tall or tall[0][0] < 0.35 * height or (len(tall) > 1 and tall[1][0] >= 0.6 * tall[0][0]):
+            continue
+        x, y, w, h = (int(v) for v in stats[tall[0][1]][:4])
+        if x > 0 and y > 0 and x + w < width and y + h < height and w <= 1.6 * h:
+            yield labels[y : y + h, x : x + w] == tall[0][1]
+
+
+def digits_before_colon(clock_bgr: np.ndarray) -> Optional[int]:
+    """Count the digits printed left of a clock's colon, or None when no colon stands out (T-0322).
+
+    Line readers take the two bars of an 11 for a single 1, which turns 11:25 into 1:25.
+    """
+    if clock_bgr is None or clock_bgr.size == 0:
+        return None
+    gray = cv2.cvtColor(clock_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+    height, width = gray.shape
+    middle, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # The bars of an 11 can touch, so each side is also cut closer to its own color.
+    bright = float(np.median(gray[gray > middle])) if (gray > middle).any() else middle
+    dark = float(np.median(gray[gray <= middle]))
+    found: List[int] = []
+    for ink in (gray > middle, gray <= middle, gray > (middle + bright) / 2, gray <= (middle + dark) / 2):
+        count, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=4)
+        shapes = [
+            tuple(int(v) for v in stats[i][:4])
+            for i in range(1, count)
+            if stats[i][0] > 0 and stats[i][0] + stats[i][2] < width and stats[i][3] < height
+        ]
+        tallest = max((h for _, _, _, h in shapes), default=0)
+        digits = [s for s in shapes if s[3] >= 0.8 * tallest and s[3] >= 0.35 * height]
+        dots = [s for s in shapes if s[3] <= 0.4 * tallest]
+        for x, y, w, h in dots:
+            # The other dot of the colon is right above or below, about as large, with digits on both sides.
+            twin = any(
+                abs(x2 - x) <= 0.5 * w + 2 and y2 > y + h and 0.5 <= (w2 * h2) / (w * h) <= 2.0 for x2, y2, w2, h2 in dots
+            )
+            left = [d for d in digits if d[0] + d[2] <= x + 0.5 * w]
+            right = [d for d in digits if d[0] >= x + 0.5 * w]
+            if twin and left and len(right) == 2:
+                found.append(len(left))
+    return max(found, default=None)
+
+
+def lone_ink(crop_bgr: np.ndarray) -> Optional[np.ndarray]:
+    """Return a mask of the dark digit in a crop that holds one on a light bar, or None (T-0322)."""
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    _, dark = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    height, width = gray.shape
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    inside = [
+        i
+        for i in range(1, count)
+        if stats[i][0] > 0
+        and stats[i][1] > 0
+        and stats[i][0] + stats[i][2] < width
+        and stats[i][1] + stats[i][3] < height
+        and stats[i][3] >= 0.35 * height
+    ]
+    return labels == inside[0] if len(inside) == 1 else None
+
+
+def _notch(shape: np.ndarray) -> float:
+    """Return the widest gap in the top fifth of a shape that is open to the top, as a share of its width.
+
+    The bend of a 2, 3 or 8 also leaves a gap between two strokes, but under a closed top.
+    """
+    h, w = shape.shape
+    open_above = ~np.logical_or.accumulate(shape, axis=0)
+    widest = 0
+    for row, free in zip(shape[h // 20 : h // 5], open_above[h // 20 : h // 5], strict=True):
+        ink = np.flatnonzero(row)
+        for left, right in zip(ink[:-1], ink[1:], strict=True):
+            if right - left > 1:
+                widest = max(widest, int(free[left + 1 : right].sum()))
+    return widest / w
+
+
+def _read_crossed_zero(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
+    """Tell the brushed zero with a cross over it, whose four ends stick out at the corners (T-0343).
+
+    An 8 has two holes as well, but a closed top and bottom. The cross can run out of the box, so the box gets a
+    margin of its own background first. The confidence is how much of its width the middle fills.
+    """
+    if crop_bgr is None or crop_bgr.size == 0 or min(crop_bgr.shape[:2]) < 8:
+        return (None, 0.0)
+    # A counter that isn't on screen leaves a patch of plain background, whose noise can take any shape.
+    if float(np.ptp(np.percentile(crop_bgr, (5, 95)))) < 40:
+        return (None, 0.0)
+    edge = np.concatenate([crop_bgr[0], crop_bgr[:, 0], crop_bgr[:, -1]])
+    background = tuple(int(v) for v in np.median(edge, axis=0))
+    for shape in _lone_shapes(cv2.copyMakeBorder(crop_bgr, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=background)):
+        h, w = shape.shape
+        middle = [np.flatnonzero(row) for row in shape[int(0.35 * h) : int(0.55 * h)] if row.any()]
+        solid = float(np.median([ink.size / (ink[-1] - ink[0] + 1) for ink in middle])) if middle else 0.0
+        top, bottom = _notch(shape), _notch(shape[::-1])
+        if 0.6 * h <= w <= 1.15 * h and top >= 0.3 and bottom >= 0.25 and solid >= 0.75:
+            return ("0", solid)
+    return (None, 0.0)
+
+
+def read_lone_zero(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
+    """Tell a single 0 by its shape, in a crop that only ever holds a count (T-0322).
+
+    Line readers take the zeros of many broadcast fonts for a 1, a letter or a symbol, and add digits made of the
+    scraps of icons next to them. A zero is the one digit with a single hole in its middle that looks the same
+    mirrored and upside down, and that likeness is its confidence.
+    """
+    for shape in _lone_shapes(crop_bgr):
+        h, w = shape.shape
+        count, _, stats, _ = cv2.connectedComponentsWithStats((~np.pad(shape, 1)).astype(np.uint8), connectivity=4)
+        # The first gap is the background around the shape.
+        holes = [stats[i] for i in range(2, count) if stats[i][4] >= 0.01 * w * h]
+        if len(holes) != 1:
+            continue
+        hx, hy, hw, hh = (int(v) for v in holes[0][:4])
+        if hh < 0.25 * h or abs(hx - 1 + hw / 2 - w / 2) > 0.1 * w or abs(hy - 1 + hh / 2 - h / 2) > 0.1 * h:
+            continue
+        likeness = min(float((shape & t).sum() / (shape | t).sum()) for t in (shape[:, ::-1], shape[::-1]))
+        if likeness >= 0.8:
+            return ("0", likeness)
+    return _read_crossed_zero(crop_bgr)
+
+
+def read_lone_seven(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
+    """Tell a single 7 that a line reader took for a 1 (T-0322).
+
+    A 7 is wide at the top and stands on a narrow foot left of its middle. The foot of a 1 is under its right edge,
+    or is a wide base. The confidence is how much of its width the top fills. In slanted type the top fills less of
+    it, so there a top about twice as wide as the foot counts too; the small flag of a slanted 1 is far narrower.
+    """
+    for shape in _lone_shapes(crop_bgr):
+        h, w = shape.shape
+        rows = shape.sum(axis=1)
+        end, foot = max(1, h // 8), shape[-max(1, h // 5) :].sum(axis=0)
+        top, bottom = float(np.median(rows[:end])), float(np.median(rows[-end:]))
+        if bottom > 0.6 * w or float((np.arange(w) * foot).sum() / foot.sum()) >= 0.5 * w:
+            continue
+        if top >= 0.7 * w:
+            return ("7", top / w)
+        if top >= 0.55 * w and top >= 1.7 * bottom:
+            return ("7", min(1.0, top / (2 * bottom)))
+    return (None, 0.0)
+
+
+def read_lone_bar(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
+    """Tell a 1 printed as a plain bar, in a crop that only ever holds a count (T-0322).
+
+    Line readers aren't sure whether it is a 1, an I or a rule. The slit of a tall 0 is a bar as well, but as bright
+    as the background. The confidence is how much of its box the bar fills.
+    """
+    if crop_bgr is None or crop_bgr.size == 0:
+        return (None, 0.0)
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    middle, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    on_light = float(np.median(np.concatenate([gray[0], gray[-1], gray[:, 0], gray[:, -1]]))) > middle
+    for shape in _lone_shapes(crop_bgr, light=not on_light, dark=on_light):
+        h, w = shape.shape
+        if w <= 0.35 * h and shape.mean() >= 0.85:
+            return ("1", float(shape.mean()))
+    return (None, 0.0)
+
+
+def read_double_one(crop_bgr: np.ndarray, text: Optional[str]) -> Tuple[Optional[str], float]:
+    """Tell an 11 that a line reader took for a Roman two or was unsure of (T-0322).
+
+    `text` is what the line reader made of the crop, and has to be one or two upright strokes under any name. The crop
+    must then show two tall, narrow shapes of the same height that look alike and are no 7. Their likeness is the
+    confidence.
+    """
+    strokes = "".join(unicodedata.normalize("NFKC", text or "").split())
+    if len(strokes) not in (1, 2) or set(strokes) - set("1Il|") or crop_bgr is None or crop_bgr.size == 0:
+        return (None, 0.0)
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    height, width = gray.shape
+    middle, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if float(np.median(np.concatenate([gray[0], gray[-1], gray[:, 0], gray[:, -1]]))) > middle:
+        gray, middle = 255 - gray, 255 - middle
+    bright = float(np.median(gray[gray > middle])) if (gray > middle).any() else middle
+    # The feet of two serif 1s can touch, so the ink is also cut closer to its own color.
+    for cut in (middle, (middle + bright) / 2):
+        count, labels, stats, _ = cv2.connectedComponentsWithStats((gray > cut).astype(np.uint8), connectivity=4)
+        found = [(tuple(int(v) for v in stats[i][:4]), i) for i in range(1, count) if stats[i][3] >= 0.35 * height]
+        if len(found) != 2 or any(x == 0 or y == 0 or x + w == width or y + h == height for (x, y, w, h), _ in found):
+            continue
+        shapes = [labels[y : y + h, x : x + w] == i for (x, y, w, h), i in sorted(found)]
+        (y1, h1), (y2, h2) = ((y, h) for (_, y, _, h), _ in sorted(found))
+        if abs(y1 - y2) > 0.1 * h1 or abs(h1 - h2) > 0.1 * h1 or any(s.shape[1] > 0.6 * s.shape[0] for s in shapes):
+            continue
+        first, second = shapes
+        if abs(first.shape[1] - second.shape[1]) > 0.25 * first.shape[1]:
+            continue
+        second = cv2.resize(second.astype(np.uint8), first.shape[::-1], interpolation=cv2.INTER_NEAREST) > 0
+        likeness = float((first & second).sum() / (first | second).sum())
+        views = [np.where(s[..., None], 255, 0).astype(np.uint8).repeat(3, axis=2) for s in shapes]
+        if likeness >= 0.8 and not any(
+            read_lone_seven(cv2.copyMakeBorder(v, 9, 9, 9, 9, cv2.BORDER_CONSTANT))[0] for v in views
+        ):
+            return ("11", likeness)
+    return (None, 0.0)
+
+
+def read_lone_digit(
+    read_line: Callable[[np.ndarray], Tuple[Optional[str], float]], crop_bgr: np.ndarray
+) -> Tuple[Optional[str], float]:
+    """Read a crop holding one digit, which line readers often skip, by showing it three times in a row (T-0322).
+
+    The three copies have to come back as the same digit, otherwise nothing is returned.
+    """
+    if crop_bgr is None or crop_bgr.size == 0:
+        return (None, 0.0)
+    text, conf = read_line(np.hstack([crop_bgr] * 3))
+    text = "".join((text or "").split())
+    if text.isascii() and text.isdigit() and text == text[0] * 3:
+        return (text[0], conf)
+    return (None, 0.0)
+
+
 class AppleVisionEngine:
     """Tier 3 Apple Vision (`ocrmac`, `.accurate`) for Draft IGNs and Post-Game tables.
 
@@ -535,6 +802,33 @@ class AppleVisionEngine:
             buf.extend(chunk)
         return bytes(buf)
 
+    @staticmethod
+    def _write_all(stream: Any, data: bytes, *, deadline: float) -> None:
+        """Write `data` to the worker's stdin, never blocking past `deadline` (T-0330).
+
+        A worker that hangs before reading its input fills the pipe, and a blocking write would then wait forever.
+        """
+        fd: Optional[int] = None
+        if hasattr(stream, "fileno"):
+            try:
+                fd = int(stream.fileno())
+            except (OSError, ValueError):
+                fd = None
+        if fd is None:
+            stream.write(data)
+            stream.flush()
+            return
+        os.set_blocking(fd, False)
+        view = memoryview(data)
+        while view:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0 or not select.select([], [fd], [], remaining)[1]:
+                raise TimeoutError("vision worker request timed out")
+            try:
+                view = view[os.write(fd, view) :]
+            except BlockingIOError:
+                continue
+
     def _read_boxes_in_worker(self, crop_bgr: np.ndarray, *, upscale: float) -> List[OCRBox]:
         contig = np.ascontiguousarray(crop_bgr)
         req = {
@@ -552,9 +846,7 @@ class AppleVisionEngine:
             assert proc.stdin is not None and proc.stdout is not None
             deadline = time.monotonic() + self.request_timeout_s
             try:
-                proc.stdin.write(struct.pack(">I", len(payload)))
-                proc.stdin.write(payload)
-                proc.stdin.flush()
+                self._write_all(proc.stdin, struct.pack(">I", len(payload)) + payload, deadline=deadline)
                 hdr = self._read_exact(proc.stdout, 4, deadline=deadline)
                 if not hdr:
                     raise EOFError("vision worker closed stdout")
@@ -622,6 +914,7 @@ class AppleVisionEngine:
         else:
             boxes = self._read_boxes_in_process(crop_bgr, upscale=upscale)
 
+        boxes = [replace(box, text=latin_if_lookalike(box.text)) for box in boxes]
         if not boxes:
             self.empty_reads += 1
             self.consecutive_empty_reads += 1

@@ -1,0 +1,37 @@
+name: mlbb_womens_invitational_2025_myanmar
+inherits: _live.yaml
+stages:
+  - "MLBB Women's Invitational/2025/Myanmar"
+rois:
+  # The whole game picture is shrunk into a black border, 28 px at the sides and 16 px above and below, so the
+  # shared boxes are scaled into it.
+  spatial:
+    minimap: [0.0146, 0.0148, 0.1699, 0.3037]
+    kill_feed: [0.7528, 0.0688, 0.2225, 0.1797]
+    replay_badge: [0.0247, 0.2844, 0.1012, 0.0540]
+  hud_cards:
+    blue_strip: [0.0171, 0.3023, 0.1037, 0.4312]
+    red_strip: [0.8792, 0.3023, 0.1032, 0.4312]
+    blue_portraits: [0.0217, 0.3382, 0.0263, 0.3702]
+    red_portraits: [0.9520, 0.3382, 0.0263, 0.3702]
+    blue_ult_pips: [0.0189, 0.3478, 0.0061, 0.3321]
+    red_ult_pips: [0.9753, 0.3478, 0.0061, 0.3321]
+    blue_spell_icons: [0.0551, 0.3704, 0.0192, 0.3554]
+    red_spell_icons: [0.9257, 0.3704, 0.0192, 0.3554]
+    item_toast_blue: [0.1258, 0.3114, 0.1315, 0.3774]
+    item_toast_red: [0.7427, 0.3114, 0.1315, 0.3774]
+    item_toast_blue_slots: [0.1582, 0.3283, 0.0425, 0.3972]
+    item_toast_red_slots: [0.7993, 0.3283, 0.0425, 0.3972]
+    scoreboard_panel: [0.1966, 0.7156, 0.6068, 0.2516]
+  top_bar:
+    game_clock: [0.4797, 0.0204, 0.0583, 0.0380]
+    blue_gold: [0.3307, 0.0259, 0.0568, 0.0352]
+    red_gold: [0.6156, 0.0296, 0.0568, 0.0352]
+    blue_kills: [0.4198, 0.0269, 0.0224, 0.0361]
+    red_kills: [0.5792, 0.0269, 0.0224, 0.0361]
+    blue_turret: [0.3224, 0.0343, 0.0104, 0.0213]
+    blue_lord: [0.2891, 0.0343, 0.0104, 0.0213]
+    blue_turtle: [0.2536, 0.0343, 0.0104, 0.0213]
+    red_turret: [0.6828, 0.0343, 0.0104, 0.0213]
+    red_lord: [0.7182, 0.0343, 0.0104, 0.0213]
+    red_turtle: [0.7536, 0.0343, 0.0104, 0.0213]

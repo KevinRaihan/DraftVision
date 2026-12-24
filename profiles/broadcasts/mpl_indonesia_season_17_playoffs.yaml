@@ -1,0 +1,17 @@
+name: mpl_indonesia_season_17_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Indonesia/Season 17/Playoffs"
+rois:
+  top_bar:
+    game_clock: [0.4802, 0.0778, 0.0391, 0.0370]
+    blue_gold: [0.3641, 0.0426, 0.0422, 0.0296]
+    red_gold: [0.5979, 0.0417, 0.0422, 0.0296]
+    blue_kills: [0.4448, 0.0065, 0.0302, 0.0481]
+    red_kills: [0.5177, 0.0065, 0.0302, 0.0481]
+    blue_turret: [0.3406, 0.0463, 0.0109, 0.0213]
+    blue_lord: [0.3156, 0.0463, 0.0109, 0.0213]
+    blue_turtle: [0.2885, 0.0463, 0.0109, 0.0213]
+    red_turret: [0.6479, 0.0463, 0.0109, 0.0213]
+    red_lord: [0.6729, 0.0463, 0.0109, 0.0213]
+    red_turtle: [0.7000, 0.0463, 0.0109, 0.0213]

@@ -12,7 +12,7 @@ from draftvision.ocr.hud import (
     ensure_match_row,
     save_hud_frames_to_db,
 )
-from draftvision.ocr.smoother import smooth_hud_series
+from draftvision.ocr.smoother import _confirm_monotonic_column, smooth_hud_series
 from draftvision.profiles import load_profile
 from draftvision.scene import SceneDecision
 from draftvision.schema import open_db
@@ -62,7 +62,7 @@ def test_frame_1200s_red_turret_never_reads_1_even_from_empty_bank():
     reading = reader.read_frame(im, dec)
     assert reading.red_turrets in (7, None)
     assert reading.red_turrets != 1
-    assert reader.tier1.has_template(f"{prof.name}:counters", "1") is False
+    assert reader.tier1.has_template(reader._font_bank_key("red_turret"), "1") is False
 
 
 def test_smooth_hud_series_requires_3_reads_recovers_high_water_and_splits_games():
@@ -381,7 +381,6 @@ def test_t0168_smoother_rejects_counter_values_above_game_maximums():
 
 
 def test_t0177_sparse_end_of_game_tail_confirms_final_push_and_rejects_1fps_glitch():
-    from draftvision.ocr.smoother import _confirm_monotonic_column
 
     # Sparse (0.25 fps = 4s/frame) established game: final 2 frames climb 9 -> 10 -> 11 at high conf.
     vals_sparse = [9] * 12 + [10, 11]
@@ -418,7 +417,6 @@ def test_t0177_sparse_end_of_game_tail_confirms_final_push_and_rejects_1fps_glit
 def test_t0254_tail_confirm_requires_history_and_rejects_tail_reverts():
     """T-0254 / T-0177 guards: tail confirmation must require n >= 10 frames of history
     and reject any tail sequence that reverts below the proposed jump value."""
-    from draftvision.ocr.smoother import _confirm_monotonic_column
 
     # 1. Short clip (n = 6 < 10) with sparse 4s spacing and single high-conf jump at end -> rejected!
     vals_short = [5, 5, 5, 5, 5, 6]
@@ -437,3 +435,56 @@ def test_t0254_tail_confirm_requires_history_and_rejects_tail_reverts():
     assert out_revert[-2] is None
 
 
+
+
+def _counted(*runs):
+    """`(count, reads, seconds between reads)` runs in a row as the counter's values and clocks."""
+    values, clocks, t = [], [], 0.0
+    for value, reads, step in runs:
+        for _ in range(reads):
+            values.append(value)
+            clocks.append(t)
+            t += step
+    return values, clocks
+
+
+def test_t0322_a_brief_late_misread_does_not_undo_minutes_of_a_count():
+    """The last seconds of a game are sampled densely, so a few seconds of misreads are many reads."""
+    values, clocks = _counted((1, 10, 4.0), (2, 100, 4.0), (1, 6, 0.5))
+    out = _confirm_monotonic_column(values, clocks=clocks, col_kind="kills")
+    assert out == [1] * 10 + [2] * 100 + [None] * 6
+
+
+@pytest.mark.parametrize(
+    "rise,lower",
+    [
+        ((2, 100, 4.0), (1, 6, 4.0)),  # lower reads that last
+        ((2, 10, 4.0), (1, 6, 0.5)),  # a count that stood for less than a minute
+        ((2, 5, 20.0), (1, 6, 0.5)),  # a count read less often than what undoes it
+    ],
+)
+def test_t0322_other_late_lower_reads_still_undo_a_count(rise, lower):
+    values, clocks = _counted((1, 10, 4.0), rise, lower)
+    out = _confirm_monotonic_column(values, clocks=clocks, col_kind="kills")
+    assert out == [1] * 10 + [None] * rise[1] + [1] * lower[1]
+
+
+def test_t0322_a_count_that_comes_back_was_right_all_along():
+    """A top bar that shows 11 as 1 now and then must not cost the kills counted before it."""
+    values, clocks = _counted((0, 10, 4.0), (5, 30, 4.0), (1, 8, 5.0), (8, 20, 4.0))
+    out = _confirm_monotonic_column(values, clocks=clocks, col_kind="kills")
+    assert out == [0] * 10 + [5] * 30 + [None] * 8 + [8] * 20
+
+
+@pytest.mark.parametrize(
+    "rise,lower,later",
+    [
+        ((3, 30, 4.0), (1, 8, 5.0), (3, 8, 4.0)),  # it comes back for no longer than it was away
+        ((3, 14, 4.0), (1, 8, 5.0), (3, 20, 4.0)),  # it stood for less than a minute
+        ((3, 7, 20.0), (1, 8, 5.0), (3, 20, 4.0)),  # it was read less often than what undoes it
+    ],
+)
+def test_t0322_other_counts_that_come_back_are_still_undone(rise, lower, later):
+    values, clocks = _counted((1, 10, 4.0), rise, lower, later)
+    out = _confirm_monotonic_column(values, clocks=clocks, col_kind="kills")
+    assert out[10 : 10 + rise[1]] == [None] * rise[1]

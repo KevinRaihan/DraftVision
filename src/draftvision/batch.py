@@ -14,10 +14,12 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from draftvision.pipeline import MatchAnalysisSummary, analyze_match
+from draftvision.profiles import profiles_for_stage
+from draftvision.video_slice import NoIndexError, fetch_slice, http_reader, remux
 
 TABLE_NAMES: Tuple[str, ...] = (
     "vod_matches",
@@ -38,6 +40,9 @@ DEFAULT_RATE_LIMIT_BACKOFF_MAX_S = 600.0
 DEFAULT_DOWNLOAD_MAX_RETRIES = 3
 DEFAULT_DOWNLOAD_BACKOFF_BASE_S = 5.0
 DEFAULT_MAX_CONSECUTIVE_DOWNLOAD_FAILURES = 3
+SLICE_LEAD_S = 300.0
+SLICE_SLACK_S = 2400.0
+SLICE_UNKNOWN_GAME_S = 2400.0
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _RATE_LIMIT_RE = re.compile(
     r"(?:http\s+error\s+429|\b429\b|too\s+many\s+requests|sign\s+in\s+to\s+confirm|not\s+a\s+bot|rate[\s-]*limit)",
@@ -71,6 +76,30 @@ class BatchMatchEntry:
     competition: Optional[str] = None
     region: Optional[str] = None
     season: Optional[str] = None
+    start_s: Optional[float] = None  # where this game is linked inside a longer video (T-0334)
+    next_start_s: Optional[float] = None
+    duration_s: Optional[float] = None
+    stage: Optional[str] = None  # tournament stage, which names the broadcast layout (T-0322)
+    played_on: Optional[str] = None  # the day of the game, which rules out heroes released later (T-0338)
+
+    @property
+    def window(self) -> Optional[Tuple[float, float]]:
+        return slice_window(self.start_s, self.next_start_s, self.duration_s) if self.start_s is not None else None
+
+
+def slice_window(
+    start_s: float, next_start_s: Optional[float], duration_s: Optional[float]
+) -> Tuple[float, float]:
+    """Return the `(from, to)` seconds of a longer video that hold one game (T-0334).
+
+    Published start times fall anywhere in the draft, so the slice opens before it. The slack holds the rest of the
+    draft, pauses and the end screens. A slice never reaches the next game's start time.
+    """
+    length = duration_s if duration_s is not None else SLICE_UNKNOWN_GAME_S
+    end = start_s + length + SLICE_SLACK_S
+    if next_start_s is not None:
+        end = min(end, next_start_s)
+    return (max(0.0, start_s - SLICE_LEAD_S), end)
 
 
 @dataclass
@@ -87,6 +116,8 @@ class BatchGameResult:
     git_commit: Optional[str] = None
     git_dirty: Optional[int] = None
     vision_timeouts: int = 0
+    unknown_layout: bool = False
+    last_clock_s: Optional[float] = None
 
     def as_dict(self) -> Dict:
         return asdict(self)
@@ -111,6 +142,9 @@ class BatchRunSummary:
     stop_reason: Optional[str] = None
     commits: Dict[str, int] = field(default_factory=dict)
     vision_timeouts: int = 0
+    unknown_layouts: Dict[str, List[str]] = field(default_factory=dict)  # stage -> games no profile could read
+    # Stored games whose clock ends over 10 s away from the published length: [last clock, published length] (T-0335).
+    wrong_length: Dict[str, List[float]] = field(default_factory=dict)
 
     def as_dict(self) -> Dict:
         return asdict(self)
@@ -126,6 +160,10 @@ def sanitize_match_id(raw: str) -> str:
     if not cleaned:
         raise ValueError(f"Invalid empty match_id: {raw!r}")
     return cleaned
+
+
+def _optional_seconds(raw: Optional[str]) -> Optional[float]:
+    return float(raw) if raw else None
 
 
 def load_match_list(list_path: Path | str) -> List[BatchMatchEntry]:
@@ -178,6 +216,11 @@ def load_match_list(list_path: Path | str) -> List[BatchMatchEntry]:
                 competition=competition,
                 region=region,
                 season=season,
+                start_s=_optional_seconds(norm.get("start_s")),
+                next_start_s=_optional_seconds(norm.get("next_start_s")),
+                duration_s=_optional_seconds(norm.get("duration_s")),
+                stage=norm.get("tournament") or None,
+                played_on=norm.get("date") or None,
             )
         )
     return entries
@@ -256,12 +299,72 @@ def _is_valid_finished_db(db_path: Path, match_id: str) -> bool:
         return False
 
 
+def _last_clock_s(db_path: Path) -> Optional[float]:
+    """Return the highest game clock stored for live play, or None."""
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return conn.execute("SELECT MAX(game_clock_s) FROM vod_hud_frames WHERE is_valid = 1").fetchone()[0]
+    finally:
+        conn.close()
+
+
 def _default_yt_dlp_bin() -> str:
     candidate = Path(sys.executable).parent / "yt-dlp"
     if candidate.exists():
         return str(candidate)
     found = shutil.which("yt-dlp")
     return found or "yt-dlp"
+
+
+def _yt_dlp_access_args(cookies_file: Optional[Path | str], cookies_from_browser: Optional[str]) -> List[str]:
+    args = ["--no-playlist", "--js-runtimes", "node", "--remote-components", "ejs:github"]
+    if cookies_file:
+        args.extend(["--cookies", str(cookies_file)])
+    elif cookies_from_browser:
+        args.extend(["--cookies-from-browser", str(cookies_from_browser)])
+    return args
+
+
+def download_slice(
+    url: str,
+    downloads_dir: Path,
+    match_id: str,
+    window: Tuple[float, float],
+    *,
+    yt_dlp_bin: Optional[str] = None,
+    cookies_file: Optional[Path | str] = None,
+    cookies_from_browser: Optional[str] = None,
+) -> Tuple[Path, float]:
+    """Download `window` seconds of an online video; return the file and the second it starts at (T-0334)."""
+    downloads_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [yt_dlp_bin or _default_yt_dlp_bin(), *_yt_dlp_access_args(cookies_file, cookies_from_browser)]
+    # Without an indexed MP4 the second choice is described instead, and falls through to the slow route below.
+    cmd += ["-f", "bestvideo[vcodec^=avc1][height<=1080][protocol=https][ext=mp4]/bestvideo[height<=1080]", "-J", url]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"yt-dlp exited {proc.returncode}: {' | '.join(proc.stderr.strip().splitlines()[-3:])}")
+    info = json.loads(proc.stdout)
+    out = downloads_dir / f"{match_id}.mp4"
+    raw = downloads_dir / f"{match_id}.raw.part"
+    # The site refuses a file that is asked for sooner than this.
+    time.sleep(max(0.0, float(info.get("available_at") or 0) - time.time()))
+    try:
+        starts_at = fetch_slice(http_reader(info["url"], info["http_headers"]), window, raw)
+        remux(raw, out)
+        return out, starts_at
+    except NoIndexError:
+        path = download_video_yt_dlp(
+            url,
+            downloads_dir,
+            match_id,
+            yt_dlp_bin=yt_dlp_bin,
+            cookies_file=cookies_file,
+            cookies_from_browser=cookies_from_browser,
+            window=window,
+        )
+        return path, window[0]
+    finally:
+        raw.unlink(missing_ok=True)
 
 
 def download_video_yt_dlp(
@@ -273,28 +376,23 @@ def download_video_yt_dlp(
     cookies_file: Optional[Path | str] = None,
     cookies_from_browser: Optional[str] = None,
     timeout_s: int = 1800,
+    window: Optional[Tuple[float, float]] = None,
 ) -> Path:
-    """Download a single video into `downloads_dir` via yt-dlp (H.264 1080p preferred, resumable, opt-in cookies only)."""
+    """Download one video, or only `window` seconds of it, via yt-dlp (H.264 1080p preferred, opt-in cookies only)."""
     downloads_dir.mkdir(parents=True, exist_ok=True)
     exe = yt_dlp_bin or _default_yt_dlp_bin()
     out_template = str(downloads_dir / f"{match_id}.%(ext)s")
     cmd = [
         exe,
-        "--no-playlist",
+        *_yt_dlp_access_args(cookies_file, cookies_from_browser),
         "--continue",
-        "--js-runtimes",
-        "node",
-        "--remote-components",
-        "ejs:github",
         "--retries",
         "5",
         "--fragment-retries",
         "5",
     ]
-    if cookies_file:
-        cmd.extend(["--cookies", str(cookies_file)])
-    elif cookies_from_browser:
-        cmd.extend(["--cookies-from-browser", str(cookies_from_browser)])
+    if window is not None:
+        cmd.extend(["--download-sections", f"*{window[0]:.0f}-{window[1]:.0f}"])
     cmd.extend(
         [
             "-f",
@@ -383,6 +481,8 @@ def _build_summary(
     failed_games: List[Dict[str, Optional[str]]] = []
     commits: Dict[str, int] = {}
     total_vision_timeouts = 0
+    unknown_layouts: Dict[str, List[str]] = {}
+    wrong_length: Dict[str, List[float]] = {}
 
     for entry in entries:
         rec = manifest.get(entry.match_id)
@@ -390,9 +490,14 @@ def _build_summary(
             pending += 1
             continue
         total_vision_timeouts += int(rec.get("vision_timeouts") or 0)
+        if rec.get("unknown_layout"):
+            unknown_layouts.setdefault(entry.stage or "unknown stage", []).append(entry.match_id)
         st = str(rec.get("status") or "")
         if st == "ok":
             ok += 1
+            last_clock_s = rec.get("last_clock_s")
+            if entry.duration_s and last_clock_s is not None and abs(last_clock_s - entry.duration_s) > 10.0:
+                wrong_length[entry.match_id] = [last_clock_s, entry.duration_s]
             rc = rec.get("row_counts") or {}
             for t in TABLE_NAMES:
                 rows_per_table[t] += int(rc.get(t, 0))
@@ -430,6 +535,8 @@ def _build_summary(
         out_dir=str(out_dir),
         commits=dict(sorted(commits.items())),
         vision_timeouts=total_vision_timeouts,
+        unknown_layouts=unknown_layouts,
+        wrong_length=wrong_length,
     )
 
 
@@ -464,6 +571,7 @@ def run_batch(
     sleep_fn: Optional[Callable[[float], None]] = None,
     runner_fn: Optional[Callable[..., MatchAnalysisSummary]] = None,
     downloader_fn: Optional[Callable[[str, Path, str], Path]] = None,
+    slice_downloader_fn: Optional[Callable[[str, Path, str, Tuple[float, float]], Tuple[Path, float]]] = None,
     free_bytes_fn: Optional[Callable[[Path], int]] = None,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> BatchRunSummary:
@@ -495,6 +603,25 @@ def run_batch(
             cookies_from_browser=cookies_from_browser,
         )
     )
+
+    slice_fn = slice_downloader_fn or (
+        lambda url, ddir, mid, window: download_slice(
+            url,
+            ddir,
+            mid,
+            window,
+            yt_dlp_bin=yt_dlp_bin,
+            cookies_file=cookies_file,
+            cookies_from_browser=cookies_from_browser,
+        )
+    )
+
+    def _fetch(entry: BatchMatchEntry) -> Tuple[Path, Optional[float]]:
+        """Return the downloaded file and, for a slice, the second of the broadcast it starts at."""
+        if entry.window is None:
+            return Path(dl_fn(entry.source, downloads_dir, entry.match_id)), None
+        return slice_fn(entry.source, downloads_dir, entry.match_id, entry.window)
+
     disk_free_fn = free_bytes_fn or (lambda p: int(shutil.disk_usage(p).free))
     wait_fn = sleep_fn or time.sleep
 
@@ -586,9 +713,7 @@ def run_batch(
             return
         if disk_free_fn(downloads_dir) < min_free_bytes:
             return
-        prefetched[next_entry.match_id] = prefetch_pool.submit(
-            dl_fn, next_entry.source, downloads_dir, next_entry.match_id
-        )
+        prefetched[next_entry.match_id] = prefetch_pool.submit(_fetch, next_entry)
 
     def _download_with_backoff(
         entry: BatchMatchEntry,
@@ -596,11 +721,11 @@ def run_batch(
         idx: int,
         total_todo: int,
         initial_exc: Optional[Exception] = None,
-    ) -> Tuple[Optional[Path], Optional[Exception], bool]:
+    ) -> Tuple[Optional[Tuple[Path, Optional[float]]], Optional[Exception], bool]:
         """Download `entry` with growing backoff on 429/bot checks and resume/retry on broken transfers (T-0272).
 
-        Returns `(path, final_exc, hit_rate_limit_stop)`:
-        - On success: `(Path, None, False)`.
+        Returns `(download, final_exc, hit_rate_limit_stop)`:
+        - On success: `(what _fetch returned, None, False)`.
         - On exhausted rate-limit/bot-check retries: `(None, last_exc, True)` — caller leaves match pending & stops.
         - On permanent non-rate-limit download failure: `(None, last_exc, False)`.
         """
@@ -610,7 +735,7 @@ def run_batch(
         while True:
             if pending_exc is None:
                 try:
-                    return (Path(dl_fn(entry.source, downloads_dir, entry.match_id)), None, False)
+                    return (_fetch(entry), None, False)
                 except Exception as exc:
                     pending_exc = exc
 
@@ -653,7 +778,9 @@ def run_batch(
             for wal_ext in ("-wal", "-shm"):
                 Path(f"{tmp_db}{wal_ext}").unlink(missing_ok=True)
 
+            download: Optional[Tuple[Path, Optional[float]]] = None
             downloaded_path: Optional[Path] = None
+            slice_start_s: Optional[float] = None
             vod_path: Optional[str] = None
             remote = is_remote_url(entry.source)
 
@@ -663,10 +790,10 @@ def run_batch(
                 fut = prefetched.pop(entry.match_id, None)
                 if fut is not None:
                     try:
-                        downloaded_path = Path(fut.result())
+                        download = fut.result()
                     except Exception as exc:
                         # Retry rate-limit or broken-off prefetch cleanly before deciding to stop/fail.
-                        downloaded_path, dl_exc, hit_rl_stop = _download_with_backoff(
+                        download, dl_exc, hit_rl_stop = _download_with_backoff(
                             entry, idx=idx, total_todo=total_todo, initial_exc=exc
                         )
                 else:
@@ -695,7 +822,7 @@ def run_batch(
                         on_progress(
                             f"[{idx}/{total_todo}] Downloading {entry.match_id} ({entry.title or entry.source})..."
                         )
-                    downloaded_path, dl_exc, hit_rl_stop = _download_with_backoff(
+                    download, dl_exc, hit_rl_stop = _download_with_backoff(
                         entry, idx=idx, total_todo=total_todo
                     )
 
@@ -716,7 +843,7 @@ def run_batch(
                     _persist_state()
                     break
 
-                if dl_exc is not None or downloaded_path is None:
+                if dl_exc is not None or download is None:
                     _cleanup_download_files(downloads_dir, entry.match_id)
                     manifest[entry.match_id] = BatchGameResult(
                         match_id=entry.match_id,
@@ -748,6 +875,7 @@ def run_batch(
                     continue
 
                 consecutive_download_failures = 0
+                downloaded_path, slice_start_s = download
                 vod_path = str(downloaded_path)
             else:
                 vod_path = entry.source
@@ -756,14 +884,34 @@ def run_batch(
             if pos + 1 < total_todo:
                 _maybe_start_prefetch(todo_entries[pos + 1])
 
+            # A downloaded slice starts at 0; a local file holds the whole broadcast and is read from the window on.
+            extra_args: Dict[str, Any] = {}
+            if entry.duration_s is not None:
+                extra_args["published_length_s"] = entry.duration_s
+            if entry.played_on is not None:
+                extra_args["played_on"] = entry.played_on
+            if entry.window is not None and entry.start_s is not None:
+                w0, w1 = entry.window
+                extra_args |= (
+                    {"source_start_s": slice_start_s, "linked_at_s": entry.start_s - slice_start_s}
+                    if slice_start_s is not None
+                    else {"start_s": w0, "duration_s": w1 - w0, "linked_at_s": entry.start_s}
+                )
+
+            profile = entry.profile
+            if profile == "auto" and entry.stage is not None:
+                of_stage = [str(path) for path in profiles_for_stage(profiles_dir, entry.stage)]
+                if len(of_stage) == 1:
+                    profile = of_stage[0]
+                elif of_stage:
+                    extra_args["auto_profiles"] = of_stage
+
             try:
                 if on_progress:
-                    on_progress(
-                        f"[{idx}/{total_todo}] Analyzing {entry.match_id} (profile={entry.profile}, fps={fps})..."
-                    )
+                    on_progress(f"[{idx}/{total_todo}] Analyzing {entry.match_id} (profile={profile}, fps={fps})...")
                 summary = analyze_fn(
                     vod_path,
-                    profile_path=entry.profile,
+                    profile_path=profile,
                     profiles_dir=profiles_dir,
                     db_path=tmp_db,
                     match_id=entry.match_id,
@@ -776,6 +924,8 @@ def run_batch(
                     region=entry.region,
                     season=entry.season,
                     title=entry.title,
+                    source_url=entry.source if remote else None,
+                    **extra_args,
                 )
                 if summary.incomplete:
                     tmp_db.unlink(missing_ok=True)
@@ -804,9 +954,11 @@ def run_batch(
                         db_path=None,
                         elapsed_s=round(time.perf_counter() - game_t0, 2),
                         vision_timeouts=int(getattr(summary, "vision_timeouts", 0)),
+                        unknown_layout=summary.unknown_layout,
                     ).as_dict()
                     if on_progress:
-                        on_progress(f"[{idx}/{total_todo}] FAILED {entry.match_id}: {summary.error}")
+                        what = "UNKNOWN LAYOUT" if summary.unknown_layout else "FAILED"
+                        on_progress(f"[{idx}/{total_todo}] {what} {entry.match_id}: {summary.error}")
                 else:
                     if not _is_valid_finished_db(tmp_db, entry.match_id):
                         tmp_db.unlink(missing_ok=True)
@@ -841,6 +993,7 @@ def run_batch(
                             git_commit=eff_gc,
                             git_dirty=eff_gd,
                             vision_timeouts=int(getattr(summary, "vision_timeouts", 0)),
+                            last_clock_s=_last_clock_s(final_db),
                         ).as_dict()
                         if on_progress:
                             on_progress(

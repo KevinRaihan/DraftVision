@@ -18,6 +18,18 @@ uv run draftvision sync-assets --out data/catalog --assets-dir data/assets
 uv run draftvision calibrate --vod "<local.mp4 or YouTube URL>" --profile profiles/mpl_id_s16.yaml --out outputs/calibrate --timestamps 300
 ```
 
+The item pictures of the end screens (`data/postgame_item_refs`) are cut from saved scoreboard frames. `profiles/postgame_item_art.csv` lists the 34 frames and the slot each picture comes from. The frames aren't in this repository. With them in one folder per video, this cuts all 110 pictures again:
+
+```bash
+uv run draftvision build-item-refs --frames data/dev_postgame_frames --out data/postgame_item_refs
+```
+
+Faces of heroes as the in-game panels print them (skins, and portraits of older clients) are cut the same way from the frames listed in `profiles/panel_hero_art.csv`:
+
+```bash
+uv run draftvision build-hero-faces --frames data/census --out data/assets/heroes_panel
+```
+
 ## Running tests
 
 Tests that depend on gitignored local screenshots (`outputs/`), synced icons/catalog (`data/`), or a local DraftPicks database are marked `@pytest.mark.local`:

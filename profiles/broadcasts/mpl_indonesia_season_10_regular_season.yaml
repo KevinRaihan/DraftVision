@@ -1,0 +1,38 @@
+name: mpl_indonesia_season_10_regular_season
+inherits: _live.yaml
+stages:
+  - "MPL/Indonesia/Season 10/Regular Season"
+  - "MPL/Indonesia/Season 11/Regular Season"
+  - "MPL/Indonesia/Season 10/Playoffs"  # no frames seen; same season as the others
+  - "MPL/Indonesia/Season 11/Playoffs"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4708, 0.0019, 0.0599, 0.0398]
+    blue_gold: [0.3703, 0.0130, 0.0469, 0.0306]
+    red_gold: [0.5818, 0.0130, 0.0469, 0.0306]
+    blue_kills: [0.4255, 0.0065, 0.0281, 0.0435]
+    red_kills: [0.5484, 0.0065, 0.0297, 0.0435]
+    blue_turret: [0.3427, 0.0167, 0.0115, 0.0231]
+    blue_lord: [0.3115, 0.0167, 0.0115, 0.0231]
+    blue_turtle: [0.2781, 0.0167, 0.0115, 0.0231]
+    red_turret: [0.6469, 0.0167, 0.0115, 0.0231]
+    red_lord: [0.6781, 0.0167, 0.0115, 0.0231]
+    red_turtle: [0.7135, 0.0167, 0.0115, 0.0231]
+  draft:
+    blue_team_name: [0.3672, 0.8889, 0.0693, 0.0759]
+    red_team_name: [0.5651, 0.8889, 0.0703, 0.0759]
+    blue_bans: [0.0172, 0.9204, 0.3427, 0.0509]
+    red_bans: [0.6411, 0.9204, 0.3427, 0.0509]
+    blue_picks: [0.0172, 0.7463, 0.3427, 0.1741]
+    red_picks: [0.6411, 0.7463, 0.3427, 0.1741]
+# draft screen (T-0342)
+draft_layout: bottom_dock
+draft_card_style: horizontal_footer
+draft_ign_band: [0.82, 1.00]
+draft_pick_min_score: 0.88
+draft_ban_min_score: 0.62
+draft_marks:
+  - [0.3854, 0.7778, 238, 221, 220]
+  - [0.5729, 0.8519, 247, 243, 241]
+  - [0.5625, 0.7593, 242, 231, 230]
+  - [0.4271, 0.8148, 247, 241, 242]

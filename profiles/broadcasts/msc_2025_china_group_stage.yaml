@@ -1,0 +1,18 @@
+name: msc_2025_china_group_stage
+inherits: _live.yaml
+stages:
+  - "MSC/2025/China/Group Stage"
+  - "MSC/2025/China/Knockout Stage"
+rois:
+  top_bar:
+    game_clock: [0.4708, 0.0176, 0.0583, 0.0500]
+    blue_gold: [0.3792, 0.0037, 0.0516, 0.0500]
+    red_gold: [0.5953, 0.0028, 0.0516, 0.0500]
+    blue_kills: [0.4333, 0.0120, 0.0375, 0.0602]
+    red_kills: [0.5302, 0.0120, 0.0375, 0.0602]
+    blue_turret: [0.3417, 0.0139, 0.0151, 0.0296]
+    blue_lord: [0.2979, 0.0139, 0.0151, 0.0296]
+    blue_turtle: [0.2521, 0.0139, 0.0151, 0.0296]
+    red_turret: [0.6672, 0.0139, 0.0151, 0.0296]
+    red_lord: [0.7068, 0.0139, 0.0151, 0.0296]
+    red_turtle: [0.7568, 0.0139, 0.0151, 0.0296]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -412,7 +412,16 @@ class SceneStateMachine:
                 and dt_first_below_vod >= 120.0
                 and clock < self.high_water_clock_s - 30.0
             )
-            is_new_game_clock = classic_new_game or large_gap_new_game
+            # A clip of an earlier game shown just before the start anchors the clock with a few frames. The game's own
+            # opening then only has to be seen for longer than the clip was (T-0322).
+            after_a_clip = (
+                self._hw_confirm_count <= 6
+                and self.high_water_clock_s >= 300.0
+                and clock <= 90.0
+                and len(self._below_hw_candidates) > self._hw_confirm_count
+                and below_span >= self.new_game_min_span_s
+            )
+            is_new_game_clock = classic_new_game or large_gap_new_game or after_a_clip
             if is_new_game_clock:
                 n_below = len(self._below_hw_candidates)
                 self.reset_game(increment_game_index=True)
@@ -571,6 +580,30 @@ def _vertical_five_card_edge_score(panel: np.ndarray) -> float:
     return float(np.mean(scores)) / max(1.0, float(sobel_x.mean()))
 
 
+_MARK_TOLERANCE = 26
+_FLAT_PANEL_STD = 12.0
+
+
+def shows_draft_marks(frame_bgr: np.ndarray, marks: Sequence[Tuple[float, float, int, int, int]]) -> bool:
+    """True when every fixed-colour patch of this broadcast's draft screen has its colour (T-0342).
+
+    Name strips and centre panels are light, blue or red on most broadcasts, so the dark-footer test can't see them.
+    """
+    if not marks:
+        return False
+    h, w = frame_bgr.shape[:2]
+    side = max(4, round(w / 96))
+    for x, y, r, g, b in marks:
+        px, py = round(x * w), round(y * h)
+        patch = frame_bgr[py : py + side, px : px + side]
+        if patch.size == 0:
+            return False
+        colour = np.median(patch.reshape(-1, 3), axis=0)
+        if float(np.abs(colour - np.array([b, g, r])).max()) > _MARK_TOLERANCE:
+            return False
+    return True
+
+
 def detect_draft_banner_heuristic(frame_bgr: np.ndarray, profile: LayoutProfile) -> bool:
     """Fast heuristic for bottom-docked/full-screen draft pick panels when no minimap/live HUD is present."""
     if "draft" not in profile.groups:
@@ -578,6 +611,13 @@ def detect_draft_banner_heuristic(frame_bgr: np.ndarray, profile: LayoutProfile)
     if detect_minimap_present(frame_bgr, profile):
         return False
     h, w = frame_bgr.shape[:2]
+    if profile.draft_marks:
+        # An all-black or all-white screen can match the marks of a broadcast whose own are black or white.
+        for key in ("blue_picks", "red_picks"):
+            x1, y1, x2, y2 = profile.get("draft", key).to_pixels(w, h)
+            if float(frame_bgr[y1:y2, x1:x2].std()) < _FLAT_PANEL_STD:
+                return False
+        return shows_draft_marks(frame_bgr, profile.draft_marks)
     # Live gameplay side strips show bright neon-green ult pips; draft screens never do.
     hud_cards = profile.groups.get("hud_cards") or {}
     if "blue_ult_pips" in hud_cards and "red_ult_pips" in hud_cards:

@@ -1,0 +1,17 @@
+name: mpl_philippines_season_15_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Philippines/Season 15/Playoffs"
+rois:
+  top_bar:
+    game_clock: [0.4708, 0.0833, 0.0437, 0.0352]
+    blue_gold: [0.3750, 0.0157, 0.0359, 0.0296]
+    red_gold: [0.5656, 0.0157, 0.0359, 0.0296]
+    blue_kills: [0.4281, 0.0019, 0.0193, 0.0491]
+    red_kills: [0.5401, 0.0000, 0.0135, 0.0537]
+    blue_turret: [0.3438, 0.0167, 0.0120, 0.0259]
+    blue_lord: [0.3115, 0.0167, 0.0120, 0.0259]
+    blue_turtle: [0.2766, 0.0167, 0.0120, 0.0259]
+    red_turret: [0.6292, 0.0185, 0.0120, 0.0241]
+    red_lord: [0.6604, 0.0185, 0.0120, 0.0241]
+    red_turtle: [0.6896, 0.0185, 0.0120, 0.0241]

@@ -1,0 +1,40 @@
+name: mpl_singapore_season_5_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Singapore/Season 5/Playoffs"
+  - "MPL/Singapore/Season 5/Regular Season"
+  - "MPL/Singapore/Season 6/Playoffs"
+  - "MPL/Singapore/Season 6/Regular Season"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4802, 0.0037, 0.0422, 0.0324]
+    blue_gold: [0.3594, 0.0167, 0.0458, 0.0269]
+    red_gold: [0.5974, 0.0167, 0.0458, 0.0269]
+    blue_kills: [0.4276, 0.0056, 0.0365, 0.0519]
+    red_kills: [0.5375, 0.0056, 0.0437, 0.0519]
+    blue_turret: [0.3271, 0.0204, 0.0104, 0.0204]
+    blue_lord: [0.2938, 0.0204, 0.0104, 0.0204]
+    blue_turtle: [0.2604, 0.0204, 0.0104, 0.0204]
+    red_turret: [0.6651, 0.0204, 0.0104, 0.0204]
+    red_lord: [0.6964, 0.0204, 0.0104, 0.0204]
+    red_turtle: [0.7318, 0.0204, 0.0104, 0.0204]
+  draft:
+    blue_team_name: [0.3880, 0.8889, 0.0563, 0.0602]
+    red_team_name: [0.5552, 0.8889, 0.0552, 0.0602]
+    blue_bans: [0.0406, 0.8963, 0.3448, 0.0500]
+    red_bans: [0.6156, 0.8963, 0.3432, 0.0500]
+    blue_picks: [0.0406, 0.7204, 0.3448, 0.1759]
+    red_picks: [0.6156, 0.7204, 0.3432, 0.1759]
+# draft screen (T-0342)
+draft_layout: bottom_dock
+draft_card_style: horizontal_footer
+draft_ign_band: [0.03, 0.17]
+draft_pick_min_score: 0.88
+draft_ban_min_score: 0.62
+draft_marks:
+  - [0.0490, 0.7269, 215, 17, 56]
+  - [0.6250, 0.7269, 215, 18, 57]
+  - [0.4792, 0.7593, 251, 253, 252]
+  - [0.5417, 0.7963, 248, 251, 250]
+  - [0.3958, 0.7222, 250, 252, 251]
+  - [0.4479, 0.7222, 250, 252, 252]

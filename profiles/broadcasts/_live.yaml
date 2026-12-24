@@ -1,0 +1,51 @@
+# What every broadcast shares while a game is being played: the client draws the minimap and the player panels, so
+# they never move (T-0322). A template adds only its own top bar. There is no draft or end-screen geometry here on
+# purpose: those screens are redrawn by every broadcaster, and reading them at the wrong place would invent values.
+name: broadcast_live
+description: "Shared in-game geometry; not usable without a top bar"
+reference_resolution: [1920, 1080]
+hud_layout: side_strips
+
+rois:
+  spatial:
+    minimap: [0.0000, 0.0000, 0.1750, 0.3130]        # 0, 0, 336x338 full Land of Dawn minimap
+    kill_feed: [0.7604, 0.0556, 0.2292, 0.1852]      # 1460, 60, 440x200
+    replay_badge: [0.0104, 0.2778, 0.1042, 0.0556]   # 20, 300, 200x60
+
+  hud_cards:
+    blue_strip: [0.0026, 0.2963, 0.1068, 0.4444]     # 5, 320, 205x480
+    red_strip: [0.8906, 0.2963, 0.1063, 0.4444]      # 1710, 320, 204x480: names end 6 px from the edge
+    blue_portraits: [0.0073, 0.3333, 0.0271, 0.3815] # 5x 52x52 circular HUD hero portraits
+    red_portraits: [0.9656, 0.3333, 0.0271, 0.3815]
+    blue_ult_pips: [0.0044, 0.3432, 0.0063, 0.3422]  # 5x 12x12 ult pips
+    red_ult_pips: [0.9896, 0.3432, 0.0063, 0.3422]
+    blue_spell_icons: [0.0417, 0.3664, 0.0198, 0.3663]  # 5x 38x38 spell icons
+    red_spell_icons: [0.9385, 0.3664, 0.0198, 0.3663]
+    item_toast_blue: [0.1146, 0.3056, 0.1354, 0.3889]
+    item_toast_red: [0.7500, 0.3056, 0.1354, 0.3889]
+    item_toast_blue_slots: [0.1479, 0.3231, 0.0438, 0.4093]
+    item_toast_red_slots: [0.8083, 0.3231, 0.0438, 0.4093]
+    scoreboard_panel: [0.1875, 0.7222, 0.6250, 0.2593]
+
+  # The client's own plain bar, first as it was to 2024 and then as it is in 2026. Many broadcasts drop their bar for
+  # it for a part of a game (T-0344).
+  client_bar:
+    game_clock: [0.4703, 0.0019, 0.0609, 0.0398]
+    blue_gold: [0.3672, 0.0065, 0.0479, 0.0435]
+    red_gold: [0.6120, 0.0065, 0.0458, 0.0435]
+    blue_kills: [0.4245, 0.0074, 0.0255, 0.0370]
+    red_kills: [0.5510, 0.0074, 0.0250, 0.0370]
+    blue_turret: [0.3281, 0.0157, 0.0130, 0.0259]
+    blue_lord: [0.2760, 0.0157, 0.0130, 0.0259]
+    red_turret: [0.6807, 0.0157, 0.0130, 0.0259]
+    red_lord: [0.7286, 0.0157, 0.0130, 0.0259]
+  client_bar_2026:
+    game_clock: [0.4734, 0.0083, 0.0557, 0.0361]
+    blue_gold: [0.3812, 0.0093, 0.0526, 0.0407]
+    red_gold: [0.5854, 0.0083, 0.0526, 0.0407]
+    blue_kills: [0.4427, 0.0093, 0.0245, 0.0361]
+    red_kills: [0.5339, 0.0093, 0.0240, 0.0361]
+    blue_turret: [0.3479, 0.0167, 0.0120, 0.0241]
+    blue_lord: [0.3042, 0.0167, 0.0120, 0.0241]
+    red_turret: [0.6536, 0.0167, 0.0120, 0.0241]
+    red_lord: [0.6953, 0.0167, 0.0120, 0.0241]

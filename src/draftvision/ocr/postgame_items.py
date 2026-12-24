@@ -26,6 +26,7 @@ Safety & cross-check rules (each verified by synthetic-icon tests):
 
 from __future__ import annotations
 
+import csv
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,7 +35,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from draftvision.profiles import LayoutProfile
+from draftvision.profiles import LayoutProfile, load_profile
 
 _BOOTS_TYPE_NAMES = frozenset({"movement", "roam", "jungle"})
 _BOOTS_CATEGORIES = frozenset({"jungle_boot", "roam_boot"})
@@ -699,3 +700,43 @@ def build_default_item_matcher(
         interior_trim_frac=float(cfg.get("interior_trim_frac", 0.10)),
         catalog_pad_fracs=cfg.get("catalog_pad_fracs") or (0.04, 0.10, 0.16, 0.21),
     )
+
+
+def rebuild_item_refs(recipe_path: Path | str, frames_dir: Path | str, profiles_dir: Path | str, out_dir: Path | str) -> int:
+    """Cut the per-layout item pictures out of saved scoreboard frames again; return how many were written (T-0340).
+
+    The recipe has one line per source slot. Several slots of one item are averaged, so the enchant badge on a pair
+    of boots counts for no variant in particular. Frames are `<frames_dir>/<video>/t_<second>s.jpg`. Nothing is
+    written when a frame is missing or `out_dir` already holds files.
+    """
+    out = Path(out_dir)
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(f"{out} already holds files; choose a new folder")
+    with Path(recipe_path).open(encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    paths = {(r["video"], r["second"]): Path(frames_dir) / r["video"] / f"t_{int(r['second']):04d}s.jpg" for r in rows}
+    frames: Dict[Tuple[str, str], np.ndarray] = {}
+    missing: List[str] = []
+    for key, path in sorted(paths.items()):
+        frame = cv2.imread(str(path))
+        if frame is None:
+            missing.append(str(path))
+        else:
+            frames[key] = frame
+    if missing:
+        raise FileNotFoundError(f"{len(missing)} scoreboard frames are missing, first {missing[0]}")
+    crops: Dict[Tuple[str, int], List[np.ndarray]] = {}
+    layouts = {r["layout"]: load_profile(Path(profiles_dir) / f"{r['layout']}.yaml").postgame_items for r in rows}
+    for r in rows:
+        cfg = layouts[r["layout"]]
+        sub_row, col = divmod(int(r["slot"]), 3)
+        y = float(cfg["row_ys"][int(r["row"])]) + sub_row * float(cfg["subrow_dy"])
+        source = frames[(r["video"], r["second"])]
+        crop = _crop_slot_box(source, float(cfg[f"{r['side']}_cols_x"][col]), y, float(cfg["icon_w"]), float(cfg["icon_h"]))
+        crops.setdefault((r["layout"], int(r["equip_id"])), []).append(crop)
+    for (layout, equip_id), same in crops.items():
+        (out / layout).mkdir(parents=True, exist_ok=True)
+        picture = np.rint(np.mean(np.stack(same), axis=0)).astype(np.uint8)
+        if not cv2.imwrite(str(out / layout / f"{equip_id}.png"), picture):
+            raise OSError(f"could not write the picture of item {equip_id} for {layout}")
+    return len(crops)

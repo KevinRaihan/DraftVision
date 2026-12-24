@@ -1,0 +1,42 @@
+name: mlbb_womens_international_2026_group_stage
+inherits: _live.yaml
+stages:
+  - "MLBB Women's International/2026/Group Stage"
+  - "MSC/2026/Group Stage"
+  - "MSC/2026/Knockout Stage"
+  - "MSC/2026/Wildcard"
+  - "MLBB Women's International/2026/Knockout Stage"  # no frames seen; same season as the others
+rois:
+  hud_cards:  # the redrawn panels print names right up to both edges of the screen
+    blue_strip: [0.0000, 0.2963, 0.1094, 0.4444]
+    red_strip: [0.8906, 0.2963, 0.1094, 0.4444]
+  top_bar:
+    game_clock: [0.4802, 0.1046, 0.0406, 0.0278]
+    blue_gold: [0.2010, 0.0028, 0.0411, 0.0324]
+    red_gold: [0.7698, 0.0019, 0.0411, 0.0324]
+    blue_kills: [0.3911, 0.0500, 0.0271, 0.0435]
+    red_kills: [0.5818, 0.0500, 0.0271, 0.0435]
+    blue_turtle: [0.3078, 0.0056, 0.0099, 0.0222]
+    blue_lord: [0.3557, 0.0056, 0.0099, 0.0222]
+    blue_turret: [0.4016, 0.0056, 0.0099, 0.0222]
+    red_turtle: [0.7063, 0.0056, 0.0099, 0.0222]
+    red_lord: [0.6625, 0.0056, 0.0099, 0.0222]
+    red_turret: [0.6146, 0.0056, 0.0099, 0.0222]
+  draft:
+    blue_team_name: [0.4297, 0.7870, 0.0599, 0.0694]
+    red_team_name: [0.5078, 0.7870, 0.0677, 0.0694]
+    blue_bans: [0.0057, 0.6565, 0.1896, 0.0648]
+    red_bans: [0.8031, 0.6565, 0.1896, 0.0648]
+    blue_picks: [0.0042, 0.7296, 0.4281, 0.1907]
+    red_picks: [0.5677, 0.7296, 0.4281, 0.1907]
+# draft screen (T-0342)
+draft_layout: bottom_dock
+draft_card_style: horizontal_footer
+draft_ign_band: [0.81, 1.00]
+draft_pick_min_score: 0.88
+draft_ban_min_score: 0.62
+draft_marks:
+  - [0.0729, 0.9630, 34, 30, 31]
+  - [0.5833, 0.6667, 40, 39, 45]
+  - [0.3125, 0.6667, 39, 37, 41]
+  - [0.1979, 0.6667, 35, 34, 39]

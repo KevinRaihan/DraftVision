@@ -1,0 +1,17 @@
+name: esl_snapdragon_pro_series_season_5_apac_challenge_finals_group_stage
+inherits: _live.yaml
+stages:
+  - "ESL/Snapdragon Pro Series/Season 5/APAC/Challenge Finals/Group Stage"
+rois:
+  top_bar:
+    game_clock: [0.4672, 0.0046, 0.0646, 0.0565]
+    blue_gold: [0.3818, 0.0120, 0.0385, 0.0352]
+    red_gold: [0.5776, 0.0120, 0.0385, 0.0352]
+    blue_kills: [0.4359, 0.0074, 0.0286, 0.0454]
+    red_kills: [0.5328, 0.0074, 0.0286, 0.0454]
+    blue_turret: [0.3469, 0.0157, 0.0141, 0.0287]
+    blue_lord: [0.3094, 0.0167, 0.0120, 0.0250]
+    blue_turtle: [0.2729, 0.0157, 0.0141, 0.0287]
+    red_turret: [0.6318, 0.0157, 0.0141, 0.0287]
+    red_lord: [0.6740, 0.0167, 0.0120, 0.0250]
+    red_turtle: [0.7094, 0.0167, 0.0120, 0.0250]

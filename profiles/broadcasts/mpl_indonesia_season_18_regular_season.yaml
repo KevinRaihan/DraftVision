@@ -1,0 +1,35 @@
+name: mpl_indonesia_season_18_regular_season
+inherits: _live.yaml
+stages:
+  - "MPL/Indonesia/Season 18/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4766, 0.0120, 0.0453, 0.0222]
+    blue_gold: [0.3740, 0.0472, 0.0406, 0.0269]
+    red_gold: [0.5885, 0.0472, 0.0406, 0.0269]
+    blue_kills: [0.4411, 0.0185, 0.0328, 0.0509]
+    red_kills: [0.5203, 0.0185, 0.0370, 0.0509]
+    blue_turret: [0.3500, 0.0519, 0.0078, 0.0157]
+    blue_lord: [0.3193, 0.0500, 0.0078, 0.0176]
+    blue_turtle: [0.2875, 0.0519, 0.0078, 0.0157]
+    red_turret: [0.6406, 0.0500, 0.0078, 0.0176]
+    red_lord: [0.6719, 0.0500, 0.0078, 0.0176]
+    red_turtle: [0.7031, 0.0500, 0.0078, 0.0176]
+  draft:
+    blue_team_name: [0.4141, 0.8611, 0.0573, 0.0352]
+    red_team_name: [0.5365, 0.8611, 0.0573, 0.0352]
+    blue_bans: [0.1589, 0.6852, 0.2318, 0.0704]
+    red_bans: [0.6094, 0.6852, 0.2318, 0.0704]
+    blue_picks: [0.0057, 0.7565, 0.3849, 0.2315]
+    red_picks: [0.6094, 0.7565, 0.3849, 0.2315]
+# draft screen (T-0342)
+draft_layout: bottom_dock
+draft_card_style: vertical_hero
+draft_pick_min_score: 0.88
+draft_ban_min_score: 0.62
+draft_marks:
+  - [0.0073, 0.9722, 41, 102, 244]
+  - [0.0708, 0.9722, 65, 170, 248]
+  - [0.3776, 0.9722, 65, 165, 248]
+  - [0.6104, 0.9722, 45, 102, 242]
+  - [0.9792, 0.7222, 223, 233, 231]

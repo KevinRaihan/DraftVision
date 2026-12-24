@@ -65,6 +65,13 @@ class LayoutProfile:
     postgame_mvp: Dict[str, Any] = field(default_factory=dict)
     match_patterns: Tuple[str, ...] = ()
     inherits: Optional[str] = None
+    panel_hero_min_score: Optional[float] = None  # a surer match for clients drawn with older portraits (T-0338)
+    draft_marks: Tuple[Tuple[float, float, int, int, int], ...] = ()  # x, y, r, g, b: fixed colours of the draft screen (T-0342)
+    draft_ign_band: Optional[Tuple[float, float]] = None  # where a card prints the player name, top to bottom (T-0342)
+    draft_hero_band: Optional[Tuple[float, float]] = None  # where a card prints the hero name, if apart from it (T-0342)
+    draft_pick_min_score: Optional[float] = None  # lowest splash score to keep: player photos reach 0.87 (T-0342)
+    draft_ban_min_score: Optional[float] = None  # lowest ban score to keep: empty ban cells show the video behind (T-0342)
+    draft_red_label: str = "left"  # card edge that carries the upright hero name on the red side (T-0342)
 
     def iter_rois(self) -> Iterator[Tuple[str, str, ROI]]:
         for group_name, entries in self.groups.items():
@@ -209,6 +216,38 @@ def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> Layo
         raw_pg_mvp if isinstance(raw_pg_mvp, dict) else {},
     )
 
+    raw_min_score = raw.get("panel_hero_min_score", parent.panel_hero_min_score if parent else None)
+    panel_hero_min_score = None if raw_min_score is None else float(raw_min_score)
+
+    draft_marks = parent.draft_marks if parent else ()
+    if raw.get("draft_marks") is not None:
+        marks: List[Tuple[float, float, int, int, int]] = []
+        for mark in raw["draft_marks"]:
+            if not (isinstance(mark, list) and len(mark) == 5 and 0 <= mark[0] < 1 and 0 <= mark[1] < 1):
+                raise ValueError(f"draft_marks must be [x, y, r, g, b] in {profile_path}: {mark!r}")
+            marks.append((float(mark[0]), float(mark[1]), int(mark[2]), int(mark[3]), int(mark[4])))
+        draft_marks = tuple(marks)
+
+    bands: Dict[str, Optional[Tuple[float, float]]] = {
+        "draft_ign_band": parent.draft_ign_band if parent else None,
+        "draft_hero_band": parent.draft_hero_band if parent else None,
+    }
+    for band_name in bands:
+        if raw.get(band_name) is not None:
+            lo, hi = (float(v) for v in raw[band_name])
+            if not (0.0 <= lo < hi <= 1.0):
+                raise ValueError(f"{band_name} out of range [0, 1] in {profile_path}")
+            bands[band_name] = (lo, hi)
+
+    raw_pick_score = raw.get("draft_pick_min_score", parent.draft_pick_min_score if parent else None)
+    draft_pick_min_score = None if raw_pick_score is None else float(raw_pick_score)
+    raw_ban_score = raw.get("draft_ban_min_score", parent.draft_ban_min_score if parent else None)
+    draft_ban_min_score = None if raw_ban_score is None else float(raw_ban_score)
+
+    draft_red_label = str(raw.get("draft_red_label") or (parent.draft_red_label if parent else "left"))
+    if draft_red_label not in ("left", "right"):
+        raise ValueError(f"Invalid draft_red_label {draft_red_label!r} in {profile_path}")
+
     raw_patterns = raw.get("match_patterns")
     patterns = tuple(str(p) for p in raw_patterns) if isinstance(raw_patterns, list) else ()
 
@@ -231,6 +270,13 @@ def load_profile(path: Path | str, *, _seen: Optional[set[Path]] = None) -> Layo
         postgame_mvp=postgame_mvp,
         match_patterns=patterns,
         inherits=str(inherits_rel) if inherits_rel else None,
+        panel_hero_min_score=panel_hero_min_score,
+        draft_marks=draft_marks,
+        draft_ign_band=bands["draft_ign_band"],
+        draft_hero_band=bands["draft_hero_band"],
+        draft_pick_min_score=draft_pick_min_score,
+        draft_ban_min_score=draft_ban_min_score,
+        draft_red_label=draft_red_label,
     )
 
 
@@ -246,6 +292,20 @@ def load_profile_registry(profiles_dir: Path | str) -> Dict[str, LayoutProfile]:
             raise ValueError(f"Duplicate profile name {prof.name!r}: {yml} and an earlier file in {root}")
         registry[prof.name] = prof
     return registry
+
+
+def profiles_for_stage(profiles_dir: Path | str, stage: str) -> List[Path]:
+    """Return every profile file that lists this tournament stage under `stages` (T-0322).
+
+    A stage is written as the game list writes it, e.g. `Cup/Season 2/Playoffs`. It has more than one profile when
+    its games were not all shown with the same top bar.
+    """
+    root = Path(profiles_dir)
+    return [
+        path
+        for path in sorted([*root.glob("*.yaml"), *root.glob("broadcasts/*.yaml")])
+        if stage in ((yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("stages") or ())
+    ]
 
 
 def region_season_undetermined(

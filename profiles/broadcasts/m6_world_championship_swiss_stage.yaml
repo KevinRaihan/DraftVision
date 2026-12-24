@@ -1,0 +1,18 @@
+name: m6_world_championship_swiss_stage
+inherits: ../m6_world.yaml
+stages:
+  - "M6 World Championship/Swiss Stage"
+  - "M6 World Championship/Wildcard"
+rois:
+  top_bar:
+    game_clock: [0.4776, 0.0046, 0.0464, 0.0361]
+    blue_gold: [0.3573, 0.0056, 0.0333, 0.0407]
+    red_gold: [0.6010, 0.0065, 0.0417, 0.0407]
+    blue_kills: [0.4229, 0.0000, 0.0370, 0.0713]
+    red_kills: [0.5385, 0.0000, 0.0370, 0.0713]
+    blue_turret: [0.3245, 0.0111, 0.0120, 0.0287]
+    blue_lord: [0.2891, 0.0111, 0.0120, 0.0287]
+    blue_turtle: [0.2495, 0.0111, 0.0120, 0.0287]
+    red_turret: [0.6635, 0.0111, 0.0120, 0.0287]
+    red_lord: [0.7010, 0.0111, 0.0120, 0.0287]
+    red_turtle: [0.7406, 0.0111, 0.0120, 0.0287]

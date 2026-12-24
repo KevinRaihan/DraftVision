@@ -1459,3 +1459,32 @@ def test_t0309_leading_letter_drop_mult_sign_and_hud_confirmation(tmp_path):
 
 
 
+
+
+def test_t0330_exact_spelling_needs_strict_majority_and_a_hud_that_shows_case(tmp_path):
+    """T-0330: a 2-vs-2 tie on the exact spelling keeps the surer reading, and a capitals-only HUD confirms none."""
+    from draftvision.hud_slots import HudSlotBinding, HudSlotMap
+
+    def hud(raw):
+        return HudSlotMap(bindings={("blue", 0): HudSlotBinding("blue", 0, 0, raw, None, raw, 0.95)})
+
+    tie = open_db(tmp_path / "tie.db")
+    draft = _result("vkir", 0.5)
+    save_draft_to_db(tie, "m", draft, vod_time_s=10.0)
+    reconcile_player_igns(
+        tie, "m", draft=draft, lineup=_result("vkir", 0.5), postgame=_pg("vK1r", 1.0),
+        postgame_slots={("blue", 0): (0, "vK1r")}, hud_slot_map=hud("vK1r"),
+    )
+    assert _stored(tie) == ("vK1r", 1.0, "postgame")
+    tie.close()
+
+    caps = open_db(tmp_path / "caps.db")
+    draft = _result("VK1R", 0.5, blue_extra={1: ("Talen", 1.0)})
+    save_draft_to_db(caps, "m", draft, vod_time_s=10.0)
+    other = PostGamePlayerRow(side="blue", slot=1, ign="Talen", confidence=1.0, field_confidences={"ign": 1.0})
+    reconcile_player_igns(
+        caps, "m", draft=draft, lineup=None, postgame=_pg("VKIR", 1.0, extra_rows=[other]),
+        postgame_slots={("blue", 0): (0, "VKIR"), ("blue", 1): (1, "Talen")}, hud_slot_map=hud("VK1R"),
+    )
+    assert _stored(caps) == ("VKIR", 1.0, "postgame")
+    caps.close()

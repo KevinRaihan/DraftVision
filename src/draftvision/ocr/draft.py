@@ -7,9 +7,9 @@ import json
 import re
 import sqlite3
 import unicodedata
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Collection, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -144,12 +144,15 @@ class PortraitTemplateMatcher:
         *,
         size: int = 48,
         square_heroes_dir: Optional[Path | str] = None,
+        without: Collection[str] = (),
     ) -> None:
+        """`without` names heroes that can't be in this match, such as ones released after it (T-0338)."""
         self.size = size
         self._templates: List[Tuple[str, np.ndarray]] = []
         self._color_squares: Dict[str, np.ndarray] = {}
         self._extra_color_squares: Dict[str, List[np.ndarray]] = {}
         self._color_64: Dict[str, np.ndarray] = {}
+        self._panel_faces: Dict[str, List[np.ndarray]] = {}
         self._ban_gray_sources: Dict[str, List[np.ndarray]] = {}
         self._ban_templates_cache: Optional[List[Tuple[str, List, List]]] = None
         self._ban_result_cache: Dict[Tuple[bytes, Tuple[int, ...], float, float], Tuple[Optional[str], float]] = {}
@@ -165,7 +168,7 @@ class PortraitTemplateMatcher:
             return
         for png in sorted(root.glob("*.png")):
             canonical = resolver.resolve(png.stem, allow_fuzzy=False, allow_prefix=False)
-            if not canonical:
+            if not canonical or canonical in without:
                 continue
             img = cv2.imread(str(png), cv2.IMREAD_COLOR)
             if img is None:
@@ -186,7 +189,7 @@ class PortraitTemplateMatcher:
         if sq_root.exists():
             for png in sorted(sq_root.glob("*.png")):
                 canonical = resolver.resolve(png.stem, allow_fuzzy=False, allow_prefix=False)
-                if not canonical:
+                if not canonical or canonical in without:
                     continue
                 img = cv2.imread(str(png), cv2.IMREAD_COLOR)
                 if img is None:
@@ -210,7 +213,7 @@ class PortraitTemplateMatcher:
                 continue
             for png in sorted(sib_root.glob("*.png")):
                 canonical = resolver.resolve(png.stem, allow_fuzzy=False, allow_prefix=False)
-                if not canonical:
+                if not canonical or canonical in without:
                     continue
                 c_img = cv2.imread(str(png), cv2.IMREAD_COLOR)
                 if c_img is None or c_img.size == 0:
@@ -252,6 +255,13 @@ class PortraitTemplateMatcher:
                             self._extra_color_squares.setdefault(canonical, []).append(sq_bgr)
                         else:
                             self._color_squares[canonical] = sq_bgr
+
+        # Faces as the player panels print them, several per hero: `<hero>__<n>.png` (T-0341).
+        for png in sorted((root.parent / "heroes_panel").glob("*__*.png")):
+            canonical = resolver.resolve(png.stem.split("__")[0], allow_fuzzy=False, allow_prefix=False)
+            face = cv2.imread(str(png), cv2.IMREAD_COLOR)
+            if canonical and canonical not in without and face is not None:
+                self._panel_faces.setdefault(canonical, []).append(face)
 
     @staticmethod
     def _build_circular_mask(size: int) -> np.ndarray:
@@ -759,7 +769,11 @@ class PortraitTemplateMatcher:
         scores: Dict[str, float] = {}
         for hero in pool:
             best_v = -1.0
-            sources = [self._color_64[hero], *self._extra_color_squares.get(hero, ())]
+            sources = [
+                self._color_64[hero],
+                *self._extra_color_squares.get(hero, ()),
+                *self._panel_faces.get(hero, ()),
+            ]
             for src in sources:
                 sh, sw = src.shape[:2]
                 mg = max(1, int(round(min(sh, sw) * 0.14)))
@@ -832,7 +846,7 @@ class DraftResult:
         }
 
 
-_NOISE_PATTERNS = re.compile(r"^(pick/ban|rate|last|\d+(\.\d+)?%|best of \d+|game \d+)$", re.IGNORECASE)
+_NOISE_PATTERNS = re.compile(r"^(pick/ban|rate|last|\d+(\.\d+)?%|\d+x|best of \d+|game \d+)$", re.IGNORECASE)
 
 
 def parse_card_ocr_boxes(
@@ -1040,6 +1054,7 @@ def parse_draft_frame(
     card_unpicked: Dict[str, bool] = {}
     is_bottom_dock = profile.draft_layout == "bottom_dock"
     is_vertical_hero = profile.draft_card_style == "vertical_hero"
+    ign_band = profile.draft_ign_band
     for side in ("blue", "red"):
         x1, y1, x2, y2 = profile.get("draft", f"{side}_picks").to_pixels(w, h)
         panel = frame_bgr[y1:y2, x1:x2]
@@ -1058,12 +1073,23 @@ def parse_draft_frame(
                 is_blank_card = wf >= 0.30
                 card_unpicked[f"{side}_card_{idx}"] = is_blank_card
                 if not is_blank_card:
-                    vstrip = card[int(ch * 0.02) : int(ch * 0.78), 0 : max(8, int(cw * 0.24))]
+                    label_w = max(8, int(cw * 0.24))
+                    on_right = side == "red" and profile.draft_red_label == "right"
+                    vstrip = card[int(ch * 0.02) : int(ch * 0.78), cw - label_w : cw] if on_right else (
+                        card[int(ch * 0.02) : int(ch * 0.78), 0:label_w]
+                    )
                     crops[f"{side}_vhero_{idx}"] = cv2.rotate(vstrip, cv2.ROTATE_90_COUNTERCLOCKWISE)
                 crops[f"{side}_footer_{idx}"] = card[int(ch * 0.80) :, :]
             elif is_bottom_dock:
-                footer_y = int(card.shape[0] * 0.78)
-                crops[f"{side}_footer_{idx}"] = card[footer_y:, :]
+                band_lo, band_hi = ign_band if ign_band is not None else (0.78, 1.0)
+                crops[f"{side}_footer_{idx}"] = card[
+                    int(card.shape[0] * band_lo) : int(round(card.shape[0] * band_hi)), :
+                ]
+                if profile.draft_hero_band is not None:
+                    hero_lo, hero_hi = profile.draft_hero_band
+                    crops[f"{side}_hero_{idx}"] = card[
+                        int(card.shape[0] * hero_lo) : int(round(card.shape[0] * hero_hi)), :
+                    ]
             else:
                 crops[f"{side}_footer_{idx}"] = card
 
@@ -1095,7 +1121,10 @@ def parse_draft_frame(
                     # Active-pick card expansion can shift vertical labels slightly right past 24% width (T-0177).
                     card_v = card_crops[f"{side}_card_{idx}"]
                     ch_v, cw_v = card_v.shape[:2]
-                    wide_strip = card_v[int(ch_v * 0.02) : int(ch_v * 0.78), 0 : max(8, int(cw_v * 0.38))]
+                    wide_w = max(8, int(cw_v * 0.38))
+                    wide_strip = card_v[int(ch_v * 0.02) : int(ch_v * 0.78), :][:, :wide_w]
+                    if side == "red" and profile.draft_red_label == "right":
+                        wide_strip = card_v[int(ch_v * 0.02) : int(ch_v * 0.78), cw_v - wide_w :]
                     wide_rot = cv2.rotate(wide_strip, cv2.ROTATE_90_COUNTERCLOCKWISE)
                     wide_boxes = vision.read_crops_parallel(
                         {"wide": wide_rot}, max_workers=1, upscale=3.0
@@ -1127,6 +1156,13 @@ def parse_draft_frame(
                     ocr_results.get(f"{side}_footer_{idx}", ()),
                     resolver,
                 )
+                for hb in ocr_results.get(f"{side}_hero_{idx}", ()):
+                    h_name, h_kind, h_mult = resolver.resolve_with_kind(
+                        hb.text.strip(), allow_fuzzy=True, allow_prefix=False
+                    )
+                    if h_name is not None:
+                        hero, hero_conf, match_kind = h_name, round(hb.confidence * h_mult, 4), h_kind
+                        break
             if hero is None:
                 card = card_crops[f"{side}_card_{idx}"]
                 portrait = card[: int(card.shape[0] * 0.78), :]
@@ -1144,7 +1180,7 @@ def parse_draft_frame(
                         hero, hero_conf, match_kind = resolved_c, round(float(c_conf), 4), "classifier"
                 elif matcher is not None and white_frac < 0.30:
                     m_hero, m_conf = matcher.match_splash(portrait, scales=(20, 28, 38, 48, 58))
-                    if m_hero is not None:
+                    if m_hero is not None and m_conf >= (profile.draft_pick_min_score or 0.0):
                         hero, hero_conf, match_kind = m_hero, m_conf, "portrait_ncc"
             picks_by_side[side].append(
                 DraftSlot(
@@ -1167,6 +1203,8 @@ def parse_draft_frame(
             for idx, b_crop in enumerate(_split_horizontal(ban_strip, 5)):
                 if hasattr(matcher, "match_ban"):
                     m_hero, m_conf = matcher.match_ban(b_crop)
+                    if profile.draft_ban_min_score is not None and m_conf < profile.draft_ban_min_score:
+                        m_hero = None
                 else:
                     m_hero, m_conf = matcher.match(b_crop, min_score=ban_min_score, min_margin=ban_min_margin)
                 if m_hero is not None:
@@ -1199,6 +1237,32 @@ def parse_draft_frame(
         blue_team_confidence=blue_team_conf,
         red_team_confidence=red_team_conf,
     )
+
+
+def drop_unconfirmed_names(
+    draft: DraftResult,
+    name_crops: Sequence[np.ndarray],
+    read_line: Callable[[np.ndarray], Tuple[Optional[str], float]],
+) -> DraftResult:
+    """Leave out player names Vision isn't sure of, unless a second reader sees about the same (T-0342).
+
+    Vision turns some short names upside down: STOWM comes back as WMOIS. `name_crops` holds the ten name bands,
+    blue first.
+    """
+    from draftvision.hud_slots import ign_similarity
+
+    slots: List[DraftSlot] = []
+    for slot, crop in zip((*draft.blue_picks, *draft.red_picks), name_crops, strict=True):
+        if slot.ign is not None and (slot.ign_confidence or 0.0) < 0.6:
+            if ign_similarity(slot.ign, read_line(crop)[0] or "") < 0.6:
+                slot = replace(slot, ign=None, ign_confidence=None)
+        slots.append(slot)
+    return replace(draft, blue_picks=slots[:5], red_picks=slots[5:])
+
+
+def names_enough_players(draft: DraftResult) -> bool:
+    """A draft screen prints ten names; a wipe or an advert in the same colours prints next to none (T-0342)."""
+    return sum(slot.ign is not None for slot in (*draft.blue_picks, *draft.red_picks)) >= 3
 
 
 def fill_draft_portraits(
@@ -1235,7 +1299,7 @@ def fill_draft_portraits(
             )
             if white_frac < 0.30:
                 m_hero, m_conf = matcher.match_splash(portrait, scales=(20, 28, 38, 48, 58))
-                if m_hero is not None:
+                if m_hero is not None and m_conf >= (profile.draft_pick_min_score or 0.0):
                     picks_by_side[side][idx] = DraftSlot(
                         side=slot.side,
                         slot=slot.slot,
@@ -1262,6 +1326,8 @@ def fill_draft_portraits(
                 continue
             if hasattr(matcher, "match_ban"):
                 m_hero, m_conf = matcher.match_ban(b_crop)
+                if profile.draft_ban_min_score is not None and m_conf < profile.draft_ban_min_score:
+                    m_hero = None
             else:
                 m_hero, m_conf = matcher.match(b_crop, min_score=ban_min_score, min_margin=ban_min_margin)
             if m_hero is not None:
@@ -1294,6 +1360,32 @@ def fill_draft_portraits(
     )
 
 
+def _names_of_last_card_order(
+    ordered: Sequence[Tuple[float, DraftResult]],
+) -> Dict[Tuple[str, int], List[Tuple[str, float]]]:
+    """Collect name reads per card, only since the names last changed places (T-0342).
+
+    Broadcasts move a player's name to the card of the hero they will play, so a name seen earlier on another card
+    says nothing about who holds that card at the end.
+    """
+    from draftvision.hud_slots import ign_similarity
+
+    reads: Dict[Tuple[str, int], List[Tuple[str, float]]] = {}
+    for side in ("blue", "red"):
+        for _, dr in reversed(ordered):
+            slots = dr.blue_picks if side == "blue" else dr.red_picks
+            frame = [(s.slot, s.ign.strip(), float(s.ign_confidence or 0.0)) for s in slots if s.ign and s.ign.strip()]
+            cards = {
+                name: {c for c in range(5) if any(ign_similarity(name, t) >= 0.85 for t, _ in reads.get((side, c), ()))}
+                for _, name, _ in frame
+            }
+            if any(cards[name] and idx not in cards[name] for idx, name, _ in frame):
+                break
+            for idx, name, conf in frame:
+                reads.setdefault((side, idx), []).insert(0, (name, conf))
+    return reads
+
+
 def aggregate_draft_sequence(
     draft_frames: Sequence[Tuple[float, DraftResult]],
     *,
@@ -1319,7 +1411,7 @@ def aggregate_draft_sequence(
     rt_reads: List[Tuple[str, float]] = []
 
     ign_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float]]] = {}
-    ign_reads: Dict[Tuple[str, int], List[Tuple[str, float]]] = {}
+    ign_reads = _names_of_last_card_order(ordered)
     hero_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float], Optional[str], float]] = {}
     ban_best: Dict[Tuple[str, int], Tuple[Optional[str], Optional[float]]] = {}
 
@@ -1361,10 +1453,6 @@ def aggregate_draft_sequence(
 
         for slot in (*dr.blue_picks, *dr.red_picks):
             key = (slot.side, slot.slot)
-            if slot.ign is not None and slot.ign.strip():
-                ign_reads.setdefault(key, []).append(
-                    (slot.ign.strip(), float(slot.ign_confidence or 0.0))
-                )
             if slot.hero is not None:
                 cur_h, cur_hc, cur_mk, cur_ts = hero_best.get(key, (None, None, None, -1.0))
                 new_hc = slot.hero_confidence or 0.0
@@ -2135,6 +2223,20 @@ def is_concise_team_tag(text: Optional[str]) -> bool:
         return False
     s = text.strip()
     return " " not in s and 2 <= len(s) <= 6 and s.isalnum()
+
+
+def team_from_top_bar_alone(
+    reads: Sequence[Tuple[str, float]],
+) -> Tuple[Optional[str], Optional[str], Optional[float]]:
+    """Return `(tag, printed name, confidence)` when at least 3 frames, and most of them, print the same team (T-0331)."""
+    groups: Dict[str, List[Tuple[str, float]]] = {}
+    for text, conf in reads:
+        groups.setdefault(text.strip().upper(), []).append((text.strip(), conf))
+    best = max(groups.values(), key=len, default=[])
+    if len(best) < 3 or 2 * len(best) <= len(reads):
+        return (None, None, None)
+    text, conf = best[0][0], round(sum(c for _, c in best) / len(best), 4)
+    return (text, None, conf) if is_concise_team_tag(text) else (None, text, conf)
 
 
 def reconcile_team_identity(

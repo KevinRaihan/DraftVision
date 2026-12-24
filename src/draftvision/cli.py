@@ -20,13 +20,6 @@ from draftvision.batch import (
 from draftvision.bridge import export_to_vod_db
 from draftvision.calibrate import calibrate_vod
 from draftvision.catalog.sync import sync_catalog
-from draftvision.eval import evaluate_match_from_file
-from draftvision.hud_slots import (
-    HudSlotMap,
-    load_draft_players_from_db,
-    merge_hud_slot_mapping,
-)
-from draftvision.qa import render_qa_video
 from draftvision.detectors.items import (
     ItemCatalogIndex,
     ItemTemplateMatcher,
@@ -43,7 +36,13 @@ from draftvision.detectors.spells import (
     SpellTemplateMatcher,
     save_spell_events_to_db,
 )
+from draftvision.eval import evaluate_match_from_file
 from draftvision.events import VodEvent, extract_core_events, rebuild_derived_events, save_events_to_db
+from draftvision.hud_slots import (
+    HudSlotMap,
+    load_draft_players_from_db,
+    merge_hud_slot_mapping,
+)
 from draftvision.ocr.draft import HeroResolver, PortraitTemplateMatcher, parse_draft_frame, save_draft_to_db
 from draftvision.ocr.engines import RapidOCREngine, parse_game_clock
 from draftvision.ocr.hud import HUDReader, ensure_match_row, save_hud_frames_to_db
@@ -56,6 +55,7 @@ from draftvision.profiles import (
     load_profile_registry,
     region_season_undetermined,
 )
+from draftvision.qa import render_qa_video
 from draftvision.scene import SceneStateMachine, observe_frame
 from draftvision.schema import TABLE_NAMES, open_db
 from draftvision.video import stream_frames
@@ -204,6 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_am.add_argument("--draftpicks-db", default=None, help="Optional read-only DraftPicks mlbb.db path for game_key lookup")
     p_am.add_argument("--tournament", default=None, help="Optional tournament hint for DraftPicks bridge lookup")
     p_am.add_argument("--title", default=None, help="Optional VOD title hint for --profile=auto")
+    p_am.add_argument("--played-on", default=None, help="Optional game date (YYYY-MM-DD); rules out heroes released later")
 
     p_qa = sub.add_parser("qa-render", help="Render an annotated QA debug MP4 with live HUD, minimap, and event overlays")
     p_qa.add_argument("--vod", required=True, help="Local MP4 path or YouTube VOD URL")
@@ -241,6 +242,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_acc.add_argument("--tolerance", type=float, default=2.0, help="Play-window boundary tolerance in seconds")
     p_acc.add_argument("--verbose", action="store_true", help="Print per-game mismatch details")
     p_acc.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output instead of table")
+
+    p_gl = sub.add_parser("build-game-list", help="Find each official game's video in the cached wiki pages (offline)")
+    p_gl.add_argument("--official-db", required=True, help="Official game database (opened read-only)")
+    p_gl.add_argument("--pages-dir", required=True, help="Directory of cached wiki pages (one JSON per page)")
+    p_gl.add_argument("--out", required=True, help="Output CSV: every game, linked or not, with its status")
+    p_gl.add_argument("--tiers", default="1,2", help="Comma-separated tournament tiers (default: 1,2)")
+
+    p_sg = sub.add_parser("sample-games", help="Draw a random sample of playable games from every stage of a game list")
+    p_sg.add_argument("--list", required=True, dest="list_file", help="Game list written by build-game-list")
+    p_sg.add_argument("--out", required=True, help="Output CSV, usable as a batch list")
+    p_sg.add_argument("--share", type=float, default=0.05, help="Share of each stage to draw (default: 0.05)")
+    p_sg.add_argument("--at-least", type=int, default=3, help="Fewest games per stage, if it has them (default: 3)")
+    p_sg.add_argument("--seed", required=True, help="Any text; the same seed draws the same sample")
+    p_sg.add_argument("--exclude", action="append", default=[], help="List whose games must not be drawn (repeatable)")
+
+    p_fl = sub.add_parser("find-layout", help="Find a broadcast's top bar on frames of live play and write a profile")
+    p_fl.add_argument("--frames", required=True, action="append", help="Folder of frames of one game, in order (repeatable)")
+    p_fl.add_argument("--name", required=True, help="Profile name")
+    p_fl.add_argument("--stage", required=True, action="append", help="Tournament stage as in the game list (repeatable)")
+    p_fl.add_argument("--order", default="turret,lord,turtle", help="Counters from the gold onwards, as their icons show")
+    p_fl.add_argument("--red-order", default=None, help="The same for the red side, if its icons are not mirrored")
+    p_fl.add_argument("--out", required=True, help="Profile file to write")
+
+    p_ia = sub.add_parser("build-item-refs", help="Cut the end-screen item pictures out of saved scoreboard frames again")
+    p_ia.add_argument("--frames", required=True, help="Folder with one folder of scoreboard frames per video")
+    p_ia.add_argument("--recipe", default="profiles/postgame_item_art.csv", help="Which slot of which frame shows which item")
+    p_ia.add_argument("--profiles-dir", default="profiles")
+    p_ia.add_argument("--out", required=True, help="New folder to write; an existing one is never overwritten")
+
+    p_ha = sub.add_parser("build-hero-faces", help="Cut heroes' player-panel faces out of saved frames again")
+    p_ha.add_argument("--frames", required=True, help="Folder of saved frames the recipe names")
+    p_ha.add_argument("--recipe", default="profiles/panel_hero_art.csv", help="Which panel of which frame shows which hero")
+    p_ha.add_argument("--templates-dir", default="profiles/broadcasts")
+    p_ha.add_argument("--out", required=True, help="New folder, normally data/assets/heroes_panel; never overwritten")
 
     p_batch = sub.add_parser("batch", help="Process a match list into per-game DBs with resume & disk safety")
     p_batch.add_argument("--list", required=True, dest="list_file", help="Match list file (CSV, JSON, or JSONL)")
@@ -822,6 +857,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             draftpicks_db=args.draftpicks_db,
             tournament_hint=args.tournament,
             title=args.title,
+            played_on=args.played_on,
         )
         print(json.dumps(match_summary.as_dict(), indent=2))
         return 0 if match_summary.error is None else 1
@@ -882,6 +918,48 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             print(format_accuracy_table(acc_summary, verbose=args.verbose))
         return 1 if acc_summary.missing_dbs else 0
+
+    if args.command == "build-game-list":
+        from draftvision.game_list import build_game_list, summarize_game_list, write_game_list
+
+        tiers = [int(t) for t in args.tiers.split(",") if t.strip()]
+        games = build_game_list(args.official_db, args.pages_dir, tiers=tiers)
+        write_game_list(games, args.out)
+        print(json.dumps(summarize_game_list(games), indent=2))
+        return 0
+
+    if args.command == "sample-games":
+        from draftvision.game_list import sample_games
+
+        counts = sample_games(
+            args.list_file, args.out, share=args.share, at_least=args.at_least, seed=args.seed, exclude=args.exclude
+        )
+        print(json.dumps({"stages": len(counts), "games": sum(counts.values())}, indent=2))
+        return 0
+
+    if args.command == "build-item-refs":
+        from draftvision.ocr.postgame_items import rebuild_item_refs
+
+        print(f"wrote {rebuild_item_refs(args.recipe, args.frames, args.profiles_dir, args.out)} item pictures to {args.out}")
+        return 0
+
+    if args.command == "build-hero-faces":
+        from draftvision.hud_slots import rebuild_panel_faces
+
+        print(f"wrote {rebuild_panel_faces(args.recipe, args.frames, args.templates_dir, args.out)} faces to {args.out}")
+        return 0
+
+    if args.command == "find-layout":
+        from draftvision.autolayout import find_layout, template_yaml
+
+        proposal = find_layout(args.frames)
+        print(json.dumps({"frames": proposal.frames, "read_rate": proposal.read_rate, "missing": proposal.missing}, indent=2))
+        if proposal.missing:
+            return 1
+        red_order = args.red_order.split(",") if args.red_order else None
+        text = template_yaml(args.name, args.stage, proposal, args.order.split(","), red_order)
+        Path(args.out).write_text(text, encoding="utf-8")
+        return 0
 
     if args.command == "batch":
         batch_summary = run_batch(

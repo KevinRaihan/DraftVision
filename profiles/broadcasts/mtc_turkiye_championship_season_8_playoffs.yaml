@@ -1,0 +1,18 @@
+name: mtc_turkiye_championship_season_8_playoffs
+inherits: _live.yaml
+stages:
+  - "MTC Turkiye Championship/Season 8/Playoffs"
+  - "MTC Turkiye Championship/Season 8/Regular Season"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4766, 0.0926, 0.0516, 0.0324]
+    blue_gold: [0.2448, 0.0685, 0.0547, 0.0333]
+    red_gold: [0.7026, 0.0676, 0.0547, 0.0333]
+    blue_kills: [0.4177, 0.0204, 0.0375, 0.0602]
+    red_kills: [0.5464, 0.0204, 0.0406, 0.0602]
+    blue_turret: [0.3120, 0.0722, 0.0099, 0.0222]
+    blue_lord: [0.3432, 0.0722, 0.0099, 0.0222]
+    blue_turtle: [0.3766, 0.0713, 0.0099, 0.0231]
+    red_turtle: [0.6927, 0.0713, 0.0099, 0.0231]
+    red_lord: [0.6594, 0.0722, 0.0099, 0.0222]
+    red_turret: [0.6281, 0.0713, 0.0099, 0.0231]

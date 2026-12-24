@@ -709,8 +709,8 @@ def test_t0313_hung_worker_times_out_kills_restarts_retries_once_and_returns_emp
         "if len(hdr) == 4:\n"
         "    (n,) = struct.unpack('>I', hdr)\n"
         "    sys.stdin.buffer.read(n)\n"
-        "# Simulate a hung VNRecognizeTextRequest (well past the 0.15s deadline).\n"
-        "time.sleep(2.0)\n"
+        "# Simulate a hung VNRecognizeTextRequest (well past the 2 s deadline).\n"
+        "time.sleep(60.0)\n"
         "resp = pickle.dumps(('ok', [('STALE_LATE', 0.99, (0.0, 0.0, 20.0, 10.0))]), protocol=pickle.HIGHEST_PROTOCOL)\n"
         "sys.stdout.buffer.write(struct.pack('>I', len(resp)) + resp)\n"
         "sys.stdout.buffer.flush()\n",
@@ -719,7 +719,7 @@ def test_t0313_hung_worker_times_out_kills_restarts_retries_once_and_returns_emp
 
     eng = AppleVisionEngine(
         use_worker=True,
-        request_timeout_s=0.15,
+        request_timeout_s=2.0,
         worker_cmd=[sys.executable, str(fake_worker)],
     )
     img = np.full((24, 60, 3), 120, dtype=np.uint8)
@@ -731,7 +731,7 @@ def test_t0313_hung_worker_times_out_kills_restarts_retries_once_and_returns_emp
     elapsed = time.monotonic() - t0
 
     assert boxes == []
-    assert elapsed < 1.5, f"Expected timeout well under 1.5s, took {elapsed:.2f}s"
+    assert elapsed < 30.0, f"Expected two 2 s deadlines, not the 60 s hang; took {elapsed:.2f}s"
     assert eng.timeouts == 2
     assert eng.restarts == 2
 
@@ -760,7 +760,7 @@ def test_t0313_hung_worker_recovers_on_single_retry_after_restart(tmp_path: Path
         "    sys.stdin.buffer.read(n)\n"
         "if not marker.exists():\n"
         "    marker.write_text('hung', encoding='utf-8')\n"
-        "    time.sleep(2.0)\n"
+        "    time.sleep(60.0)\n"
         "resp = pickle.dumps(('ok', [('Zelmar', 0.96, (2.0, 3.0, 44.0, 14.0))]), protocol=pickle.HIGHEST_PROTOCOL)\n"
         "sys.stdout.buffer.write(struct.pack('>I', len(resp)) + resp)\n"
         "sys.stdout.buffer.flush()\n",
@@ -769,7 +769,7 @@ def test_t0313_hung_worker_recovers_on_single_retry_after_restart(tmp_path: Path
 
     eng = AppleVisionEngine(
         use_worker=True,
-        request_timeout_s=0.15,
+        request_timeout_s=2.0,
         worker_cmd=[sys.executable, str(fake_worker)],
     )
     img = np.full((24, 60, 3), 120, dtype=np.uint8)
@@ -868,3 +868,54 @@ def test_t0313_run_summary_and_batch_summary_count_vision_timeouts(tmp_path: Pat
     assert summary_data["vision_timeouts"] == 3
 
 
+
+
+def test_t0330_worker_hung_before_reading_input_hits_deadline(tmp_path: Path) -> None:
+    """T-0330: a worker that never reads its input fills the pipe; sending the request must time out too."""
+    import sys
+    import threading
+
+    from draftvision.ocr.engines import AppleVisionEngine
+
+    fake_worker = tmp_path / "deaf_worker.py"
+    fake_worker.write_text("import time\ntime.sleep(60.0)\n", encoding="utf-8")
+    eng = AppleVisionEngine(use_worker=True, request_timeout_s=0.5, worker_cmd=[sys.executable, str(fake_worker)])
+    img = np.full((400, 600, 3), 120, dtype=np.uint8)  # far larger than any OS pipe buffer
+    out: list = []
+    reader = threading.Thread(target=lambda: out.append(eng.read_boxes(img)), daemon=True)
+    reader.start()
+    reader.join(30.0)
+    hung = reader.is_alive()
+    proc = eng._proc
+    if proc is not None:
+        proc.kill()
+    assert not hung, "sending the request blocked past the deadline"
+    assert out == [[]]
+    assert eng.timeouts == 2
+
+
+def test_t0330_large_request_reaches_a_slow_worker_whole(tmp_path: Path) -> None:
+    """T-0330: a request larger than the pipe buffer is sent in pieces and arrives intact."""
+    import sys
+
+    from draftvision.ocr.engines import AppleVisionEngine
+
+    fake_worker = tmp_path / "slow_worker.py"
+    fake_worker.write_text(
+        "import pickle, struct, sys, time\n"
+        "time.sleep(0.2)\n"
+        "(n,) = struct.unpack('>I', sys.stdin.buffer.read(4))\n"
+        "req = pickle.loads(sys.stdin.buffer.read(n))\n"
+        "resp = pickle.dumps(('ok', [(str(sum(req['bytes'])), 0.9, (0.0, 0.0, 9.0, 9.0))]))\n"
+        "sys.stdout.buffer.write(struct.pack('>I', len(resp)) + resp)\n"
+        "sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    eng = AppleVisionEngine(use_worker=True, request_timeout_s=20.0, worker_cmd=[sys.executable, str(fake_worker)])
+    img = np.random.default_rng(7).integers(0, 255, (400, 600, 3), dtype=np.uint8)
+    try:
+        boxes = eng.read_boxes(img)
+    finally:
+        eng.close(force_kill=True)
+    assert [b.text for b in boxes] == [str(int(img.sum()))]
+    assert eng.timeouts == 0

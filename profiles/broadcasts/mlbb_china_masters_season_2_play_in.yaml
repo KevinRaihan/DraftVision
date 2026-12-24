@@ -1,0 +1,40 @@
+name: mlbb_china_masters_season_2_play_in
+inherits: _live.yaml
+stages:
+  - "MLBB China Masters/Season 2/Play-in"
+  - "MLBB China Masters/Season 2/Playoffs"
+  - "MLBB China Masters/Season 2/Regular Season"
+  - "MLBB China Masters/Season 3/Playoffs"
+  - "MLBB China Masters/Season 3/Regular Season"
+  - "MLBB Women's International/2026/China"
+rois:
+  top_bar:
+    game_clock: [0.4714, 0.0769, 0.0609, 0.0380]
+    blue_gold: [0.3734, 0.0259, 0.0500, 0.0370]
+    red_gold: [0.5896, 0.0269, 0.0500, 0.0370]
+    blue_kills: [0.4281, 0.0269, 0.0245, 0.0361]
+    red_kills: [0.5490, 0.0269, 0.0240, 0.0361]
+    blue_turret: [0.3458, 0.0287, 0.0115, 0.0269]
+    blue_lord: [0.2979, 0.0287, 0.0115, 0.0269]
+    blue_turtle: [0.2536, 0.0287, 0.0135, 0.0269]
+    red_turret: [0.6693, 0.0287, 0.0115, 0.0269]
+    red_lord: [0.7109, 0.0287, 0.0115, 0.0269]
+    red_turtle: [0.7568, 0.0287, 0.0115, 0.0269]
+  draft:
+    blue_team_name: [0.3500, 0.7213, 0.0344, 0.0324]
+    red_team_name: [0.6198, 0.7213, 0.0286, 0.0324]
+    blue_bans: [0.0021, 0.7185, 0.3016, 0.0352]
+    red_bans: [0.6964, 0.7185, 0.3026, 0.0352]
+    blue_picks: [0.0016, 0.7657, 0.4016, 0.2306]
+    red_picks: [0.5969, 0.7657, 0.4016, 0.2306]
+# draft screen (T-0342)
+draft_layout: bottom_dock
+draft_card_style: horizontal_footer
+draft_ign_band: [0.87, 1.00]
+draft_pick_min_score: 0.88
+draft_ban_min_score: 0.62
+draft_marks:
+  - [0.4375, 0.7222, 1, 0, 0]
+  - [0.5208, 0.9815, 18, 36, 36]
+  - [0.1771, 0.9815, 13, 13, 15]
+  - [0.5521, 0.7222, 12, 16, 16]

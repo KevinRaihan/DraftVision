@@ -1,0 +1,17 @@
+name: mpl_philippines_season_13_regular_season
+inherits: _live.yaml
+stages:
+  - "MPL/Philippines/Season 13/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4792, 0.0083, 0.0677, 0.0463]
+    blue_gold: [0.3672, 0.0093, 0.0417, 0.0352]
+    red_gold: [0.6193, 0.0093, 0.0432, 0.0352]
+    blue_kills: [0.4115, 0.0037, 0.0240, 0.0463]
+    red_kills: [0.5880, 0.0037, 0.0266, 0.0463]
+    blue_turtle: [0.3339, 0.0111, 0.0141, 0.0306]
+    blue_lord: [0.2995, 0.0111, 0.0141, 0.0306]
+    blue_turret: [0.2641, 0.0111, 0.0120, 0.0287]
+    red_turtle: [0.6802, 0.0093, 0.0141, 0.0324]
+    red_lord: [0.7151, 0.0093, 0.0141, 0.0324]
+    red_turret: [0.7505, 0.0093, 0.0141, 0.0324]

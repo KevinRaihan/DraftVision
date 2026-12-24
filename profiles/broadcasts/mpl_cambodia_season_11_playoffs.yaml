@@ -1,0 +1,44 @@
+name: mpl_cambodia_season_11_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Cambodia/Season 11/Playoffs"
+  - "MPL/Cambodia/Season 11/Regular Season"
+rois:
+  hud_cards:  # the faces are 91 px apart here, not 89.5; the names fit as they are
+    blue_portraits: [0.0068, 0.3352, 0.0271, 0.3852]
+    red_portraits: [0.9651, 0.3352, 0.0271, 0.3852]
+    blue_ult_pips: [0.0039, 0.3454, 0.0063, 0.3481]
+    red_ult_pips: [0.9891, 0.3454, 0.0063, 0.3481]
+    blue_spell_icons: [0.0417, 0.3685, 0.0198, 0.3722]
+    red_spell_icons: [0.9385, 0.3685, 0.0198, 0.3722]
+  top_bar:
+    game_clock: [0.4797, 0.0722, 0.0411, 0.0352]
+    blue_gold: [0.3891, 0.0352, 0.0370, 0.0352]
+    red_gold: [0.5734, 0.0352, 0.0370, 0.0352]
+    blue_kills: [0.4422, 0.0102, 0.0359, 0.0574]
+    red_kills: [0.5135, 0.0102, 0.0365, 0.0574]
+    blue_turret: [0.3688, 0.0398, 0.0104, 0.0259]
+    blue_lord: [0.3458, 0.0398, 0.0104, 0.0259]
+    blue_turtle: [0.3208, 0.0398, 0.0104, 0.0259]
+    red_turret: [0.6203, 0.0407, 0.0104, 0.0250]
+    red_lord: [0.6432, 0.0407, 0.0104, 0.0250]
+    red_turtle: [0.6682, 0.0407, 0.0104, 0.0250]
+  draft:
+    blue_team_name: [0.4323, 0.8907, 0.0312, 0.0296]
+    red_team_name: [0.5365, 0.8907, 0.0312, 0.0296]
+    blue_bans: [0.1667, 0.7046, 0.2500, 0.0620]
+    red_bans: [0.5833, 0.7046, 0.2500, 0.0620]
+    blue_picks: [0.0000, 0.7685, 0.4167, 0.2296]
+    red_picks: [0.5833, 0.7685, 0.4167, 0.2296]
+# draft screen (T-0342)
+draft_layout: bottom_dock
+draft_card_style: horizontal_footer
+draft_ign_band: [0.89, 1.00]
+draft_hero_band: [0.76, 0.88]
+draft_pick_min_score: 0.88
+draft_ban_min_score: 0.62
+draft_marks:
+  - [0.0000, 0.7222, 235, 236, 252]
+  - [0.8333, 0.7222, 235, 236, 250]
+  - [0.0729, 0.7222, 235, 237, 252]
+  - [0.1562, 0.7222, 235, 236, 252]

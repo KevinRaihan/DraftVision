@@ -1,0 +1,18 @@
+name: mlbb_super_league_myanmar_season_1_orange_bar
+inherits: _live.yaml
+stages:
+  - "MLBB Super League/Myanmar/Season 1/Playoffs"
+  - "MLBB Super League/Myanmar/Season 1/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4490, 0.0037, 0.0427, 0.0463]
+    blue_gold: [0.3406, 0.0167, 0.0281, 0.0315]
+    red_gold: [0.5594, 0.0167, 0.0292, 0.0315]
+    blue_kills: [0.4052, 0.0093, 0.0266, 0.0407]
+    red_kills: [0.5130, 0.0093, 0.0240, 0.0352]
+    blue_turret: [0.3083, 0.0185, 0.0104, 0.0296]
+    blue_lord: [0.2771, 0.0185, 0.0104, 0.0296]
+    blue_turtle: [0.2448, 0.0185, 0.0104, 0.0296]
+    red_turret: [0.6146, 0.0185, 0.0135, 0.0296]
+    red_lord: [0.6469, 0.0185, 0.0115, 0.0296]
+    red_turtle: [0.6771, 0.0185, 0.0115, 0.0296]

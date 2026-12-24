@@ -1,0 +1,36 @@
+name: mpl_malaysia_season_11_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Malaysia/Season 11/Playoffs"
+  - "MPL/Malaysia/Season 11/Regular Season"
+rois:
+  top_bar:
+    game_clock: [0.4641, 0.0000, 0.0708, 0.0407]
+    blue_gold: [0.2281, 0.0065, 0.0406, 0.0380]
+    red_gold: [0.7229, 0.0065, 0.0406, 0.0380]
+    blue_kills: [0.4448, 0.0019, 0.0229, 0.0352]
+    red_kills: [0.5292, 0.0019, 0.0229, 0.0352]
+    blue_turret: [0.2885, 0.0139, 0.0115, 0.0222]
+    blue_lord: [0.3224, 0.0139, 0.0115, 0.0222]
+    blue_turtle: [0.3552, 0.0139, 0.0115, 0.0222]
+    red_turret: [0.6958, 0.0139, 0.0115, 0.0222]
+    red_lord: [0.6620, 0.0139, 0.0115, 0.0222]
+    red_turtle: [0.6297, 0.0139, 0.0115, 0.0222]
+  draft:
+    blue_team_name: [0.2865, 0.8843, 0.0677, 0.0491]
+    red_team_name: [0.6432, 0.8843, 0.0651, 0.0491]
+    blue_bans: [0.0500, 0.8833, 0.1885, 0.0657]
+    red_bans: [0.7620, 0.8833, 0.1891, 0.0657]
+    blue_picks: [0.0500, 0.6593, 0.3776, 0.2093]
+    red_picks: [0.5734, 0.6593, 0.3781, 0.2093]
+# draft screen (T-0342)
+draft_layout: bottom_dock
+draft_card_style: horizontal_footer
+draft_ign_band: [0.86, 1.00]
+draft_pick_min_score: 0.88
+draft_ban_min_score: 0.62
+draft_marks:
+  - [0.4479, 0.6852, 220, 220, 220]
+  - [0.5729, 0.7037, 226, 226, 226]
+  - [0.5312, 0.7407, 208, 208, 208]
+  - [0.5625, 0.7963, 219, 219, 219]

@@ -1,0 +1,15 @@
+# The game client from 2020 to May 2022: the red player panel is drawn 7% smaller than the blue one (T-0331).
+# Measured from the ult pips of 58 games, February 2020 to April 2022. From June 2022 both panels are the same size.
+name: broadcast_live_2020_2022
+inherits: _live.yaml
+description: "Shared in-game geometry of the 2020-2022 client; not usable without a top bar"
+
+# This client's portraits differ from the reference art, so a wrong hero can score as high as 0.83 (T-0338).
+panel_hero_min_score: 0.84
+
+rois:
+  hud_cards:
+    red_strip: [0.8986, 0.2981, 0.0985, 0.4120]
+    red_portraits: [0.9681, 0.3380, 0.0251, 0.3537]  # 5x 48x48, rows 82 px apart
+    red_ult_pips: [0.9904, 0.3416, 0.0058, 0.3172]
+    red_spell_icons: [0.9430, 0.3650, 0.0184, 0.3396]

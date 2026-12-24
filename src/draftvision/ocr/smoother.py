@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import accumulate
 from statistics import median
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -110,6 +111,84 @@ def _split_game_segments(
                     prev_max = max_counters_in_seg.get(col)
                     max_counters_in_seg[col] = val if prev_max is None else max(prev_max, val)
     return [seg for seg in segments if seg]
+
+
+def footage_after_game_s(
+    frames: Sequence[HUDFrameReading],
+    *,
+    published_length_s: Optional[float] = None,
+) -> Optional[float]:
+    """Return the video second from which the clocks shown are not this game's any more, or None (T-0335).
+
+    Broadcasts fill the time after a game with cut footage of this and other games, top bar included. Play that is
+    really this game never shows more clock than video, so a stretch that mostly skips its clock was cut together.
+    With the game's published length known, a stretch after a break is also foreign when none of its frames can be
+    the rest of the game: each is earlier than where play stopped, or past the published end.
+    """
+    live: List[Tuple[float, float]] = []
+    after_break: List[bool] = []
+    off_air = False
+    for f in frames:
+        if not f.is_valid:
+            off_air = True
+        elif f.game_clock_s is not None:
+            live.append((f.vod_time_s, f.game_clock_s))
+            after_break.append(off_air)
+            off_air = False
+    n = len(live)
+    # Video seconds minus clock. It grows while a game is paused or its picture stalls, and never falls below where
+    # it started, because play never shows more clock than video. Reads are whole seconds, so both can be off by one.
+    offsets = [v - c for v, c in live]
+    offsets = [median(offsets[max(0, i - 1) : i + 2]) for i in range(n)]
+    lowest = list(accumulate(offsets, min))
+
+    def may_go_on(k: int, i: int) -> bool:
+        """Whether frame k can be the rest of the game that was last seen in frame i - 1."""
+        (v, c), (v_stop, c_stop) = live[k], live[i - 1]
+        return c >= c_stop and v - c >= lowest[i - 1] - 1.0 and (
+            published_length_s is None or c <= published_length_s or c - c_stop >= v - v_stop - 1.0
+        )
+
+    def plays_to_the_end(i: int) -> bool:
+        """Whether play from frame i on is later than what came before and runs on, uncut, to the published end."""
+        if published_length_s is None or live[i][1] < live[i - 1][1]:
+            return False
+        last = i
+        while last + 1 < n and live[last + 1][1] <= live[i][1] + live[last + 1][0] - live[i][0] + 1.0:
+            last += 1
+        return abs(live[last][1] - published_length_s) <= 10.0
+
+    def shown_and_skipped(first: int, end: int) -> Tuple[float, float]:
+        """Clock seconds that the frames from `first` up to `end` show, and those cut out between them."""
+        shown = skipped = 0.0
+        low = offsets[first]
+        for k in range(first + 1, end):
+            (v0, c0), (v1, c1) = live[k - 1], live[k]
+            shown += min(max(0.0, c1 - c0), v1 - v0)
+            if offsets[k] < low - 1.0:
+                skipped += low - offsets[k]
+                low = offsets[k]
+            elif offsets[k] > offsets[k - 1]:
+                low = offsets[k]  # the clock stood still or went back
+        return shown, skipped
+
+    breaks = [i for i in range(1, n) if after_break[i]] + [n]
+    for i, end in zip(breaks, breaks[1:], strict=False):
+        shown, skipped = shown_and_skipped(i, n)
+        if shown_and_skipped(0, i)[0] < shown or plays_to_the_end(i):
+            continue  # the stream can lose a minute of a game
+        if published_length_s is not None and not any(may_go_on(k, i) for k in range(i, n)):
+            return live[i][0]
+        if skipped <= shown:
+            continue
+        # The last play of the game can lie between two breaks, with the cut footage only after the second. Without
+        # the published length, that takes a stretch showing more clock than went by unseen before it.
+        unseen = live[i][1] - live[i - 1][1]
+        if not all(may_go_on(k, i) for k in range(i, end)) or (
+            published_length_s is None and unseen > shown_and_skipped(i, end)[0]
+        ):
+            return live[i][0]
+    return None
 
 
 def _median_with_conf(
@@ -281,16 +360,37 @@ def _confirm_monotonic_column(
                 lower_run = 0
                 remaining_ge = 0
                 seen_lower_break = False
+                lower_first_clk: Optional[float] = None
+                lower_last_clk: Optional[float] = None
                 for k in range(plateau_end + 1, n):
                     vk = values[k]
                     if vk is None:
                         continue
                     if vk < v and not seen_lower_break:
                         lower_run += 1
+                        if clocks is not None and clocks[k] is not None:
+                            lower_first_clk = clocks[k] if lower_first_clk is None else lower_first_clk
+                            lower_last_clk = clocks[k]
                     elif vk >= v:
                         seen_lower_break = True
                         remaining_ge += 1
-                if lower_run >= min_agree and (
+                stood_long = (
+                    plateau_first_clk is not None
+                    and plateau_last_clk is not None
+                    and plateau_last_clk - plateau_first_clk > 60.0
+                    and lower_run < plateau_non_null
+                )
+                # The end of a game is sampled densely, so there many reads can be a few seconds: those don't undo
+                # a count that stood for over a minute (T-0322).
+                brief = (
+                    lower_first_clk is not None
+                    and lower_last_clk is not None
+                    and lower_last_clk - lower_first_clk < low_conf_min_span_s
+                )
+                # Some broadcasts drop a digit now and then (11 shows as 1), and the count comes back for longer.
+                came_back = remaining_ge > lower_run
+                excused = stood_long and (brief or came_back)
+                if lower_run >= min_agree and not excused and (
                     remaining_ge == 0 or lower_run >= plateau_non_null or lower_run >= 5
                 ):
                     out[i] = None

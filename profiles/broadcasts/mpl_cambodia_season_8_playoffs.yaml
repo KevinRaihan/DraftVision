@@ -1,0 +1,35 @@
+name: mpl_cambodia_season_8_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Cambodia/Season 8/Playoffs"
+rois:
+  top_bar:
+    game_clock: [0.4693, 0.0000, 0.0630, 0.0343]
+    blue_gold: [0.3828, 0.0417, 0.0375, 0.0250]
+    red_gold: [0.5854, 0.0417, 0.0375, 0.0250]
+    blue_kills: [0.4365, 0.0213, 0.0240, 0.0389]
+    red_kills: [0.5391, 0.0213, 0.0250, 0.0389]
+    blue_turret: [0.3536, 0.0444, 0.0073, 0.0167]
+    blue_lord: [0.3286, 0.0444, 0.0073, 0.0167]
+    blue_turtle: [0.3016, 0.0444, 0.0073, 0.0167]
+    red_turret: [0.6365, 0.0463, 0.0073, 0.0148]
+    red_lord: [0.6635, 0.0444, 0.0073, 0.0167]
+    red_turtle: [0.6885, 0.0444, 0.0073, 0.0167]
+  draft:
+    blue_team_name: [0.4453, 0.8500, 0.0349, 0.0352]
+    red_team_name: [0.5156, 0.8500, 0.0375, 0.0352]
+    blue_bans: [0.1677, 0.6380, 0.2708, 0.0602]
+    red_bans: [0.5615, 0.6380, 0.2708, 0.0602]
+    blue_picks: [0.0172, 0.7083, 0.4214, 0.2676]
+    red_picks: [0.5615, 0.7083, 0.4208, 0.2676]
+# draft screen (T-0342)
+draft_layout: bottom_dock
+draft_card_style: horizontal_footer
+draft_ign_band: [0.89, 1.00]
+draft_pick_min_score: 0.88
+draft_ban_min_score: 0.62
+draft_marks:
+  - [0.3750, 0.7222, 1, 7, 20]
+  - [0.8854, 0.9259, 28, 26, 37]
+  - [0.3646, 0.8333, 1, 7, 19]
+  - [0.2396, 0.9444, 22, 24, 42]

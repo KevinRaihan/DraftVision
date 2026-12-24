@@ -1,0 +1,18 @@
+name: msc_2023_knockout_stage
+inherits: _live.yaml
+stages:
+  - "MSC/2023/Knockout Stage"
+  - "MSC/2023/Group Stage"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4698, 0.0000, 0.0609, 0.0528]
+    blue_gold: [0.3979, 0.0102, 0.0365, 0.0417]
+    red_gold: [0.5906, 0.0111, 0.0375, 0.0417]
+    blue_kills: [0.4333, 0.0019, 0.0286, 0.0454]
+    red_kills: [0.5323, 0.0019, 0.0286, 0.0454]
+    blue_turret: [0.3578, 0.0148, 0.0156, 0.0306]
+    blue_lord: [0.3245, 0.0148, 0.0156, 0.0306]
+    blue_turtle: [0.2828, 0.0148, 0.0156, 0.0306]
+    red_turret: [0.6516, 0.0148, 0.0156, 0.0306]
+    red_lord: [0.6932, 0.0148, 0.0156, 0.0306]
+    red_turtle: [0.7349, 0.0148, 0.0156, 0.0306]

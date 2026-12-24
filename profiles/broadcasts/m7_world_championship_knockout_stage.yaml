@@ -1,0 +1,37 @@
+name: m7_world_championship_knockout_stage
+inherits: _live.yaml
+stages:
+  - "M7 World Championship/Knockout Stage"
+  - "M7 World Championship/Swiss Stage"
+  - "M7 World Championship/Wildcard"
+rois:
+  top_bar:
+    game_clock: [0.4839, 0.0000, 0.0365, 0.0241]
+    blue_gold: [0.3479, 0.0296, 0.0406, 0.0269]
+    red_gold: [0.6177, 0.0296, 0.0406, 0.0269]
+    blue_kills: [0.4094, 0.0083, 0.0250, 0.0333]
+    red_kills: [0.5703, 0.0046, 0.0198, 0.0407]
+    blue_turret: [0.3224, 0.0324, 0.0104, 0.0185]
+    blue_lord: [0.2969, 0.0352, 0.0083, 0.0157]
+    blue_turtle: [0.2693, 0.0324, 0.0083, 0.0185]
+    red_turret: [0.6672, 0.0352, 0.0083, 0.0157]
+    red_lord: [0.6948, 0.0352, 0.0083, 0.0157]
+    red_turtle: [0.7219, 0.0324, 0.0104, 0.0185]
+  draft:
+    blue_team_name: [0.4229, 0.8333, 0.0281, 0.0296]
+    red_team_name: [0.5495, 0.8333, 0.0286, 0.0296]
+    blue_bans: [0.0245, 0.6389, 0.2047, 0.0519]
+    red_bans: [0.7714, 0.6389, 0.2047, 0.0519]
+    blue_picks: [0.0208, 0.6963, 0.3828, 0.2389]
+    red_picks: [0.5964, 0.6963, 0.3828, 0.2389]
+# draft screen (T-0342)
+draft_layout: bottom_dock
+draft_card_style: horizontal_footer
+draft_ign_band: [0.82, 1.00]
+draft_pick_min_score: 0.88
+draft_ban_min_score: 0.62
+draft_marks:
+  - [0.4167, 0.6667, 67, 57, 104]
+  - [0.5833, 0.8333, 46, 73, 56]
+  - [0.4271, 0.9074, 41, 46, 44]
+  - [0.2604, 0.9444, 37, 42, 53]

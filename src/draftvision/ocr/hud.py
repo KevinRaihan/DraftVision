@@ -18,10 +18,26 @@ from draftvision.ocr.engines import (
     is_ascii_digits,
     parse_game_clock,
     parse_gold_value,
+    read_double_one,
+    read_lone_bar,
+    read_lone_digit,
+    digits_before_colon,
+    lone_ink,
+    read_lone_seven,
+    read_lone_zero,
 )
 from draftvision.profiles import LayoutProfile
 from draftvision.scene import SceneDecision
 
+
+_KILL_KEYS = ("blue_kills", "red_kills")
+_OBJECTIVE_KEYS = ("blue_turret", "red_turret", "blue_turtle", "red_turtle", "blue_lord", "red_lord")
+
+# A blue value, a red value and the confidence of the pair.
+_Pair = Tuple[Optional[int], Optional[int], Optional[float]]
+_CLIENT_BARS = ("client_bar", "client_bar_2026")
+# A clock with one digit left of the colon. Some broadcasts print 1:25, so it can be right.
+_ONE_MINUTE_RE = re.compile(r"^\s*[1Il]\s*:")
 
 @dataclass(frozen=True)
 class HUDFrameReading:
@@ -105,6 +121,15 @@ def ensure_match_row(
     )
 
 
+def _plain_bar_is_on_screen(own: Sequence[Optional[int]], plain: Sequence[Optional[int]]) -> bool:
+    """Whether the numbers read in the plain bar's boxes can be trusted over the ones in the broadcast's own (T-0344).
+
+    One bar's boxes can cut a digit off the other's numbers, so a number may only be missing from the broadcast's own
+    boxes or be cut short there, never the other way round.
+    """
+    return None not in plain and all(a is None or str(a) in str(b) for a, b in zip(own, plain, strict=True))
+
+
 class HUDReader:
     """
     Profile-driven top-bar HUD OCR using Tier 1 consensus fixed-font NCC with Tier 2 RapidOCR fallback.
@@ -131,9 +156,10 @@ class HUDReader:
         self.tier1_hits = 0
         self.tier2_hits = 0
         self._tier1_since_verify: Dict[str, int] = {}
+        self._bar = "top_bar"
 
     def _crop(self, frame_bgr: np.ndarray, key: str) -> Optional[np.ndarray]:
-        top_bar = self.profile.groups.get("top_bar") or {}
+        top_bar = self.profile.groups.get(self._bar) or {}
         if key not in top_bar:
             return None
         h, w = frame_bgr.shape[:2]
@@ -142,11 +168,14 @@ class HUDReader:
         return crop if crop.size > 0 else None
 
     def _font_bank_key(self, key: str) -> Optional[str]:
-        if key in ("blue_kills", "red_kills"):
-            return f"{self.profile.name}:kills"
-        if key in ("blue_turret", "red_turret", "blue_turtle", "red_turtle", "blue_lord", "red_lord"):
-            return f"{self.profile.name}:counters"
-        return None
+        """Name the digit memory of a counter. Each has its own (T-0322).
+
+        The same digit looks different in the next counter when that one has another color or stands elsewhere in its
+        box, so one memory for all of them turned right reads down.
+        """
+        if key not in _KILL_KEYS + _OBJECTIVE_KEYS:
+            return None
+        return f"{self.profile.name}:{key}" if self._bar == "top_bar" else f"{self.profile.name}:{self._bar}:{key}"
 
     @staticmethod
     def _is_light_bg(crop: np.ndarray) -> bool:
@@ -155,11 +184,16 @@ class HUDReader:
 
     @staticmethod
     def _clean_light_counter_crop(crop: np.ndarray) -> np.ndarray:
-        """Isolate dark neutral digit ink on bright light-background HUD bars (removes adjacent colored icons)."""
-        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-        # Colored broadcast icons (teal turtle/lord/turret) have high saturation; black digits have low S and low V.
-        ink_mask = (hsv[:, :, 2] < 135) & (hsv[:, :, 1] < 95)
+        """Isolate the digit on bright light-background HUD bars (removes adjacent colored icons)."""
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        digit = lone_ink(crop)
+        if digit is not None:
+            # Digits printed in dark blue or teal would lose most of their ink to the color rule below (T-0322).
+            ink_mask = cv2.dilate(digit.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        else:
+            # Colored broadcast icons (teal turtle/lord/turret) have high saturation; black digits have low S and low V.
+            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+            ink_mask = (hsv[:, :, 2] < 135) & (hsv[:, :, 1] < 95)
         cleaned = np.full_like(gray, 245, dtype=np.uint8)
         cleaned[ink_mask] = gray[ink_mask]
         return cv2.cvtColor(cleaned, cv2.COLOR_GRAY2BGR)
@@ -181,9 +215,12 @@ class HUDReader:
         if crop is None:
             return (None, 0.0)
         roi_tag = self._font_bank_key(key)
+        if roi_tag is not None:
+            zero, likeness = read_lone_zero(crop)
+            if zero is not None:
+                return (zero, likeness)
         is_light_counter = (
-            roi_tag is not None
-            and roi_tag.endswith(":counters")
+            key in _OBJECTIVE_KEYS
             and crop.shape[0] <= 64
             and crop.shape[1] <= 64
             and self._is_light_bg(crop)
@@ -198,7 +235,8 @@ class HUDReader:
         if roi_tag is not None:
             if not needs_reverify:
                 t1_txt, t1_conf = self.tier1.read(roi_tag, work_crop)
-                if t1_txt is not None and t1_conf >= self.min_confidence:
+                known = t1_txt is not None and t1_conf >= self.min_confidence
+                if known and not (t1_txt == "1" and read_lone_seven(crop)[0] is not None):
                     self.tier1_hits += 1
                     self._tier1_since_verify[key] = self._tier1_since_verify.get(key, 0) + 1
                     return (t1_txt, t1_conf)
@@ -216,6 +254,20 @@ class HUDReader:
                     work_crop = crop
         else:
             t2_txt, t2_conf = self.rapid.read_line(work_crop)
+        if roi_tag is not None and (
+            t2_conf < self.min_confidence or not is_ascii_digits(re.sub(r"\s+", "", t2_txt or ""))
+        ):
+            unsure = t2_txt
+            t2_txt, t2_conf = read_lone_digit(self.rapid.read_line, crop)
+            if t2_txt is None:
+                # Not held against the learned digits: they take two 1s whose feet touch for a single digit.
+                ones, likeness = read_double_one(crop, unsure)
+                if ones is not None:
+                    self.tier2_hits += 1
+                    self._tier1_since_verify[key] = 0
+                    return (ones, likeness)
+            if t2_txt is None:
+                t2_txt, t2_conf = read_lone_bar(crop)
         self.tier2_hits += 1
         self._tier1_since_verify[key] = 0
 
@@ -226,7 +278,11 @@ class HUDReader:
         # Cross-check small single-digit '1' reads against padded 3x upscale to catch clipped '7' -> '1' (T-0124).
         # Light counters already read via padded 3x upscale above; run the cross-check for raw dark-bar reads.
         disagreed = False
-        if (
+        seven, seven_conf = read_lone_seven(crop) if cleaned == "1" else (None, 0.0)
+        if seven is not None:
+            disagreed = True
+            t2_txt, t2_conf, cleaned = seven, seven_conf, seven
+        elif (
             not is_light_counter
             and cleaned == "1"
             and work_crop.shape[0] <= 64
@@ -254,7 +310,12 @@ class HUDReader:
         ):
             self.tier1.evict(roi_tag, set(t1_before_reverify) | set(cleaned))
         elif is_ascii_digits(cleaned) and not self.tier1.verify(roi_tag, work_crop, cleaned):
-            return (None, 0.0)
+            # A thin digit a pixel wider than the learned one no longer looks like it. It is kept when another view of
+            # it reads the same and both reads are sure (T-0322).
+            again, again_conf = self.rapid.read_line(crop) if is_light_counter else self._read_padded_upscale(crop)
+            if min(t2_conf, again_conf) < 0.85 or re.sub(r"\s+", "", again or "") != cleaned:
+                return (None, 0.0)
+            disagreed = True
 
         if is_ascii_digits(cleaned) and t2_conf >= 0.85 and not disagreed:
             self.tier1.learn(
@@ -271,7 +332,17 @@ class HUDReader:
         t2_txt, t2_conf = self.rapid.read_line(clock_crop)
         self.tier2_hits += 1
         parsed = parse_game_clock(t2_txt)
+        if parsed is not None and _ONE_MINUTE_RE.match(t2_txt or "") and self._is_minute_eleven(clock_crop, parsed):
+            parsed += 600.0
         return (parsed, t2_conf if parsed is not None else 0.0)
+
+    def _is_minute_eleven(self, clock_crop: np.ndarray, parsed: float) -> bool:
+        """Whether a clock read as 1:25 is an 11:25 whose two bars were taken for a single 1 (T-0322)."""
+        if digits_before_colon(clock_crop) == 2:
+            return True
+        # Slanted bars can touch. Stretched, they are read apart; a real 1:25 still reads the same.
+        stretched = cv2.resize(clock_crop, None, fx=1.5, fy=1.0, interpolation=cv2.INTER_CUBIC)
+        return parse_game_clock(self.rapid.read_line(stretched)[0]) == parsed + 600.0
 
     def _read_pair_int(
         self,
@@ -308,6 +379,23 @@ class HUDReader:
         pair_conf = round(min(confs), 4) if confs else None
         return (b_val, r_val, pair_conf)
 
+    def _read_objectives(self, frame_bgr: np.ndarray, vod_time_s: float) -> Dict[str, _Pair]:
+        return {
+            name: self._read_pair_int(frame_bgr, f"blue_{name}", f"red_{name}", max_val=most, vod_time_s=vod_time_s)
+            for name, most in (("turret", 9), ("turtle", 10), ("lord", 15))
+        }
+
+    def _all_read(self, objectives: Dict[str, _Pair], bar: str = "top_bar") -> bool:
+        """Whether every tower, turtle and lord count that a bar prints was read."""
+        printed = [name for name in objectives if f"blue_{name}" in (self.profile.groups.get(bar) or {})]
+        return bool(printed) and all(None not in objectives[name][:2] for name in printed)
+
+    def _read_kills_and_gold(self, frame_bgr: np.ndarray, vod_time_s: float) -> Tuple[_Pair, _Pair]:
+        return (
+            self._read_pair_int(frame_bgr, "blue_kills", "red_kills", max_val=99, vod_time_s=vod_time_s),
+            self._read_pair_gold(frame_bgr, vod_time_s=vod_time_s),
+        )
+
     def read_frame(self, frame_bgr: np.ndarray, decision: SceneDecision) -> HUDFrameReading:
         """Read all top-bar metrics for one frame, respecting SceneDecision validity."""
         abs_key = vod_time_to_frame_key(decision.vod_time_s)
@@ -322,11 +410,34 @@ class HUDReader:
             )
 
         vt = decision.vod_time_s
-        b_kills, r_kills, kills_conf = self._read_pair_int(frame_bgr, "blue_kills", "red_kills", max_val=99, vod_time_s=vt)
-        b_gold, r_gold, gold_conf = self._read_pair_gold(frame_bgr, vod_time_s=vt)
-        b_turrets, r_turrets, turrets_conf = self._read_pair_int(frame_bgr, "blue_turret", "red_turret", max_val=9, vod_time_s=vt)
-        b_turtles, r_turtles, turtles_conf = self._read_pair_int(frame_bgr, "blue_turtle", "red_turtle", max_val=10, vod_time_s=vt)
-        b_lords, r_lords, lords_conf = self._read_pair_int(frame_bgr, "blue_lord", "red_lord", max_val=15, vod_time_s=vt)
+        self._bar = "top_bar"
+        kills, gold = self._read_kills_and_gold(frame_bgr, vt)
+        own = (*kills[:2], *gold[:2])
+        if None in own:
+            # T-0344: many broadcasts show the client's plain bar for a part of the game.
+            for bar in _CLIENT_BARS:
+                if bar not in self.profile.groups:
+                    continue
+                self._bar = bar
+                plain_kills, plain_gold = self._read_kills_and_gold(frame_bgr, vt)
+                if _plain_bar_is_on_screen(own, (*plain_kills[:2], *plain_gold[:2])):
+                    kills, gold = plain_kills, plain_gold
+                    break
+                self._bar = "top_bar"
+        b_kills, r_kills, kills_conf = kills
+        b_gold, r_gold, gold_conf = gold
+        objectives = self._read_objectives(frame_bgr, vt)
+        if self._bar != "top_bar":
+            # The plain bar's boxes also fit the kills and gold of a few broadcasts, but not their other counters.
+            plain_bar, self._bar = self._bar, "top_bar"
+            on_own_bar = self._read_objectives(frame_bgr, vt)
+            if self._all_read(on_own_bar):
+                objectives = on_own_bar
+            elif not self._all_read(objectives, plain_bar):
+                objectives = {key: (None, None, None) for key in objectives}
+        b_turrets, r_turrets, turrets_conf = objectives["turret"]
+        b_turtles, r_turtles, turtles_conf = objectives["turtle"]
+        b_lords, r_lords, lords_conf = objectives["lord"]
 
         return HUDFrameReading(
             frame_idx=abs_key,

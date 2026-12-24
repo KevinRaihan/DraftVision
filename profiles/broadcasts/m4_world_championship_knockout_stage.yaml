@@ -1,0 +1,17 @@
+name: m4_world_championship_knockout_stage
+inherits: _live.yaml
+stages:
+  - "M4 World Championship/Knockout Stage"
+rois:
+  top_bar:
+    game_clock: [0.4745, 0.0000, 0.0521, 0.0435]
+    blue_gold: [0.3714, 0.0093, 0.0495, 0.0398]
+    red_gold: [0.6177, 0.0074, 0.0495, 0.0398]
+    blue_kills: [0.4417, 0.0037, 0.0240, 0.0389]
+    red_kills: [0.5354, 0.0037, 0.0240, 0.0389]
+    blue_turret: [0.3328, 0.0157, 0.0120, 0.0231]
+    blue_lord: [0.2958, 0.0157, 0.0120, 0.0231]
+    blue_turtle: [0.2562, 0.0157, 0.0120, 0.0231]
+    red_turret: [0.6849, 0.0157, 0.0120, 0.0231]
+    red_lord: [0.7224, 0.0157, 0.0120, 0.0231]
+    red_turtle: [0.7578, 0.0157, 0.0120, 0.0231]

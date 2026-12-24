@@ -1,0 +1,18 @@
+name: mlbb_continental_championships_season_7_regular_season
+inherits: _live.yaml
+stages:
+  - "MLBB Continental Championships/Season 7/Regular Season"
+  - "MLBB Continental Championships/Season 7/Playoffs"  # no frames seen; same season as the others
+rois:
+  top_bar:
+    game_clock: [0.4630, 0.0889, 0.0734, 0.0491]
+    blue_gold: [0.2474, 0.0657, 0.0620, 0.0324]
+    red_gold: [0.6958, 0.0657, 0.0620, 0.0324]
+    blue_kills: [0.4286, 0.0065, 0.0318, 0.0509]
+    red_kills: [0.5370, 0.0065, 0.0318, 0.0509]
+    blue_turtle: [0.3146, 0.0722, 0.0094, 0.0185]
+    blue_lord: [0.3438, 0.0722, 0.0094, 0.0185]
+    blue_turret: [0.3750, 0.0722, 0.0094, 0.0185]
+    red_turtle: [0.6833, 0.0722, 0.0094, 0.0185]
+    red_lord: [0.6521, 0.0722, 0.0094, 0.0185]
+    red_turret: [0.6208, 0.0722, 0.0094, 0.0185]

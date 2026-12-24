@@ -1,0 +1,17 @@
+name: mpl_philippines_season_16_playoffs
+inherits: _live.yaml
+stages:
+  - "MPL/Philippines/Season 16/Playoffs"
+rois:
+  top_bar:
+    game_clock: [0.4750, 0.0000, 0.0505, 0.0343]
+    blue_gold: [0.3995, 0.0065, 0.0354, 0.0269]
+    red_gold: [0.5734, 0.0065, 0.0354, 0.0269]
+    blue_kills: [0.4010, 0.0398, 0.0302, 0.0481]
+    red_kills: [0.5708, 0.0398, 0.0302, 0.0481]
+    blue_turret: [0.3625, 0.0093, 0.0099, 0.0194]
+    blue_lord: [0.3271, 0.0093, 0.0099, 0.0194]
+    blue_turtle: [0.2911, 0.0093, 0.0099, 0.0194]
+    red_turret: [0.6281, 0.0093, 0.0099, 0.0194]
+    red_lord: [0.6646, 0.0093, 0.0099, 0.0194]
+    red_turtle: [0.7000, 0.0093, 0.0099, 0.0194]

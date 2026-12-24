@@ -421,3 +421,26 @@ def test_t0315_turtle_and_lord_bounds_reject_out_of_range_without_hud() -> None:
     assert res.team_stats["pg_red_lords"] == 5
 
 
+
+
+def test_t0330_zero_needs_agreeing_scales_and_one_centred_hole() -> None:
+    """T-0330: scales that disagree store nothing, and a soft '0' needs the tall centred hole of a printed 0."""
+    from draftvision.ocr.postgame_damage import _ocr_center_stat
+
+    def bar(*holes: Tuple[int, int]) -> np.ndarray:
+        crop = np.full((66, 64, 3), 235, dtype=np.uint8)
+        cv2.rectangle(crop, (24, 9), (42, 57), (45, 45, 45), -1)
+        for top, bottom in holes:
+            cv2.rectangle(crop, (29, top), (37, bottom), (235, 235, 235), -1)
+        return crop
+
+    def soft_zero(_img: np.ndarray) -> Tuple[Optional[str], float]:
+        return ("0", 0.55)
+
+    seq = iter([("3", 0.9), ("8", 0.9), ("3", 0.9)])
+    assert _ocr_center_stat(bar((16, 50)), lambda _: next(seq, (None, 0.0)), condensed=True, bounds=(0, 15)) is None
+
+    assert _ocr_center_stat(bar((16, 50)), soft_zero, condensed=True, bounds=(0, 15)) == 0
+    assert _ocr_center_stat(bar(), soft_zero, condensed=True, bounds=(0, 15)) is None  # solid, like a 1
+    assert _ocr_center_stat(bar((15, 28)), soft_zero, condensed=True, bounds=(0, 15)) is None  # high hole, like a 9
+    assert _ocr_center_stat(bar((38, 51)), soft_zero, condensed=True, bounds=(0, 15)) is None  # low hole, like a 6
