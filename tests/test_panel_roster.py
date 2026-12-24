@@ -182,6 +182,7 @@ OLDEST, RED_SMALLER, TODAY = ((369, 82), (369, 82)), ((377, 89.5), (377, 82)), (
         ("mpl_philippines_season_9_playoffs", RED_SMALLER),
         ("mpl_malaysia_season_9_regular_season", RED_SMALLER),
         ("client_bar_2022_2024", TODAY),
+        ("mpl_cambodia_season_11_playoffs", ((379, 91), (379, 91))),
     ],
 )
 def test_the_panel_rows_follow_the_game_client_of_the_time(name, sides):
