@@ -57,6 +57,7 @@ from draftvision.ocr.draft import (
     HeroResolver,
     PortraitTemplateMatcher,
     aggregate_draft_sequence,
+    drop_unconfirmed_names,
     fill_draft_portraits,
     names_enough_players,
     parse_draft_frame,
@@ -1090,8 +1091,12 @@ def analyze_match(
                     vision_failed_surfaces.append((surface, v_time_s, rapid_hits))
                     vision_dead_surfaces.add(surface)
                     return None
-        if surface == "draft" and profile.draft_marks and not names_enough_players(res):
-            return None
+        if surface == "draft" and profile.draft_marks:
+            if not names_enough_players(res):
+                return None
+            crops = _extract_vision_check_crops(img_bgr, profile, "draft")
+            if len(crops) == 10:
+                return drop_unconfirmed_names(res, crops, rapid.read_line)
         return res
 
     def _process_draft_or_lineup_frame(

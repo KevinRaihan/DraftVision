@@ -9,7 +9,14 @@ import cv2
 import numpy as np
 import pytest
 
-from draftvision.ocr.draft import DraftResult, DraftSlot, aggregate_draft_sequence, names_enough_players, parse_draft_frame
+from draftvision.ocr.draft import (
+    DraftResult,
+    DraftSlot,
+    aggregate_draft_sequence,
+    drop_unconfirmed_names,
+    names_enough_players,
+    parse_draft_frame,
+)
 from draftvision.ocr.engines import OCRBox
 from draftvision.ocr.result_screen import winner_after_play, winner_side_from_boxes
 from draftvision.profiles import LayoutProfile, load_profile
@@ -136,6 +143,16 @@ def test_a_screen_without_player_names_is_no_draft() -> None:
     wipe = replace(draft, blue_picks=[replace(s, ign=None) for s in draft.blue_picks],
                    red_picks=[replace(s, ign=None) for s in draft.red_picks])  # fmt: skip
     assert not names_enough_players(wipe)
+
+
+def test_an_unsure_name_needs_a_second_reader() -> None:
+    draft = _frame_with_names(["WMOIS", "Birch", "Cedar", "Dogwood", "Elmtree"])
+    unsure = [replace(s, ign_confidence=0.5) if s.slot < 2 else s for s in draft.blue_picks]
+    second = iter(["STOWM", "Birch"])
+    crops = [np.zeros((20, 90, 3), np.uint8)] * 10
+    kept = drop_unconfirmed_names(replace(draft, blue_picks=unsure), crops, lambda _crop: (next(second), 0.9))
+    assert [s.ign for s in kept.blue_picks] == [None, "Birch", "Cedar", "Dogwood", "Elmtree"]
+    assert [s.ign for s in kept.red_picks] == [s.ign for s in draft.red_picks]
 
 
 def test_winner_needs_both_words_on_opposite_halves_after_play() -> None:

@@ -7,7 +7,7 @@ import json
 import re
 import sqlite3
 import unicodedata
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Collection, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -1237,6 +1237,27 @@ def parse_draft_frame(
         blue_team_confidence=blue_team_conf,
         red_team_confidence=red_team_conf,
     )
+
+
+def drop_unconfirmed_names(
+    draft: DraftResult,
+    name_crops: Sequence[np.ndarray],
+    read_line: Callable[[np.ndarray], Tuple[Optional[str], float]],
+) -> DraftResult:
+    """Leave out player names Vision isn't sure of, unless a second reader sees about the same (T-0342).
+
+    Vision turns some short names upside down: STOWM comes back as WMOIS. `name_crops` holds the ten name bands,
+    blue first.
+    """
+    from draftvision.hud_slots import ign_similarity
+
+    slots: List[DraftSlot] = []
+    for slot, crop in zip((*draft.blue_picks, *draft.red_picks), name_crops, strict=True):
+        if slot.ign is not None and (slot.ign_confidence or 0.0) < 0.6:
+            if ign_similarity(slot.ign, read_line(crop)[0] or "") < 0.6:
+                slot = replace(slot, ign=None, ign_confidence=None)
+        slots.append(slot)
+    return replace(draft, blue_picks=slots[:5], red_picks=slots[5:])
 
 
 def names_enough_players(draft: DraftResult) -> bool:
