@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import cv2
@@ -40,6 +40,23 @@ class OCRBox:
     text: str
     confidence: float
     bbox: Tuple[float, float, float, float]  # (x, y, w, h) in crop pixels
+
+
+# Cyrillic letters drawn exactly like a Latin one.
+_CYRILLIC_AS_LATIN = str.maketrans("АВЕКМНОРСТУХІЈЅаеорсухіјѕ", "ABEKMHOPCTYXIJSaeopcyxijs")
+_CYRILLIC_RE = re.compile(r"[\u0400-\u052f]")
+
+
+def latin_if_lookalike(text: str) -> str:
+    """Give a Latin name back its Latin letters when the reader answered in Cyrillic ones that look the same (T-0339).
+
+    One letter that only Cyrillic has shows that the text really is Cyrillic, and it stays as read. So does anything
+    with a single letter, such as an amount in thousands.
+    """
+    latin = text.translate(_CYRILLIC_AS_LATIN)
+    if latin == text or _CYRILLIC_RE.search(latin) or sum(ch.isalpha() for ch in text) < 2:
+        return text
+    return latin
 
 
 def parse_game_clock(text: Optional[str]) -> Optional[float]:
@@ -858,6 +875,7 @@ class AppleVisionEngine:
         else:
             boxes = self._read_boxes_in_process(crop_bgr, upscale=upscale)
 
+        boxes = [replace(box, text=latin_if_lookalike(box.text)) for box in boxes]
         if not boxes:
             self.empty_reads += 1
             self.consecutive_empty_reads += 1
