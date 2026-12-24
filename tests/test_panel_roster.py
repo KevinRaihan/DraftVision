@@ -6,10 +6,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 from tests.test_stream_slice import _live, _run
 
 from draftvision import pipeline
 from draftvision.detectors import minimap
+from draftvision.detectors.spells import extract_slot_boxes
 from draftvision.hud_slots import PanelRoster, _filter_ign_candidates
 from draftvision.ocr.draft import team_from_top_bar_alone
 from draftvision.ocr.engines import OCRBox
@@ -153,12 +155,58 @@ def test_a_level_label_is_never_a_name():
 
 @pytest.mark.parametrize("path", sorted((ROOT / "profiles").rglob("[!_]*.yaml")), ids=lambda p: p.stem)
 def test_no_profile_cuts_the_player_names(path):
-    """The client prints names from 6 px off the left edge and up to 6 px off the right edge of the picture."""
+    """The client prints names from 6 px off the left edge and up to 6 px off the right edge of the picture.
+
+    Until 2019 it printed them beside the faces, up to 185 px wide with the tag of the team.
+    """
     profile = load_profile(str(path))
     blue = profile.get("hud_cards", "blue_strip").to_pixels(1920, 1080)
     red = profile.get("hud_cards", "red_strip").to_pixels(1920, 1080)
     border = profile.get("spatial", "minimap").to_pixels(1920, 1080)[0]  # a shrunken picture starts further in
+    if path.stem in ("client_bar_2018_2019", "m1_world_championship_playoffs"):
+        assert blue[0] <= 72 and blue[2] >= 255 and red[0] <= 1662 and red[2] >= 1848
+        return
     assert blue[0] - border <= 6 and red[2] + border >= 1914
+
+
+OLDEST, RED_SMALLER, TODAY = ((369, 82), (369, 82)), ((377, 89.5), (377, 82)), ((377, 89.5), (377, 89.5))
+
+
+@pytest.mark.parametrize(
+    ("name", "sides"),
+    [
+        ("client_bar_2018_2019", OLDEST),
+        ("m1_world_championship_playoffs", OLDEST),
+        ("client_bar_2020_2022", RED_SMALLER),
+        ("m2_world_championship_group_stage", RED_SMALLER),
+        ("mpl_philippines_season_9_playoffs", RED_SMALLER),
+        ("mpl_malaysia_season_9_regular_season", RED_SMALLER),
+        ("client_bar_2022_2024", TODAY),
+    ],
+)
+def test_the_panel_rows_follow_the_game_client_of_the_time(name, sides):
+    """The rows are where the ult pips of saved games are, given as the first row and the distance between rows."""
+    cards = load_profile(str(ROOT / "profiles" / "broadcasts" / f"{name}.yaml")).groups["hud_cards"]
+    for side, (first, apart) in zip(("blue", "red"), sides, strict=True):
+        pips = extract_slot_boxes(cards[f"{side}_ult_pips"], 1920, 1080)
+        faces = extract_slot_boxes(cards[f"{side}_portraits"], 1920, 1080)
+        _, top, _, bottom = cards[f"{side}_strip"].to_pixels(1920, 1080)
+        for row in range(5):
+            pip = first + row * apart
+            assert abs((pips[row][1] + pips[row][3]) / 2 - pip) <= 3
+            assert 8 <= (faces[row][1] + faces[row][3]) / 2 - pip <= 26  # a face is a little below its pip
+            name = pip if sides is OLDEST else pip - 19  # beside the face at first, above it later
+            assert int((name - top) / ((bottom - top) / 5)) == row
+
+
+def test_no_stage_is_given_two_game_clients():
+    """These templates print the same bar, so a run couldn't tell which of them fits."""
+    stages = [
+        stage
+        for path in (ROOT / "profiles" / "broadcasts").glob("client_bar_20[12][0-9]_*.yaml")
+        for stage in yaml.safe_load(path.read_text())["stages"]
+    ]
+    assert len(stages) == len(set(stages)) == 47
 
 
 def test_the_panels_are_watched_longer_only_while_someone_is_unsettled():

@@ -1,5 +1,5 @@
 name: m2_world_championship_group_stage
-inherits: _live.yaml
+inherits: _live_2020_2022.yaml
 stages:
   - "M2 World Championship/Group Stage"
 rois:

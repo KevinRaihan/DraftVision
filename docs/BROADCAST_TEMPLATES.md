@@ -2,16 +2,18 @@
 
 Every tier 1–2 stage in the game list, grouped by the top bar its broadcast prints. Counted on 2026-12-24.
 
-- **96 templates** cover 232 of 477 stages: 13,517 of 22,435 listed games, and 11,951 of the 12,820 games that have a usable video link.
+- **98 templates** cover 232 of 477 stages: 13,517 of 22,435 listed games, and 11,951 of the 12,820 games that have a usable video link.
 - 19 stages have a usable video but no template yet (869 games). They are listed at the end.
 - 226 stages have no usable video link.
+- The game client draws the player panels, and has changed them twice. Until 2019 both were 8% shorter with the names beside the faces; from 2020 to May 2022 only the red one was. `_live_2018_2019.yaml` and `_live_2020_2022.yaml` hold those places, `_live.yaml` today's. A new template for an old season has to inherit the right one.
 - A template holds the live top bar only. Draft and end-screen reading exists where the last column says yes. Elsewhere those fields stay NULL.
 - A stage counts under each of its templates when its games were not all shown with the same top bar. The run then picks the one that fits.
 - "Not seen" counts stages given the template of the same season because no video of them could be opened. If the guess is wrong, the run reports `UNKNOWN LAYOUT` and stores nothing.
 
 | Template | Stages | Not seen | Games | With video | Years | Video height | Counters per side | Draft and end screens |
 |---|--:|--:|--:|--:|---|---|--:|---|
-| `client_bar_2018_2022` | 47 | 2 | 2920 | 2485 | 2018–2024 | 360/720/1080 | 2 | no |
+| `client_bar_2020_2022` | 28 | 1 | 1826 | 1665 | 2020–2021 | 1080 | 2 | no |
+| `client_bar_2018_2019` | 15 | 1 | 924 | 674 | 2018–2019 | 360/720/1080 | 2 | no |
 | `mpl_indonesia_season_13_playoffs` | 5 |  | 464 | 457 | 2024–2025 | 1080 | 3 | no |
 | `mpl_indonesia_season_10_regular_season` | 4 | 2 | 385 | 344 | 2022–2023 | 1080 | 3 | no |
 | `mpl_philippines_season_17_playoffs` | 3 |  | 303 | 297 | 2026 | 720/1080 | 3 | no |
@@ -32,6 +34,7 @@ Every tier 1–2 stage in the game list, grouped by the top bar its broadcast pr
 | `mpl_indonesia_season_18_regular_season` | 1 |  | 174 | 172 | 2026 | 1080 | 3 | no |
 | `mpl_indonesia_season_17_regular_season` | 1 |  | 174 | 174 | 2026 | 1080 | 3 | no |
 | `mpl_malaysia_season_18_regular_season` | 2 |  | 170 | 139 | 2026 | 1080 | 3 | no |
+| `client_bar_2022_2024` | 4 |  | 170 | 146 | 2022–2024 | 1080 | 2 | no |
 | `mpl_philippines_season_10_regular_season` | 1 |  | 168 | 135 | 2022 | 1080 | 3 | no |
 | `mct_2026_americas_split_2_playoffs` | 2 |  | 166 | 162 | 2026 | 1080 | 3 | no |
 | `mpl_malaysia_season_17_playoffs` | 2 |  | 164 | 162 | 2026 | 1080 | 3 | no |

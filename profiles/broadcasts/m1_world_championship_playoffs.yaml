@@ -1,5 +1,5 @@
 name: m1_world_championship_playoffs
-inherits: _live.yaml
+inherits: _live_2018_2019.yaml
 stages:
   - "M1 World Championship/Playoffs"
 rois:

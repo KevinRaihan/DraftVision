@@ -1,5 +1,5 @@
 name: mpl_philippines_season_9_playoffs
-inherits: _live.yaml
+inherits: _live_2020_2022.yaml
 stages:
   - "MPL/Philippines/Season 9/Playoffs"
   - "MPL/Philippines/Season 9/Regular Season"
