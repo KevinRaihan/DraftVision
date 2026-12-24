@@ -518,6 +518,45 @@ def lone_ink(crop_bgr: np.ndarray) -> Optional[np.ndarray]:
     return labels == inside[0] if len(inside) == 1 else None
 
 
+def _notch(shape: np.ndarray) -> float:
+    """Return the widest gap in the top fifth of a shape that is open to the top, as a share of its width.
+
+    The bend of a 2, 3 or 8 also leaves a gap between two strokes, but under a closed top.
+    """
+    h, w = shape.shape
+    open_above = ~np.logical_or.accumulate(shape, axis=0)
+    widest = 0
+    for row, free in zip(shape[h // 20 : h // 5], open_above[h // 20 : h // 5], strict=True):
+        ink = np.flatnonzero(row)
+        for left, right in zip(ink[:-1], ink[1:], strict=True):
+            if right - left > 1:
+                widest = max(widest, int(free[left + 1 : right].sum()))
+    return widest / w
+
+
+def _read_crossed_zero(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
+    """Tell the brushed zero with a cross over it, whose four ends stick out at the corners (T-0343).
+
+    An 8 has two holes as well, but a closed top and bottom. The cross can run out of the box, so the box gets a
+    margin of its own background first. The confidence is how much of its width the middle fills.
+    """
+    if crop_bgr is None or crop_bgr.size == 0 or min(crop_bgr.shape[:2]) < 8:
+        return (None, 0.0)
+    # A counter that isn't on screen leaves a patch of plain background, whose noise can take any shape.
+    if float(np.ptp(np.percentile(crop_bgr, (5, 95)))) < 40:
+        return (None, 0.0)
+    edge = np.concatenate([crop_bgr[0], crop_bgr[:, 0], crop_bgr[:, -1]])
+    background = tuple(int(v) for v in np.median(edge, axis=0))
+    for shape in _lone_shapes(cv2.copyMakeBorder(crop_bgr, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=background)):
+        h, w = shape.shape
+        middle = [np.flatnonzero(row) for row in shape[int(0.35 * h) : int(0.55 * h)] if row.any()]
+        solid = float(np.median([ink.size / (ink[-1] - ink[0] + 1) for ink in middle])) if middle else 0.0
+        top, bottom = _notch(shape), _notch(shape[::-1])
+        if 0.6 * h <= w <= 1.15 * h and top >= 0.3 and bottom >= 0.25 and solid >= 0.75:
+            return ("0", solid)
+    return (None, 0.0)
+
+
 def read_lone_zero(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
     """Tell a single 0 by its shape, in a crop that only ever holds a count (T-0322).
 
@@ -538,7 +577,7 @@ def read_lone_zero(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
         likeness = min(float((shape & t).sum() / (shape | t).sum()) for t in (shape[:, ::-1], shape[::-1]))
         if likeness >= 0.8:
             return ("0", likeness)
-    return (None, 0.0)
+    return _read_crossed_zero(crop_bgr)
 
 
 def read_lone_seven(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:

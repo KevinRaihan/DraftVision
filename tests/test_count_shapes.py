@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from draftvision import autolayout
+from draftvision.ocr import engines
 from draftvision.ocr.engines import FixedFontDigitMatcher, read_double_one, read_lone_bar, read_lone_seven, read_lone_zero
 from draftvision.ocr.hud import HUDReader
 from draftvision.profiles import load_profile
@@ -44,6 +45,17 @@ def _blurred_slot():
     return crop
 
 
+def _crossed_zero(foot=58):
+    """The brushed zero of two broadcasts: a filled ring under a cross whose four ends stick out (T-0343)."""
+    crop = np.zeros((60, 60, 3), np.uint8)
+    cv2.ellipse(crop, (30, 30), (15, 16), 0, 0, 360, WHITE, -1, cv2.LINE_AA)
+    cv2.line(crop, (13, foot), (47, 3), WHITE, 5, cv2.LINE_AA)
+    cv2.line(crop, (15, 5), (45, foot), WHITE, 5, cv2.LINE_AA)
+    for x in (25, 35):
+        cv2.line(crop, (x - 2, 34), (x + 2, 27), BLACK, 2, cv2.LINE_AA)
+    return crop
+
+
 def _is_zero(crop):
     return read_lone_zero(crop)[0] == "0"
 
@@ -54,6 +66,12 @@ def test_only_a_zero_is_told_by_its_shape(dark_on_light):
     assert seen == ["0"]
     for crop in (_slot(), _blurred_slot()):
         assert _is_zero(255 - crop if dark_on_light else crop)
+
+
+def test_a_crossed_zero_is_a_zero_and_no_other_digit_is():
+    assert _is_zero(_crossed_zero()) and _is_zero(_crossed_zero(foot=64))
+    assert [d for d in "123456789" if engines._read_crossed_zero(_printed(d))[0] is not None] == []
+    assert engines._read_crossed_zero(_crossed_zero() // 12 + 40)[0] is None
 
 
 @pytest.mark.parametrize("number", ["10", "20", "30"])
