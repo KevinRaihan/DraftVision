@@ -26,3 +26,26 @@ rois:
     item_toast_blue_slots: [0.1479, 0.3231, 0.0438, 0.4093]
     item_toast_red_slots: [0.8083, 0.3231, 0.0438, 0.4093]
     scoreboard_panel: [0.1875, 0.7222, 0.6250, 0.2593]
+
+  # The client's own plain bar, first as it was to 2024 and then as it is in 2026. Many broadcasts drop their bar for
+  # it for a part of a game (T-0344).
+  client_bar:
+    game_clock: [0.4703, 0.0019, 0.0609, 0.0398]
+    blue_gold: [0.3672, 0.0065, 0.0479, 0.0435]
+    red_gold: [0.6120, 0.0065, 0.0458, 0.0435]
+    blue_kills: [0.4245, 0.0074, 0.0255, 0.0370]
+    red_kills: [0.5510, 0.0074, 0.0250, 0.0370]
+    blue_turret: [0.3281, 0.0157, 0.0130, 0.0259]
+    blue_lord: [0.2760, 0.0157, 0.0130, 0.0259]
+    red_turret: [0.6807, 0.0157, 0.0130, 0.0259]
+    red_lord: [0.7286, 0.0157, 0.0130, 0.0259]
+  client_bar_2026:
+    game_clock: [0.4734, 0.0083, 0.0557, 0.0361]
+    blue_gold: [0.3812, 0.0093, 0.0526, 0.0407]
+    red_gold: [0.5854, 0.0083, 0.0526, 0.0407]
+    blue_kills: [0.4427, 0.0093, 0.0245, 0.0361]
+    red_kills: [0.5339, 0.0093, 0.0240, 0.0361]
+    blue_turret: [0.3479, 0.0167, 0.0120, 0.0241]
+    blue_lord: [0.3042, 0.0167, 0.0120, 0.0241]
+    red_turret: [0.6536, 0.0167, 0.0120, 0.0241]
+    red_lord: [0.6953, 0.0167, 0.0120, 0.0241]

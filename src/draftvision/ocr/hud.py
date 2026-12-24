@@ -33,6 +33,9 @@ from draftvision.scene import SceneDecision
 _KILL_KEYS = ("blue_kills", "red_kills")
 _OBJECTIVE_KEYS = ("blue_turret", "red_turret", "blue_turtle", "red_turtle", "blue_lord", "red_lord")
 
+# A blue value, a red value and the confidence of the pair.
+_Pair = Tuple[Optional[int], Optional[int], Optional[float]]
+_CLIENT_BARS = ("client_bar", "client_bar_2026")
 # A clock with one digit left of the colon. Some broadcasts print 1:25, so it can be right.
 _ONE_MINUTE_RE = re.compile(r"^\s*[1Il]\s*:")
 
@@ -118,6 +121,15 @@ def ensure_match_row(
     )
 
 
+def _plain_bar_is_on_screen(own: Sequence[Optional[int]], plain: Sequence[Optional[int]]) -> bool:
+    """Whether the numbers read in the plain bar's boxes can be trusted over the ones in the broadcast's own (T-0344).
+
+    One bar's boxes can cut a digit off the other's numbers, so a number may only be missing from the broadcast's own
+    boxes or be cut short there, never the other way round.
+    """
+    return None not in plain and all(a is None or str(a) in str(b) for a, b in zip(own, plain, strict=True))
+
+
 class HUDReader:
     """
     Profile-driven top-bar HUD OCR using Tier 1 consensus fixed-font NCC with Tier 2 RapidOCR fallback.
@@ -144,9 +156,10 @@ class HUDReader:
         self.tier1_hits = 0
         self.tier2_hits = 0
         self._tier1_since_verify: Dict[str, int] = {}
+        self._bar = "top_bar"
 
     def _crop(self, frame_bgr: np.ndarray, key: str) -> Optional[np.ndarray]:
-        top_bar = self.profile.groups.get("top_bar") or {}
+        top_bar = self.profile.groups.get(self._bar) or {}
         if key not in top_bar:
             return None
         h, w = frame_bgr.shape[:2]
@@ -160,7 +173,9 @@ class HUDReader:
         The same digit looks different in the next counter when that one has another color or stands elsewhere in its
         box, so one memory for all of them turned right reads down.
         """
-        return f"{self.profile.name}:{key}" if key in _KILL_KEYS + _OBJECTIVE_KEYS else None
+        if key not in _KILL_KEYS + _OBJECTIVE_KEYS:
+            return None
+        return f"{self.profile.name}:{key}" if self._bar == "top_bar" else f"{self.profile.name}:{self._bar}:{key}"
 
     @staticmethod
     def _is_light_bg(crop: np.ndarray) -> bool:
@@ -364,6 +379,23 @@ class HUDReader:
         pair_conf = round(min(confs), 4) if confs else None
         return (b_val, r_val, pair_conf)
 
+    def _read_objectives(self, frame_bgr: np.ndarray, vod_time_s: float) -> Dict[str, _Pair]:
+        return {
+            name: self._read_pair_int(frame_bgr, f"blue_{name}", f"red_{name}", max_val=most, vod_time_s=vod_time_s)
+            for name, most in (("turret", 9), ("turtle", 10), ("lord", 15))
+        }
+
+    def _all_read(self, objectives: Dict[str, _Pair], bar: str = "top_bar") -> bool:
+        """Whether every tower, turtle and lord count that a bar prints was read."""
+        printed = [name for name in objectives if f"blue_{name}" in (self.profile.groups.get(bar) or {})]
+        return bool(printed) and all(None not in objectives[name][:2] for name in printed)
+
+    def _read_kills_and_gold(self, frame_bgr: np.ndarray, vod_time_s: float) -> Tuple[_Pair, _Pair]:
+        return (
+            self._read_pair_int(frame_bgr, "blue_kills", "red_kills", max_val=99, vod_time_s=vod_time_s),
+            self._read_pair_gold(frame_bgr, vod_time_s=vod_time_s),
+        )
+
     def read_frame(self, frame_bgr: np.ndarray, decision: SceneDecision) -> HUDFrameReading:
         """Read all top-bar metrics for one frame, respecting SceneDecision validity."""
         abs_key = vod_time_to_frame_key(decision.vod_time_s)
@@ -378,11 +410,34 @@ class HUDReader:
             )
 
         vt = decision.vod_time_s
-        b_kills, r_kills, kills_conf = self._read_pair_int(frame_bgr, "blue_kills", "red_kills", max_val=99, vod_time_s=vt)
-        b_gold, r_gold, gold_conf = self._read_pair_gold(frame_bgr, vod_time_s=vt)
-        b_turrets, r_turrets, turrets_conf = self._read_pair_int(frame_bgr, "blue_turret", "red_turret", max_val=9, vod_time_s=vt)
-        b_turtles, r_turtles, turtles_conf = self._read_pair_int(frame_bgr, "blue_turtle", "red_turtle", max_val=10, vod_time_s=vt)
-        b_lords, r_lords, lords_conf = self._read_pair_int(frame_bgr, "blue_lord", "red_lord", max_val=15, vod_time_s=vt)
+        self._bar = "top_bar"
+        kills, gold = self._read_kills_and_gold(frame_bgr, vt)
+        own = (*kills[:2], *gold[:2])
+        if None in own:
+            # T-0344: many broadcasts show the client's plain bar for a part of the game.
+            for bar in _CLIENT_BARS:
+                if bar not in self.profile.groups:
+                    continue
+                self._bar = bar
+                plain_kills, plain_gold = self._read_kills_and_gold(frame_bgr, vt)
+                if _plain_bar_is_on_screen(own, (*plain_kills[:2], *plain_gold[:2])):
+                    kills, gold = plain_kills, plain_gold
+                    break
+                self._bar = "top_bar"
+        b_kills, r_kills, kills_conf = kills
+        b_gold, r_gold, gold_conf = gold
+        objectives = self._read_objectives(frame_bgr, vt)
+        if self._bar != "top_bar":
+            # The plain bar's boxes also fit the kills and gold of a few broadcasts, but not their other counters.
+            plain_bar, self._bar = self._bar, "top_bar"
+            on_own_bar = self._read_objectives(frame_bgr, vt)
+            if self._all_read(on_own_bar):
+                objectives = on_own_bar
+            elif not self._all_read(objectives, plain_bar):
+                objectives = {key: (None, None, None) for key in objectives}
+        b_turrets, r_turrets, turrets_conf = objectives["turret"]
+        b_turtles, r_turtles, turtles_conf = objectives["turtle"]
+        b_lords, r_lords, lords_conf = objectives["lord"]
 
         return HUDFrameReading(
             frame_idx=abs_key,
