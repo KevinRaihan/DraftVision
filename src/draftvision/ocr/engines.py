@@ -566,11 +566,12 @@ def read_lone_bar(crop_bgr: np.ndarray) -> Tuple[Optional[str], float]:
 def read_double_one(crop_bgr: np.ndarray, text: Optional[str]) -> Tuple[Optional[str], float]:
     """Tell an 11 that a line reader took for a Roman two or was unsure of (T-0322).
 
-    `text` is what the line reader made of the crop, and has to be two upright strokes under any name. The crop must
-    then show two tall, narrow shapes of the same height that look alike and are no 7. Their likeness is the confidence.
+    `text` is what the line reader made of the crop, and has to be one or two upright strokes under any name. The crop
+    must then show two tall, narrow shapes of the same height that look alike and are no 7. Their likeness is the
+    confidence.
     """
     strokes = "".join(unicodedata.normalize("NFKC", text or "").split())
-    if len(strokes) != 2 or set(strokes) - set("1Il|") or crop_bgr is None or crop_bgr.size == 0:
+    if len(strokes) not in (1, 2) or set(strokes) - set("1Il|") or crop_bgr is None or crop_bgr.size == 0:
         return (None, 0.0)
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
     gray = cv2.resize(gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)

@@ -245,7 +245,12 @@ class HUDReader:
             unsure = t2_txt
             t2_txt, t2_conf = read_lone_digit(self.rapid.read_line, crop)
             if t2_txt is None:
-                t2_txt, t2_conf = read_double_one(crop, unsure)
+                # Not held against the learned digits: they take two 1s whose feet touch for a single digit.
+                ones, likeness = read_double_one(crop, unsure)
+                if ones is not None:
+                    self.tier2_hits += 1
+                    self._tier1_since_verify[key] = 0
+                    return (ones, likeness)
             if t2_txt is None:
                 t2_txt, t2_conf = read_lone_bar(crop)
         self.tier2_hits += 1

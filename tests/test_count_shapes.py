@@ -291,8 +291,8 @@ def test_two_matching_ones_are_told_as_eleven(dark_on_light):
     def told(crop, text="II"):
         return read_double_one(255 - crop if dark_on_light else crop, text)[0]
 
-    assert [told(_serif_ones(), text) for text in ("II", "I1", "l1", "||", "\u2161", "1 1", "11")] == ["11"] * 7
-    assert [told(_serif_ones(), text) for text in (None, "", "1", "111", "17", "O1", "\u2162")] == [None] * 7
+    assert [told(_serif_ones(), text) for text in ("II", "I1", "l1", "||", "\u2161", "1 1", "11", "1")] == ["11"] * 8
+    assert [told(_serif_ones(), text) for text in (None, "", "7", "111", "17", "O1", "\u2162")] == [None] * 7
     assert told(_serif_ones(touching=True)) == "11"
     assert told(_serif_ones(second=(20, 25))) is None  # one is shorter
     assert told(_serif_ones(left=0)) is None and told(_serif_ones(left=28)) is None  # cut by the edge
@@ -318,6 +318,16 @@ def test_two_ones_are_used_only_when_the_reader_is_unsure(unsure, expected):
     crop = _serif_ones()
     assert reader._read_text(_on_screen(reader, "red_kills", crop), "red_kills")[0] == expected
     assert reader._read_text(_on_screen(reader, "blue_gold", crop), "blue_gold")[0] == unsure[0]
+
+
+def test_two_ones_are_not_turned_down_by_the_learned_digits():
+    """The memory takes two 1s whose feet touch for one digit."""
+    reader = _reader()
+    reader.rapid = _TwoViews(("II", 0.4), ("II", 0.4))
+    reader.tier1.verify = lambda *_a: False
+    frame = _on_screen(reader, "red_kills", _serif_ones())
+    assert reader._read_text(frame, "red_kills")[0] == "11"
+    assert not reader.tier1._pending
 
 
 def test_each_counter_remembers_only_its_own_digits():
