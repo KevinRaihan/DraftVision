@@ -62,7 +62,7 @@ def test_frame_1200s_red_turret_never_reads_1_even_from_empty_bank():
     reading = reader.read_frame(im, dec)
     assert reading.red_turrets in (7, None)
     assert reading.red_turrets != 1
-    assert reader.tier1.has_template(f"{prof.name}:counters", "1") is False
+    assert reader.tier1.has_template(reader._font_bank_key("red_turret"), "1") is False
 
 
 def test_smooth_hud_series_requires_3_reads_recovers_high_water_and_splits_games():
@@ -467,3 +467,24 @@ def test_t0322_other_late_lower_reads_still_undo_a_count(rise, lower):
     values, clocks = _counted((1, 10, 4.0), rise, lower)
     out = _confirm_monotonic_column(values, clocks=clocks, col_kind="kills")
     assert out == [1] * 10 + [None] * rise[1] + [1] * lower[1]
+
+
+def test_t0322_a_count_that_comes_back_was_right_all_along():
+    """A top bar that shows 11 as 1 now and then must not cost the kills counted before it."""
+    values, clocks = _counted((0, 10, 4.0), (5, 30, 4.0), (1, 8, 5.0), (8, 20, 4.0))
+    out = _confirm_monotonic_column(values, clocks=clocks, col_kind="kills")
+    assert out == [0] * 10 + [5] * 30 + [None] * 8 + [8] * 20
+
+
+@pytest.mark.parametrize(
+    "rise,lower,later",
+    [
+        ((3, 30, 4.0), (1, 8, 5.0), (3, 8, 4.0)),  # it comes back for no longer than it was away
+        ((3, 14, 4.0), (1, 8, 5.0), (3, 20, 4.0)),  # it stood for less than a minute
+        ((3, 7, 20.0), (1, 8, 5.0), (3, 20, 4.0)),  # it was read less often than what undoes it
+    ],
+)
+def test_t0322_other_counts_that_come_back_are_still_undone(rise, lower, later):
+    values, clocks = _counted((1, 10, 4.0), rise, lower, later)
+    out = _confirm_monotonic_column(values, clocks=clocks, col_kind="kills")
+    assert out[10 : 10 + rise[1]] == [None] * rise[1]

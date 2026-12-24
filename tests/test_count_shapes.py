@@ -272,3 +272,11 @@ def test_a_plain_bar_is_used_only_when_the_reader_is_unsure(unsure, expected):
     reader.rapid = _TwoViews(unsure, unsure)
     assert reader._read_text(_on_screen(reader, "red_turret", ONES["plain"]), "red_turret")[0] == expected
     assert reader._read_text(_on_screen(reader, "blue_gold", ONES["plain"]), "blue_gold")[0] == unsure[0]
+
+
+def test_each_counter_remembers_only_its_own_digits():
+    """The same digit in another color or place looks different, and must not be turned down for that."""
+    reader = _reader()
+    keys = [f"{side}_{what}" for side in ("blue", "red") for what in ("kills", "turret", "turtle", "lord")]
+    assert len({reader._font_bank_key(key) for key in keys}) == 8
+    assert reader._font_bank_key("blue_gold") is None and reader._font_bank_key("game_clock") is None

@@ -29,6 +29,9 @@ from draftvision.profiles import LayoutProfile
 from draftvision.scene import SceneDecision
 
 
+_KILL_KEYS = ("blue_kills", "red_kills")
+_OBJECTIVE_KEYS = ("blue_turret", "red_turret", "blue_turtle", "red_turtle", "blue_lord", "red_lord")
+
 # A clock with one digit left of the colon. Some broadcasts print 1:25, so it can be right.
 _ONE_MINUTE_RE = re.compile(r"^\s*[1Il]\s*:")
 
@@ -151,11 +154,12 @@ class HUDReader:
         return crop if crop.size > 0 else None
 
     def _font_bank_key(self, key: str) -> Optional[str]:
-        if key in ("blue_kills", "red_kills"):
-            return f"{self.profile.name}:kills"
-        if key in ("blue_turret", "red_turret", "blue_turtle", "red_turtle", "blue_lord", "red_lord"):
-            return f"{self.profile.name}:counters"
-        return None
+        """Name the digit memory of a counter. Each has its own (T-0322).
+
+        The same digit looks different in the next counter when that one has another color or stands elsewhere in its
+        box, so one memory for all of them turned right reads down.
+        """
+        return f"{self.profile.name}:{key}" if key in _KILL_KEYS + _OBJECTIVE_KEYS else None
 
     @staticmethod
     def _is_light_bg(crop: np.ndarray) -> bool:
@@ -200,8 +204,7 @@ class HUDReader:
             if zero is not None:
                 return (zero, likeness)
         is_light_counter = (
-            roi_tag is not None
-            and roi_tag.endswith(":counters")
+            key in _OBJECTIVE_KEYS
             and crop.shape[0] <= 64
             and crop.shape[1] <= 64
             and self._is_light_bg(crop)

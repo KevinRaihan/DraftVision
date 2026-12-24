@@ -293,13 +293,13 @@ def test_t0124_recheck_disagreement_evicts_bad_template_spread_learning_and_padd
 
     # 1. Three reads in 1.5s on the exact same field must NOT promote a template!
     for t in (10.0, 10.5, 11.0):
-        matcher.learn("m6_world:counters", crop6, "8", confidence=0.92, field_key="blue_turret", vod_time_s=t)
-    assert not matcher.has_template("m6_world:counters", "8")
+        matcher.learn("m6_world:blue_turret", crop6, "8", confidence=0.92, field_key="blue_turret", vod_time_s=t)
+    assert not matcher.has_template("m6_world:blue_turret", "8")
 
     # 2. Spread across >= 3.0s DOES promote a template, and Tier-2 recheck disagreement EVICTS it!
     for t in (10.0, 12.0, 14.0):
-        matcher.learn("m6_world:counters", crop6, "8", confidence=0.92, field_key="blue_turret", vod_time_s=t)
-    assert matcher.has_template("m6_world:counters", "8")
+        matcher.learn("m6_world:blue_turret", crop6, "8", confidence=0.92, field_key="blue_turret", vod_time_s=t)
+    assert matcher.has_template("m6_world:blue_turret", "8")
 
     class _StubRapid:
         def __init__(self, raw_resp, pad_resp=None):
@@ -320,7 +320,7 @@ def test_t0124_recheck_disagreement_evicts_bad_template_spread_learning_and_padd
     assert reader._read_text(frame, "blue_turret", vod_time_s=20.0)[0] == "8"
     txt_recheck, _ = reader._read_text(frame, "blue_turret", vod_time_s=21.0)
     assert txt_recheck == "6"
-    assert not matcher.has_template("m6_world:counters", "8")
+    assert not matcher.has_template("m6_world:blue_turret", "8")
 
     # 3. Padded upscale reading '7' at low confidence (0.40) when raw reads '1' (0.95) must return None, NEVER '1'!
     reader_7_low = HUDReader(

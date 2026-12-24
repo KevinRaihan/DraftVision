@@ -374,18 +374,23 @@ def _confirm_monotonic_column(
                     elif vk >= v:
                         seen_lower_break = True
                         remaining_ge += 1
+                stood_long = (
+                    plateau_first_clk is not None
+                    and plateau_last_clk is not None
+                    and plateau_last_clk - plateau_first_clk > 60.0
+                    and lower_run < plateau_non_null
+                )
                 # The end of a game is sampled densely, so there many reads can be a few seconds: those don't undo
                 # a count that stood for over a minute (T-0322).
                 brief = (
                     lower_first_clk is not None
                     and lower_last_clk is not None
-                    and plateau_first_clk is not None
-                    and plateau_last_clk is not None
                     and lower_last_clk - lower_first_clk < low_conf_min_span_s
-                    and plateau_last_clk - plateau_first_clk > 60.0
-                    and lower_run < plateau_non_null
                 )
-                if lower_run >= min_agree and not brief and (
+                # Some broadcasts drop a digit now and then (11 shows as 1), and the count comes back for longer.
+                came_back = remaining_ge > lower_run
+                excused = stood_long and (brief or came_back)
+                if lower_run >= min_agree and not excused and (
                     remaining_ge == 0 or lower_run >= plateau_non_null or lower_run >= 5
                 ):
                     out[i] = None
